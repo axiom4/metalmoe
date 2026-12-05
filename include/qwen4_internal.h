@@ -1,0 +1,52 @@
+// Model structures shared by the CPU path (qwen4.c) and the Metal path (qwen4_metal.m).
+#pragma once
+#include "qwen4.h"
+
+#define MAX_LAYERS 64
+#define MAX_SHARDS 8
+
+typedef struct { const void *d; uint32_t type; int64_t ne0, ne1, ne2; } W;   // weight view into mmap
+
+typedef struct {
+    int recurrent, ple, compress;
+    W hc_attn_norm, hc_attn_up, hc_attn_down_inject, hc_ffn_norm, hc_ffn_up, hc_ffn_down_inject;
+    // linear attention (Gated DeltaNet)
+    W qkvz, conv1d, dt_bias, ssm_a, beta_alpha, ssm_norm, ssm_out;
+    // full attention
+    W wq, wk, wv, q_norm, k_norm, wo;
+    W idx_q, idx_k, idx_qn, idx_kn;   // QSA indexer (attention layers with compress > 0)
+    // PLE
+    W ple_key, ple_value, ple_norm_key, ple_norm_query, ple_norm_conv, ple_conv1d;
+    // MoE
+    W gate_inp, gate_exps, up_exps, down_exps, gate_inp_shexp, gate_shexp, up_shexp, down_shexp;
+} layer;
+
+struct qwen4 {
+    gguf shard[MAX_SHARDS]; int n_shards;
+    tokenizer *tok;
+    // hparams
+    int n_layer, n_embd, hc, hc_lr, n_head, n_head_kv, head_dim, n_rot;
+    int idx_n_head, idx_dim, idx_top_k;   // QSA indexer: heads, head size, cells attended (top_k / compress pools + tail)
+    int n_expert, n_expert_used, n_ff_exp, n_ff_shexp;
+    int ssm_conv_k, ssm_d_state, ssm_n_group, ssm_dt_rank;   // d_state = head dim; n_group = k heads; dt_rank = v heads
+    int ple_ngram, ple_heads_per_ngram, ple_conv_k, ple_head_dim, ple_n_heads;
+    int64_t ple_eos;
+    uint64_t ple_mult[8], ple_off[32], ple_vsz[32];
+    float eps, rope_base;
+    int n_vocab, n_ctx;
+    W tok_embd, output, out_hc_norm, out_hc_down, out_hc_up, ple_table;
+    layer L[MAX_LAYERS];
+    // state
+    int n_past;
+    int32_t *tokens;                  // history, for the PLE n-gram hash
+    float **conv_state, **ssm_state;  // per recurrent layer
+    float *ple_hist;                  // PLE conv history [(k-1)*ngram][hc_dim]
+    float **kcache, **vcache;         // per attention layer [n_ctx][n_head_kv*head_dim]
+    float *logits;
+    void *gpu;                        // Metal state, NULL until qwen4_gpu_init
+};
+
+// PLE: hash the n-gram ending at position m->n_past and gather its rows into emb [ple_n_heads * ple_head_dim]
+void ple_gather(qwen4 *m, int pos, float *emb);   // n-gram rows ending at m->tokens[pos]
+
+

@@ -1,0 +1,6 @@
+# build outputs (binaries, generated kernels_src.h)
+build/
+# model weights (tens of GB), downloaded separately
+models/
+*.gguf
+.DS_Store

@@ -1,0 +1,60 @@
+// Metal state of the engine, shared by metal_setup.m (pipelines, weights, buffers) and qwen4_metal.m (encoding a block).
+// Built without ARC: every Metal object lives as long as the engine.
+#import <Metal/Metal.h>
+#include "qwen4_internal.h"
+#include "gpu_params.h"
+
+#define T_MAX 2048        // tokens per prefill block (512 and 1024 measured slower)
+#define MV_MAX_T 4        // up to this many tokens the matvec kernel beats the tiled matmul
+#define ATT_SPLIT_KEYS 64 // decode attention: about this many keys per split (measured: 32-256 within noise at 6k-31k)
+#define ATT_SPLIT_MAX 64  // most key splits per kv head
+
+// Kernels with a single pipeline. The matmul kernels come in one pipeline per weight type (arrays in gpu).
+#define PIPELINES(X) \
+    X(pack_half) X(rms_rows) X(hc_lo) X(hc_out) X(hc_combine) \
+    X(ssm_conv) X(l2_heads) X(delta_rule) X(gdn_prep) X(gdn_chunk) X(gdn_norm) \
+    X(attn_prep) X(attn) X(attn_merge) X(fa) X(fa_sparse) X(idx_prep) X(idx_pool) X(idx_select) \
+    X(router_topk) X(moe_lists) X(moe_offs) X(swiglu) X(moe_sum) X(ple_gate) X(ple_conv)
+
+enum { WT_Q8_0, WT_Q4_K, WT_BF16, WT_F32, WT_N };   // weight types with GPU matmuls: index into the pipeline arrays
+
+typedef id<MTLComputePipelineState> kpipe;
+typedef struct { id<MTLBuffer> buf; const uint8_t *base; size_t len; } wchunk;   // no-copy window of the GGUF mmap
+// offsets (floats) of one layer's small f32 weights in S
+typedef struct { uint32_t hc_attn_norm, hc_ffn_norm, conv, dtb, a, ssm_norm, qn, kn, iqn, ikn, ple_wk, ple_wq, ple_wc, ple_conv; } soffs;
+
+typedef struct {
+    id<MTLDevice> dev; id<MTLCommandQueue> cq;
+#define X(name) kpipe name;
+    PIPELINES(X)
+#undef X
+    kpipe mv[WT_N], mm[WT_N], mh64[WT_N], mh128[WT_N];   // matvec; simdgroup matmul; tensor matmul, 64 / 128 columns
+    int tensor_mm;            // 1: matmul2d on the tensor units, 0: simdgroup_float8x8 (QWEN4_MM=simd)
+
+    // weights
+    wchunk ch[64]; int nch;   // the big ones, read in place from the mmap
+    id<MTLBuffer> S;          // small f32 ones (norms, conv kernels, dt, A), copied; so[] and s_out_norm index it
+    soffs so[MAX_LAYERS]; uint32_t s_out_norm;
+
+    // per-block scratch, sized for T_MAX tokens
+    id<MTLBuffer> act;        // f32 activations; the offsets below (floats) locate each tensor
+    uint32_t res, xn, lo, inj, gate, cur, blk,         // hyper-connections: residual streams in res, block output in blk
+             qkvz, ba, conv, o, gw, gu, gaq, gg,       // DeltaNet (gw..gg: chunked-path scratch)
+             qf, kraw, vraw, q, qh, gt, att, attp,     // attention (qh: half q for fa; attp: split-K partials)
+             kri, qi,                                  // indexer
+             lg, w, ea, eb, eo, sa, sb, sh, sg,        // MoE: router, routed experts, shared expert
+             emb, pkey, pval, pgated, pnrm, logits;    // PLE, head
+    id<MTLBuffer> I;          // ints: router ids, per-expert entry lists and counts, list offsets, packed-row sources
+    uint32_t i_ids, i_list, i_cnt, i_offs, i_prow;
+    id<MTLBuffer> xh;         // half activations packed for mh
+    id<MTLBuffer> stg[2];     // CPU-built block inputs (residual rows, PLE rows); double-buffered so the CPU fills block i+1
+                              // while the GPU runs block i
+
+    // state carried across blocks
+    id<MTLBuffer> conv_state[MAX_LAYERS], ssm_state[MAX_LAYERS];   // DeltaNet
+    id<MTLBuffer> kc[MAX_LAYERS], vc[MAX_LAYERS];                  // attention K/V cache, half [n_ctx][NKV * D]
+    id<MTLBuffer> ikr[MAX_LAYERS], ikp[MAX_LAYERS];                // QSA indexer: raw keys [n_ctx][D], pooled keys [n_ctx/kpool][D]
+    id<MTLBuffer> sel, sc;    // QSA, per block token: selected-pool bits [T_MAX][nw], pool scores [T_MAX][32 nw]
+    uint32_t nw;
+    id<MTLBuffer> hist;       // PLE conv history
+} gpu;

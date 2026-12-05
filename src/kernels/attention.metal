@@ -1,0 +1,275 @@
+// ---------------------------------------------------------------- full attention
+// QSA: key k is visible to the token at position p when k <= p and either the token sees at most top_pools complete pools
+// (dense), or k is in the incomplete tail (k / kpool >= (p + 1) / kpool), or pool k / kpool is in the token's selection.
+static inline bool qsa_keep(constant ATT &p, device const uint *srow, uint pos, uint k) {
+    uint nv = (pos + 1) / p.kpool, j = k / p.kpool;
+    return !p.use_sel || nv <= p.top_pools || j >= nv || ((srow[j >> 5] >> (j & 31)) & 1);
+}
+// Bits of word w (pools 32w .. 32w+31) for pools j < n.
+static inline uint bits_lt(uint w, uint n) { return n <= 32 * w ? 0u : n >= 32 * w + 32 ? ~0u : (1u << (n - 32 * w)) - 1; }
+// K/V cache is half. attn_prep also writes q as half in qh[kv head][t][q head of the group][D] for fa.
+// threadgroup g: token g / (NH+NKV); head h < NH: q (norm, rope, split gate); else k head (norm, rope, store) and v store
+kernel void attn_prep(device float *A [[buffer(0)]], device const float *S [[buffer(1)]], device half *kc [[buffer(2)]],
+                      device half *vc [[buffer(3)]], constant ATT &p [[buffer(4)]], device half *qh [[buffer(5)]],
+                      uint g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float sh[32], x[512];
+    uint D = p.D, t = g / (p.NH + p.NKV), h = g % (p.NH + p.NKV), pos = p.pos0 + t;
+    bool isq = h < p.NH;
+    uint hh = isq ? h : h - p.NH, QD = p.NH * D, KD = p.NKV * D;
+    float v = isq ? A[p.qf_off + t * 2 * QD + hh * 2 * D + tid] : A[p.k_off + t * KD + hh * D + tid];
+    float s = tg_sum(v * v, sh, tid, D);
+    x[tid] = v * rsqrt(s / D + p.eps) * S[(isq ? p.qn_off : p.kn_off) + tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint half_ = p.n_rot / 2;
+    if (tid < half_) {                                   // NEOX rope on the first n_rot dims
+        float th = pos * pow(p.base, -2.0f * tid / p.n_rot), c = cos(th), sn = sin(th);
+        float a = x[tid], b = x[tid + half_];
+        x[tid] = a * c - b * sn; x[tid + half_] = a * sn + b * c;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (isq) {
+        A[p.q_off + t * QD + hh * D + tid] = x[tid];
+        uint G = p.NH / p.NKV;
+        qh[(((ulong)(hh / G) * p.T + t) * G + hh % G) * D + tid] = half(x[tid]);
+        A[p.gate_off + t * QD + hh * D + tid] = A[p.qf_off + t * 2 * QD + hh * 2 * D + D + tid];
+    } else {
+        ulong o = (ulong)pos * KD + hh * D + tid;
+        kc[o] = half(x[tid]);
+        vc[o] = half(A[p.v_off + t * KD + hh * D + tid]);
+    }
+}
+// Threadgroup g: split g % n_split; of the rest, kv head % NKV, tokens [QT*(rest / NKV), +QT).
+// Simdgroup = (token, q head of this kv group). Keys/values stream through threadgroup memory 8 at a time and are
+// shared by all QT*G simdgroups; online softmax. Split-K (decode): split s walks only keys [k_lo, k_hi) and, when
+// n_split > 1, writes its partial (acc, m, l) for attn_merge.
+#define KCH 8
+kernel void attn(device float *A [[buffer(0)]], device const half *kc [[buffer(1)]], device const half *vc [[buffer(2)]],
+                 constant ATT &p [[buffer(3)]], device const uint *sel [[buffer(5)]], uint g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                 uint ntid [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float ks[KCH * 256], vs[KCH * 256];
+    threadgroup uint kpos[KCH];
+    uint D = p.D, G = p.NH / p.NKV, QT = ntid / (32 * G), KD = p.NKV * D, QD = p.NH * D, per = D / 32;
+    uint s_id = g % p.n_split, gk = g / p.n_split;
+    uint kh = gk % p.NKV, t0 = (gk / p.NKV) * QT, t = t0 + sg / G, h = kh * G + sg % G;
+    bool live = t < p.T;
+    uint n = p.pos0 + t + 1;                                         // keys visible to this simdgroup
+    uint t_last = min(t0 + QT, p.T) - 1, n_max = p.pos0 + t_last + 1;  // keys any simdgroup needs
+    uint len = ((n_max + p.n_split - 1) / p.n_split + KCH - 1) / KCH * KCH;  // keys per split, KCH-aligned
+    uint k_lo = min(s_id * len, n_max), k_hi = min(k_lo + len, n_max);
+    device const uint *srow = sel + min(t, p.T - 1) * p.nw;
+    float qv[8], acc[8];
+    for (uint i = 0; i < per; i++) { qv[i] = live ? A[p.q_off + t * QD + h * D + lane + 32 * i] : 0; acc[i] = 0; }
+    float m = -INFINITY, l = 0, scale = rsqrt((float)D);
+    // one chunk of nk keys at positions kpos[0..nk)
+    auto chunk = [&](uint nk) {
+        for (uint i = tid; i < KCH * D; i += ntid) {
+            uint c = i / D, k = c < nk ? kpos[c] : n_max;
+            ulong o = (ulong)k * KD + kh * D + i % D;
+            ks[i] = k < n_max ? kc[o] : 0; vs[i] = k < n_max ? vc[o] : 0;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float s[KCH], mc = -INFINITY;
+        for (uint j = 0; j < KCH; j++) {
+            float a = 0;
+            for (uint i = 0; i < per; i++) a += qv[i] * ks[j * D + lane + 32 * i];
+            uint k = j < nk ? kpos[j] : n_max;
+            s[j] = (k < n && qsa_keep(p, srow, n - 1, k)) ? simd_sum(a) * scale : -INFINITY;
+            mc = max(mc, s[j]);
+        }
+        float mn = max(m, mc);
+        if (mn > -INFINITY) {
+            float cr = exp(m - mn);
+            l *= cr;
+            for (uint i = 0; i < per; i++) acc[i] *= cr;
+            for (uint j = 0; j < KCH; j++) {
+                float pr = exp(s[j] - mn);
+                l += pr;
+                for (uint i = 0; i < per; i++) acc[i] += pr * vs[j * D + lane + 32 * i];
+            }
+            m = mn;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    };
+    if (!p.use_sel) {
+        for (uint k0 = k_lo; k0 < k_hi; k0 += KCH) {
+            if (tid < KCH) kpos[tid] = k0 + tid;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            chunk(min((uint)KCH, k_hi - k0));
+        }
+    } else {   // QSA: walk the union of the pools the threadgroup's tokens attend, KCH / kpool pools per chunk
+        // pools of this split: [j_lo, j_hi); k_lo is pool-aligned (kpool divides KCH)
+        uint kp = p.kpool, j_lo = k_lo / kp, j_hi = k_hi > k_lo ? (k_hi + kp - 1) / kp : j_lo, per_chunk = KCH / kp, pend[8], np = 0;
+        auto flush = [&](uint cnt) {
+            if (tid < cnt * kp) kpos[tid] = pend[tid / kp] * kp + tid % kp;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            chunk(cnt * kp);
+        };
+        for (uint w = j_lo / 32; w < (j_hi + 31) / 32; w++) {
+            uint u = 0;
+            for (uint i = t0; i <= t_last; i++) {
+                uint pos = p.pos0 + i, nv = (pos + 1) / kp, lim = (pos + kp) / kp;
+                if (nv <= p.top_pools) u |= bits_lt(w, lim);
+                else u |= (sel[(ulong)i * p.nw + w] & bits_lt(w, nv)) | (~bits_lt(w, nv) & bits_lt(w, lim));
+            }
+            u &= bits_lt(w, j_hi) & ~bits_lt(w, j_lo);
+            while (u) {
+                pend[np++] = 32 * w + ctz(u); u &= u - 1;
+                if (np == per_chunk) { flush(np); np = 0; }
+            }
+        }
+        if (np) flush(np);
+    }
+    if (!live) return;
+    if (p.n_split == 1)
+        for (uint i = 0; i < per; i++) {
+            uint d = lane + 32 * i;
+            A[p.att_off + t * QD + h * D + d] = acc[i] / l * sigm(A[p.gate_off + t * QD + h * D + d]);
+        }
+    else {   // partial [t][h][split][D + 2]: acc, then m and l
+        device float *o = A + p.part_off + ((ulong)(t * p.NH + h) * p.n_split + s_id) * (D + 2);
+        for (uint i = 0; i < per; i++) o[lane + 32 * i] = acc[i];
+        if (lane == 0) { o[D] = m; o[D + 1] = l; }
+    }
+}
+// merge the n_split partial softmaxes of attn. Threadgroup g = token g / NH, q head g % NH; thread d = output dim.
+kernel void attn_merge(device float *A [[buffer(0)]], constant ATT &p [[buffer(3)]],
+                       uint g [[threadgroup_position_in_grid]], uint d [[thread_index_in_threadgroup]]) {
+    uint D = p.D, t = g / p.NH, h = g % p.NH;
+    device const float *part = A + p.part_off + (ulong)g * p.n_split * (D + 2);
+    float M = -INFINITY, o = 0, l = 0;
+    for (uint s = 0; s < p.n_split; s++) M = max(M, part[s * (D + 2) + D]);
+    for (uint s = 0; s < p.n_split; s++) {   // empty splits have m = -inf: weight 0
+        device const float *q = part + s * (D + 2);
+        float w = exp(q[D] - M);
+        o += w * q[d]; l += w * q[D + 1];
+    }
+    ulong i = (ulong)t * p.NH * D + h * D + d;
+    A[p.att_off + i] = o / l * sigm(A[p.gate_off + i]);
+}
+
+// Flash attention on the tensor units (prefill). Threadgroup g: kv head kh = g % NKV, FA_BQ rows = QT tokens x G q heads.
+// S = Q K^T and O += P V run as matmul2d with Q, K, V read straight from device memory; online softmax in threadgroup memory.
+// Thread tid owns row tid / 4, columns (tid % 4) * 8 .. +8 of each FA_BQ x FA_BK score tile.
+#define FA_BQ 32
+#define FA_BK 32
+#define FA_D 256
+// SP = false: every key up to the last token of the group, K/V tiles read straight from the cache.
+// SP = true (QSA past top_k): only the pools any of the group's tokens selected (or sees densely, or has in its tail),
+// 8 pools = 32 keys per tile, their K then V rows gathered into threadgroup memory; each row still masks its own selection.
+template <bool SP>
+kernel void fa_t(device float *A [[buffer(0)]], device const half *kc [[buffer(1)]], device const half *vc [[buffer(2)]],
+                 constant ATT &p [[buffer(3)]], device const half *qh [[buffer(4)]], device const uint *sel [[buffer(5)]],
+                 uint g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    using namespace mpp::tensor_ops;
+    threadgroup float ss[FA_BQ * FA_BK], rs[FA_BQ];
+    threadgroup half ps[FA_BQ * FA_BK];
+    threadgroup half kv[SP ? FA_BK * FA_D : 4];
+    threadgroup uint kpos[FA_BK];
+    const int D = FA_D;
+    uint G = p.NH / p.NKV, QT = FA_BQ / G, KD = p.NKV * D, QD = p.NH * D;
+    uint kh = g % p.NKV, t0 = (g / p.NKV) * QT, nt = min(QT, p.T - t0), rows = nt * G;
+    uint n_max = p.pos0 + t0 + nt;
+    uint r = tid >> 2, cq = (tid & 3) * 8;
+    bool rlive = r < rows;
+    uint nvis = p.pos0 + t0 + r / G + 1;
+    device const uint *srow = sel + (ulong)min(t0 + r / G, p.T - 1) * p.nw;
+    float scale = rsqrt((float)D), m = -INFINITY, l = 0;
+
+    auto tQ = tensor<device half, dextents<int32_t, 2>, tensor_inline>((device half *)qh + ((ulong)kh * p.T + t0) * G * D,
+                                                                        dextents<int32_t, 2>(D, rows));
+    auto tS = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(ss, dextents<int32_t, 2>(FA_BK, FA_BQ));
+    constexpr auto dS = matmul2d_descriptor(FA_BQ, FA_BK, FA_D, false, true, false);
+    constexpr auto dO = matmul2d_descriptor(FA_BQ, FA_D, FA_BK, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<dS, execution_simdgroups<4>> opS;
+    matmul2d<dO, execution_simdgroups<4>> opO;
+    typedef tensor<device half, dextents<int32_t, 2>, tensor_inline> dev_t;
+    typedef tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tg_t;
+    typedef metal::conditional_t<SP, tg_t, dev_t> kv_t;
+    auto cO = opO.template get_destination_cooperative_tensor<tg_t, kv_t, float>();
+    for (uint16_t i = 0; i < cO.get_capacity(); i++) if (cO.is_valid_element(i)) cO[i] = 0;
+
+    // one tile of nk keys at positions kpos[0..nk) (dense: k0 + c)
+    auto tile = [&](uint k0, int nk) {
+        if (SP) {
+            for (uint i = tid; i < (uint)nk * (D / 4); i += 128) {
+                uint c = i / (D / 4), q = i % (D / 4), k = kpos[c];
+                ((threadgroup half4 *)kv)[i] = k < n_max ? ((device const half4 *)(kc + (ulong)k * KD + kh * D))[q] : half4(0);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            tg_t tK(kv, dextents<int32_t, 2>(D, nk));
+            opS.run(tQ, tK, tS);
+        } else {
+            dev_t tK((device half *)kc + (ulong)k0 * KD + kh * D, dextents<int32_t, 2>(D, nk), array<int32_t, 2>({1, (int)KD}));
+            opS.run(tQ, tK, tS);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float s[8], mx = -INFINITY;
+        for (int i = 0; i < 8; i++) {
+            uint c = cq + i, k = SP ? kpos[c] : k0 + c;
+            s[i] = rlive && (int)c < nk && k < nvis && qsa_keep(p, srow, nvis - 1, k) ? ss[r * FA_BK + c] * scale : -INFINITY;
+            mx = max(mx, s[i]);
+        }
+        mx = max(mx, simd_shuffle_xor(mx, 1)); mx = max(mx, simd_shuffle_xor(mx, 2));
+        float mn = max(m, mx), cr = mn == -INFINITY ? 1.0f : exp(m - mn), sum = 0;
+        for (int i = 0; i < 8; i++) {
+            float pr = s[i] == -INFINITY ? 0.0f : exp(s[i] - mn);
+            ps[r * FA_BK + cq + i] = half(pr); sum += pr;
+        }
+        sum += simd_shuffle_xor(sum, 1); sum += simd_shuffle_xor(sum, 2);
+        l = l * cr + sum; m = mn;
+        if ((tid & 3) == 0) rs[r] = cr;
+        if (SP)   // K rows are consumed: the V rows of the same keys take their place
+            for (uint i = tid; i < (uint)nk * (D / 4); i += 128) {
+                uint c = i / (D / 4), q = i % (D / 4), k = kpos[c];
+                ((threadgroup half4 *)kv)[i] = k < n_max ? ((device const half4 *)(vc + (ulong)k * KD + kh * D))[q] : half4(0);
+            }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint16_t i = 0; i < cO.get_capacity(); i++) if (cO.is_valid_element(i)) cO[i] *= rs[cO.get_multidimensional_index(i)[1]];
+        tg_t tP(ps, dextents<int32_t, 2>(nk, FA_BQ), array<int32_t, 2>({1, FA_BK}));
+        if (SP) { tg_t tV(kv, dextents<int32_t, 2>(D, nk)); opO.run(tP, tV, cO); }
+        else {
+            dev_t tV((device half *)vc + (ulong)k0 * KD + kh * D, dextents<int32_t, 2>(D, nk), array<int32_t, 2>({1, (int)KD}));
+            opO.run(tP, tV, cO);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    };
+
+    if (!SP) {
+        for (uint k0 = 0; k0 < n_max; k0 += FA_BK) tile(k0, (int)min((uint)FA_BK, n_max - k0));
+    } else {
+        // union of the pools the group's tokens attend, walked in pool order, 8 pools per tile
+        uint kp = p.kpool, npool = (n_max + kp - 1) / kp, pend[8], np = 0;
+        auto flush = [&](uint n) {
+            if (tid < n * kp) kpos[tid] = pend[tid / kp] * kp + tid % kp;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            tile(0, (int)(n * kp));
+        };
+        for (uint w = 0; w < (npool + 31) / 32; w++) {
+            uint u = 0;
+            for (uint i = 0; i < nt; i++) {
+                uint pos = p.pos0 + t0 + i, nv = (pos + 1) / kp, lim = (pos + kp) / kp;
+                if (nv <= p.top_pools) u |= bits_lt(w, lim);
+                else u |= (sel[(ulong)(t0 + i) * p.nw + w] & bits_lt(w, nv)) | (~bits_lt(w, nv) & bits_lt(w, lim));
+            }
+            while (u) {
+                pend[np++] = 32 * w + ctz(u); u &= u - 1;
+                if (np == 8) { flush(8); np = 0; }
+            }
+        }
+        if (np) flush(np);
+    }
+
+    if ((tid & 3) == 0) rs[r] = l > 0 ? 1.0f / l : 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint16_t i = 0; i < cO.get_capacity(); i++) if (cO.is_valid_element(i)) {
+        auto id = cO.get_multidimensional_index(i);
+        uint d = id[0], row = id[1];
+        if (row >= rows) continue;
+        ulong o = (ulong)(t0 + row / G) * QD + (kh * G + row % G) * D + d;
+        A[p.att_off + o] = cO[i] * rs[row] * sigm(A[p.gate_off + o]);
+    }
+}
+template [[host_name("fa")]] kernel void fa_t<false>(device float *, device const half *, device const half *, constant ATT &,
+                                                     device const half *, device const uint *, uint, uint);
+template [[host_name("fa_sparse")]] kernel void fa_t<true>(device float *, device const half *, device const half *, constant ATT &,
+                                                           device const half *, device const uint *, uint, uint);

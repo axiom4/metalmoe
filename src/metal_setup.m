@@ -1,0 +1,206 @@
+// Metal setup for Qwen4-35B-A3B: compile the kernels, wrap the weights, allocate scratch and state.
+// Weights are not copied: Metal buffers wrap the GGUF mmap (no-copy). The PLE table (11 GB) stays CPU-side.
+#include "metal_gpu.h"
+#include "quant.h"
+#include "kernels_src.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define PAGE 16384ULL
+#define CHUNK_MAX (16ULL << 30)
+
+static kpipe mkpipe(gpu *g, id<MTLLibrary> lib, const char *name) {
+    NSError *err = nil;
+    id<MTLFunction> f = [lib newFunctionWithName:[NSString stringWithUTF8String:name]];
+    kpipe p = f ? [g->dev newComputePipelineStateWithFunction:f error:&err] : nil;
+    if (!p) { fprintf(stderr, "pipeline %s: %s\n", name, err ? err.localizedDescription.UTF8String : "missing"); exit(1); }
+    return p;
+}
+
+static int load_pipelines(gpu *g) {
+    NSError *err = nil;
+    NSString *src = [[NSString alloc] initWithBytes:kernels_metal length:kernels_metal_len encoding:NSUTF8StringEncoding];
+    MTLCompileOptions *opt = [MTLCompileOptions new];
+    opt.languageVersion = MTLLanguageVersion4_0;   // matmul2d tensor ops
+    id<MTLLibrary> lib = [g->dev newLibraryWithSource:src options:opt error:&err];
+    if (!lib) { fprintf(stderr, "metal compile: %s\n", err.localizedDescription.UTF8String); return -1; }
+#define X(name) g->name = mkpipe(g, lib, #name);
+    PIPELINES(X)
+#undef X
+    static const char *wt[WT_N] = { "q8_0", "q4_K", "bf16", "f32" };
+    for (int i = 0; i < WT_N; i++) {
+        char nm[32];
+        snprintf(nm, sizeof nm, "mv_%s", wt[i]);    g->mv[i] = mkpipe(g, lib, nm);
+        snprintf(nm, sizeof nm, "mm_%s", wt[i]);    g->mm[i] = mkpipe(g, lib, nm);
+        snprintf(nm, sizeof nm, "mh64_%s", wt[i]);  g->mh64[i] = mkpipe(g, lib, nm);
+        snprintf(nm, sizeof nm, "mh128_%s", wt[i]); g->mh128[i] = mkpipe(g, lib, nm);
+    }
+    const char *mm = getenv("QWEN4_MM");
+    g->tensor_mm = !(mm && !strcmp(mm, "simd"));
+    return 0;
+}
+
+static int cmp_tensor_off(const void *a, const void *b) {
+    const gtensor *x = *(const gtensor *const *)a, *y = *(const gtensor *const *)b;
+    return x->off < y->off ? -1 : x->off > y->off;
+}
+
+// Wrap the mmap ranges that hold GPU tensors in no-copy buffers of at most CHUNK_MAX; a gap over 256 MB (the PLE table) splits a chunk.
+static void map_weights(gpu *g, qwen4 *m) {
+    for (int s = 0; s < m->n_shards; s++) {
+        gguf *f = &m->shard[s];
+        const gtensor **ts = malloc(f->n_tensors * sizeof *ts); int n = 0;
+        for (uint64_t i = 0; i < f->n_tensors; i++)
+            if (f->t[i].data != m->ple_table.d) ts[n++] = &f->t[i];
+        qsort(ts, n, sizeof *ts, cmp_tensor_off);
+        int i = 0;
+        while (i < n) {
+            uint64_t start = ts[i]->off & ~(PAGE - 1), end = ts[i]->off + gguf_tensor_nbytes(ts[i]);
+            int j = i + 1;
+            while (j < n) {
+                uint64_t e = ts[j]->off + gguf_tensor_nbytes(ts[j]);
+                if (ts[j]->off - end > (256ULL << 20) || e - start > CHUNK_MAX) break;
+                if (e > end) end = e;
+                j++;
+            }
+            end = (end + PAGE - 1) & ~(PAGE - 1);
+            wchunk *c = &g->ch[g->nch++];
+            c->base = f->map + start; c->len = end - start;
+            c->buf = [g->dev newBufferWithBytesNoCopy:(void *)c->base length:c->len options:MTLResourceStorageModeShared deallocator:nil];
+            if (!c->buf) { fprintf(stderr, "no-copy buffer failed (%zu MB)\n", c->len >> 20); exit(1); }
+            i = j;
+        }
+        free(ts);
+    }
+}
+
+// next region of n floats in a buffer being laid out (top = floats used so far), 64-float aligned
+static uint32_t region(size_t *top, size_t n) {
+    uint32_t o = (uint32_t)*top;
+    *top += (n + 63) & ~(size_t)63;
+    return o;
+}
+
+// small f32 weights (norms, conv kernels, dt, A) dequantized into one buffer
+static void load_small_weights(gpu *g, qwen4 *m) {
+    size_t HD = (size_t)m->n_embd * m->hc, Dk = m->ssm_d_state, C = Dk * m->ssm_n_group * 2 + Dk * m->ssm_dt_rank, top = 0;
+    for (int il = 0; il < m->n_layer; il++) {
+        layer *l = &m->L[il]; soffs *so = &g->so[il];
+        so->hc_attn_norm = region(&top, HD); so->hc_ffn_norm = region(&top, HD);
+        if (l->recurrent) {
+            so->conv = region(&top, m->ssm_conv_k * C); so->dtb = region(&top, m->ssm_dt_rank);
+            so->a = region(&top, m->ssm_dt_rank); so->ssm_norm = region(&top, Dk);
+        } else { so->qn = region(&top, m->head_dim); so->kn = region(&top, m->head_dim); }
+        if (l->compress > 0) { so->iqn = region(&top, m->idx_dim); so->ikn = region(&top, m->idx_dim); }
+        if (l->ple) {
+            so->ple_wk = region(&top, HD); so->ple_wq = region(&top, HD); so->ple_wc = region(&top, HD);
+            so->ple_conv = region(&top, m->ple_conv_k * HD);
+        }
+    }
+    g->s_out_norm = region(&top, HD);
+    g->S = [g->dev newBufferWithLength:top * 4 options:MTLResourceStorageModeShared];
+    float *S = g->S.contents;
+#define FILL(off, w, n) dequant_row((w).type, (w).d, S + (off), (n))
+    for (int il = 0; il < m->n_layer; il++) {
+        layer *l = &m->L[il]; soffs *so = &g->so[il];
+        FILL(so->hc_attn_norm, l->hc_attn_norm, HD); FILL(so->hc_ffn_norm, l->hc_ffn_norm, HD);
+        if (l->recurrent) {
+            FILL(so->conv, l->conv1d, m->ssm_conv_k * C); FILL(so->dtb, l->dt_bias, m->ssm_dt_rank);
+            FILL(so->a, l->ssm_a, m->ssm_dt_rank); FILL(so->ssm_norm, l->ssm_norm, Dk);
+        } else { FILL(so->qn, l->q_norm, m->head_dim); FILL(so->kn, l->k_norm, m->head_dim); }
+        if (l->compress > 0) { FILL(so->iqn, l->idx_qn, m->idx_dim); FILL(so->ikn, l->idx_kn, m->idx_dim); }
+        if (l->ple) {
+            FILL(so->ple_wk, l->ple_norm_key, HD); FILL(so->ple_wq, l->ple_norm_query, HD);
+            FILL(so->ple_wc, l->ple_norm_conv, HD); FILL(so->ple_conv, l->ple_conv1d, m->ple_conv_k * HD);
+        }
+    }
+    FILL(g->s_out_norm, m->out_hc_norm, HD);
+#undef FILL
+}
+
+// per-block scratch: activations, int lists, packed half activations, CPU staging
+static void alloc_scratch(gpu *g, qwen4 *m) {
+    size_t E = m->n_embd, H = m->hc, HD = E * H, Dk = m->ssm_d_state, HV = m->ssm_dt_rank;
+    size_t C = Dk * m->ssm_n_group * 2 + Dk * HV, VD = Dk * HV, QD = (size_t)m->n_head * m->head_dim;
+    size_t KD = (size_t)m->n_head_kv * m->head_dim, K = m->n_expert_used, FF = m->n_ff_exp, NPLE = (size_t)m->ple_n_heads * m->ple_head_dim;
+    size_t top = 0;
+#define TZ(n) region(&top, (size_t)(n) * T_MAX)
+    g->res = TZ(HD); g->xn = TZ(HD); g->lo = TZ(m->hc_lr + H); g->inj = TZ(H); g->gate = TZ(HD); g->cur = TZ(E); g->blk = TZ(E);
+    g->qkvz = TZ(C + VD); g->ba = TZ(2 * HV); g->conv = TZ(C); g->o = TZ(VD);
+    g->gw = TZ(VD); g->gu = TZ(VD); g->gaq = TZ(HV * 64); g->gg = TZ(HV);
+    g->qf = TZ(2 * QD); g->kraw = TZ(KD); g->vraw = TZ(KD); g->q = TZ(QD); g->qh = TZ(QD / 2); g->gt = TZ(QD); g->att = TZ(QD);
+    g->attp = region(&top, (size_t)MV_MAX_T * m->n_head * ATT_SPLIT_MAX * (m->head_dim + 2));
+    g->kri = TZ(m->idx_dim); g->qi = TZ((size_t)m->idx_n_head * m->idx_dim);
+    g->lg = TZ(m->n_expert); g->w = TZ(K); g->ea = TZ(K * FF); g->eb = TZ(K * FF); g->eo = TZ(K * E);
+    g->sa = TZ(m->n_ff_shexp); g->sb = TZ(m->n_ff_shexp); g->sh = TZ(E); g->sg = TZ(1);
+    g->emb = TZ(NPLE); g->pkey = TZ(HD); g->pval = TZ(E); g->pgated = TZ(HD); g->pnrm = TZ(HD);
+    g->logits = region(&top, m->n_vocab);
+#undef TZ
+    g->act = [g->dev newBufferWithLength:top * 4 options:MTLResourceStorageModeShared];
+
+    g->i_ids = 0; g->i_list = T_MAX * K; g->i_cnt = g->i_list + m->n_expert * T_MAX;
+    g->i_offs = g->i_cnt + m->n_expert; g->i_prow = g->i_offs + m->n_expert;
+    g->I = [g->dev newBufferWithLength:(g->i_prow + (size_t)T_MAX * K) * 4 options:MTLResourceStorageModeShared];
+
+    size_t xw = K * (E > FF ? E : FF);   // widest packed row set per token: MoE entries, or a dense input
+    size_t dense[] = { HD, VD, 2 * QD, QD, C + VD, (size_t)m->n_ff_shexp };
+    for (int i = 0; i < 6; i++) if (dense[i] > xw) xw = dense[i];
+    g->xh = [g->dev newBufferWithLength:(size_t)T_MAX * xw * 2 options:MTLResourceStorageModePrivate];
+
+    for (int i = 0; i < 2; i++)
+        g->stg[i] = [g->dev newBufferWithLength:(size_t)T_MAX * (HD + NPLE) * 4 options:MTLResourceStorageModeShared];
+}
+
+// state carried across blocks: recurrent states, K/V and indexer caches, PLE conv history
+static void alloc_state(gpu *g, qwen4 *m) {
+    size_t Dk = m->ssm_d_state, C = Dk * m->ssm_n_group * 2 + Dk * m->ssm_dt_rank, KD = (size_t)m->n_head_kv * m->head_dim;
+    size_t HD = (size_t)m->n_embd * m->hc;
+    for (int il = 0; il < m->n_layer; il++) {
+        layer *l = &m->L[il];
+        if (l->recurrent) {
+            g->conv_state[il] = [g->dev newBufferWithLength:(m->ssm_conv_k - 1) * C * 4 options:MTLResourceStorageModeShared];
+            g->ssm_state[il] = [g->dev newBufferWithLength:m->ssm_dt_rank * Dk * Dk * 4 options:MTLResourceStorageModeShared];
+            continue;
+        }
+        g->kc[il] = [g->dev newBufferWithLength:(size_t)m->n_ctx * KD * 2 options:MTLResourceStorageModePrivate];
+        g->vc[il] = [g->dev newBufferWithLength:(size_t)m->n_ctx * KD * 2 options:MTLResourceStorageModePrivate];
+        if (l->compress > 0) {
+            int kp = l->compress;
+            g->ikr[il] = [g->dev newBufferWithLength:(size_t)m->n_ctx * m->idx_dim * 4 options:MTLResourceStorageModePrivate];
+            g->ikp[il] = [g->dev newBufferWithLength:(size_t)(m->n_ctx / kp + 1) * m->idx_dim * 4 options:MTLResourceStorageModePrivate];
+            uint32_t nw = (uint32_t)((m->n_ctx / kp + 31) / 32);
+            if (nw > g->nw) g->nw = nw;
+        }
+    }
+    if (g->nw) {
+        g->sel = [g->dev newBufferWithLength:(size_t)T_MAX * g->nw * 4 options:MTLResourceStorageModePrivate];
+        g->sc = [g->dev newBufferWithLength:(size_t)T_MAX * g->nw * 32 * 4 options:MTLResourceStorageModePrivate];
+    } else g->sel = g->sc = [g->dev newBufferWithLength:4 options:MTLResourceStorageModePrivate];
+    g->hist = [g->dev newBufferWithLength:(size_t)(m->ple_conv_k - 1) * m->ple_ngram * HD * 4 options:MTLResourceStorageModeShared];
+}
+
+int qwen4_gpu_init(qwen4 *m) {
+    gpu *g = calloc(1, sizeof *g);
+    g->dev = MTLCreateSystemDefaultDevice();
+    if (!g->dev) return -1;
+    g->cq = [g->dev newCommandQueue];
+    if (load_pipelines(g)) return -1;
+    map_weights(g, m);
+    load_small_weights(g, m);
+    alloc_scratch(g, m);
+    alloc_state(g, m);
+    m->gpu = g;
+    qwen4_gpu_reset(m);
+    return 0;
+}
+
+void qwen4_gpu_reset(qwen4 *m) {
+    gpu *g = m->gpu;
+    for (int il = 0; il < m->n_layer; il++) if (m->L[il].recurrent) {
+        memset(g->conv_state[il].contents, 0, g->conv_state[il].length);
+        memset(g->ssm_state[il].contents, 0, g->ssm_state[il].length);
+    }
+    memset(g->hist.contents, 0, g->hist.length);
+    m->n_past = 0;
+}

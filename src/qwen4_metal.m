@@ -1,0 +1,378 @@
+// Metal forward pass for Qwen4-35B-A3B. Host side only: the math lives in src/kernels/*.metal.
+// qwen4_eval_gpu evaluates tokens in blocks of up to T_MAX (prefill) or one at a time (decode, T = 1).
+// One block = one command buffer: per layer PLE, hyper-connection mix, DeltaNet or attention, MoE.
+#include "metal_gpu.h"
+#include "quant.h"
+#include <stdio.h>
+#include <dispatch/dispatch.h>
+#include <stdlib.h>
+#include <string.h>
+
+// ---------------------------------------------------------------- encoding helpers
+// One block being encoded. stage() may swap cb and e (profiling), so encoders always go through the pass.
+typedef struct {
+    qwen4 *m; gpu *g;
+    id<MTLCommandBuffer> cb; id<MTLComputeCommandEncoder> e;
+    int T, pos0;   // tokens in the block, position of the first
+} pass;
+
+static void bind(pass *b, int i, id<MTLBuffer> buf) { [b->e setBuffer:buf offset:0 atIndex:i]; }
+static void bind_at(pass *b, int i, id<MTLBuffer> buf, size_t byte_off) { [b->e setBuffer:buf offset:byte_off atIndex:i]; }
+#define ARGS(b, i, p) [(b)->e setBytes:&(p) length:sizeof(p) atIndex:(i)]
+static void run3(pass *b, kpipe p, NSUInteger gx, NSUInteger gy, NSUInteger gz, NSUInteger threads) {
+    [b->e setComputePipelineState:p];
+    [b->e dispatchThreadgroups:MTLSizeMake(gx, gy, gz) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+}
+static void run(pass *b, kpipe p, NSUInteger groups, NSUInteger threads) { run3(b, p, groups, 1, 1, threads); }
+static void grid(pass *b, kpipe p, NSUInteger n) { run(b, p, (n + 255) / 256, 256); }   // one thread per element
+
+// ---------------------------------------------------------------- profiling (QWEN4_PROF=1)
+// Splits the command buffer at each stage boundary and sums GPU time per label; off by default (one buffer per block).
+#define NPROF 16
+static const char *prof_name[NPROF]; static double prof_t[NPROF]; static int prof_on = -1;
+static void stage(pass *b, int id, const char *name) {
+    if (prof_on < 0) prof_on = getenv("QWEN4_PROF") != NULL;
+    if (!prof_on) return;
+    [b->e endEncoding]; [b->cb commit]; [b->cb waitUntilCompleted];
+    prof_name[id] = name; prof_t[id] += b->cb.GPUEndTime - b->cb.GPUStartTime;
+    b->cb = [b->g->cq commandBuffer]; b->e = [b->cb computeCommandEncoder];
+}
+void qwen4_gpu_prof_dump(void) {
+    double tot = 0; for (int i = 0; i < NPROF; i++) tot += prof_t[i];
+    for (int i = 0; i < NPROF; i++) if (prof_name[i]) fprintf(stderr, "  %-14s %8.1f ms %5.1f%%\n", prof_name[i], prof_t[i] * 1e3, 100 * prof_t[i] / tot);
+    memset(prof_t, 0, sizeof prof_t);
+}
+
+// ---------------------------------------------------------------- matmuls
+static int wtype(int t) {
+    switch (t) {
+    case T_Q8_0: return WT_Q8_0;
+    case T_Q4_K: return WT_Q4_K;
+    case T_BF16: return WT_BF16;
+    case T_F32: return WT_F32;
+    }
+    fprintf(stderr, "no GPU matmul for type %d\n", t); exit(1);
+}
+
+static wchunk *chunk_of(gpu *g, const W *w) {
+    const uint8_t *p = w->d;
+    for (int i = 0; i < g->nch; i++) if (p >= g->ch[i].base && p < g->ch[i].base + g->ch[i].len) return &g->ch[i];
+    fprintf(stderr, "weight not in a GPU chunk\n"); exit(1);
+}
+
+// rows of X as half into g->xh, for mh: dense (T rows from x) or list (MoE entries in packed order)
+static void pack(pass *b, uint32_t n_in, uint32_t rows, uint32_t x, uint32_t xs, int list, uint32_t x_div) {
+    gpu *g = b->g;
+    PK p = { .n_in = n_in, .rows = rows, .x_off = x, .x_stride = xs, .use_list = list, .prow_off = g->i_prow, .x_div = x_div };
+    bind(b, 0, g->act); bind(b, 1, g->I); ARGS(b, 2, p); bind(b, 3, g->xh);
+    grid(b, g->pack_half, (NSUInteger)rows * n_in / 4);
+}
+
+// Y[T][n_out] = X[T][n_in] W^T. x/y: offsets in act; strides in floats (0: n_in / n_out); n_out 0: every row of W.
+// matvec for small T, else the tensor matmul (after packing X as half) or the simdgroup one.
+static void matmul(pass *b, const W *w, uint32_t x, uint32_t y, int T, uint32_t xs, uint32_t ys, int64_t n_out) {
+    gpu *g = b->g;
+    wchunk *c = chunk_of(g, w);
+    int wt = wtype(w->type);
+    uint32_t n_in = (uint32_t)w->ne0, no = (uint32_t)(n_out ? n_out : w->ne1);
+    uint64_t off = (uint64_t)((const uint8_t *)w->d - c->base);
+    if (!xs) xs = n_in;
+    if (!ys) ys = no;
+    bool tensor = T > MV_MAX_T && g->tensor_mm;
+    if (tensor) pack(b, n_in, T, x, xs, 0, 1);
+    bind(b, 0, c->buf); bind(b, 1, g->act); bind(b, 2, g->I);
+    if (T <= MV_MAX_T) {
+        MV p = { .n_in = n_in, .n_out = no, .w_off = off, .x_off = x, .x_stride = xs, .y_off = y, .y_stride = ys };
+        ARGS(b, 3, p);
+        run3(b, g->mv[wt], (no + 7) / 8, T, 1, 256);
+        return;
+    }
+    MM p = { .n_in = n_in, .n_out = no, .w_off = off, .row_bytes = row_bytes(w->type, n_in), .x_off = x, .x_stride = xs,
+             .y_off = y, .y_stride = ys, .T = T, .x_div = 1 };
+    ARGS(b, 3, p);
+    if (tensor) { bind(b, 4, g->xh); run3(b, g->mh128[wt], (no + 63) / 64, (T + 127) / 128, 1, 128); }
+    else run3(b, g->mm[wt], (no + 63) / 64, (T + 31) / 32, 1, 128);
+}
+
+// matmul with f32 activations, for outputs that pick discrete choices (router, indexer) where half inputs flip near-ties
+static void matmul_f32(pass *b, const W *w, uint32_t x, uint32_t y, int T, uint32_t xs, uint32_t ys, int64_t n_out) {
+    int t = b->g->tensor_mm; b->g->tensor_mm = 0;
+    matmul(b, w, x, y, T, xs, ys, n_out);
+    b->g->tensor_mm = t;
+}
+
+// MoE expert matmul over the T*K routed entries; entry v = token * K + slot reads x row v / x_div, writes y row v.
+// T = 1: matvec on the K selected experts. T > 1: per expert over its entry list (moe_lists, and moe_offs for mh).
+static void matmul_exp(pass *b, const W *w, uint32_t x, uint32_t y, uint32_t xs, uint32_t x_div, uint32_t n_out) {
+    gpu *g = b->g; qwen4 *m = b->m;
+    wchunk *c = chunk_of(g, w);
+    int wt = wtype(w->type), T = b->T, K = m->n_expert_used;
+    uint32_t n_in = (uint32_t)w->ne0;
+    uint64_t rb = row_bytes(w->type, n_in), off = (uint64_t)((const uint8_t *)w->d - c->base), es = rb * w->ne1;
+    if (T > 1 && g->tensor_mm) pack(b, n_in, (uint32_t)T * K, x, xs, 1, x_div);
+    bind(b, 0, c->buf); bind(b, 1, g->act); bind(b, 2, g->I);
+    if (T == 1) {   // x_div == K: every slot reads the token's row (stride 0); x_div == 1: slot k reads row k
+        MV p = { .n_in = n_in, .n_out = n_out, .w_off = off, .e_stride = es, .x_off = x, .x_stride = x_div == 1 ? xs : 0,
+                 .y_off = y, .y_stride = n_out };
+        ARGS(b, 3, p);
+        run3(b, g->mv[wt], (n_out + 7) / 8, K, 1, 256);
+        return;
+    }
+    MM p = { .n_in = n_in, .n_out = n_out, .w_off = off, .e_stride = es, .row_bytes = rb, .x_off = x, .x_stride = xs,
+             .y_off = y, .y_stride = n_out, .T = T, .use_list = 1, .list_off = g->i_list, .cnt_off = g->i_cnt,
+             .list_stride = T_MAX, .x_div = x_div, .offs_off = g->i_offs };
+    ARGS(b, 3, p);
+    if (g->tensor_mm) { bind(b, 4, g->xh); run3(b, g->mh64[wt], (n_out + 63) / 64, (T + 63) / 64, m->n_expert, 128); }
+    else run3(b, g->mm[wt], (n_out + 63) / 64, (T + 31) / 32, m->n_expert, 128);
+}
+
+// ---------------------------------------------------------------- hyper-connections
+// H residual streams in res -> block input cur: RMS norm per stream, low-rank down/up projections, gated mean.
+// Also leaves the per-stream inject weights for hc_combine.
+static void hc_mix(pass *b, uint32_t s_norm, const W *down, const W *up) {
+    gpu *g = b->g; qwen4 *m = b->m; int T = b->T;
+    uint32_t E = m->n_embd, H = m->hc, n_lo = (uint32_t)down->ne1;
+    RMS r = { .n = E, .x_off = g->res, .y_off = g->xn, .g_off = s_norm, .g_rows = H, .eps = m->eps };
+    bind(b, 0, g->act); bind(b, 1, g->S); ARGS(b, 2, r);
+    run(b, g->rms_rows, T * H, 256);
+    matmul(b, down, g->xn, g->lo, T, 0, n_lo, 0);
+    HC h = { .E = E, .H = H, .LR = m->hc_lr, .n_lo = n_lo, .T = T, .xn_off = g->xn, .lo_off = g->lo, .gate_off = g->gate,
+             .inj_off = g->inj, .out_off = g->cur, .res_off = g->res, .blk_off = g->blk };
+    bind(b, 0, g->act); ARGS(b, 1, h);
+    grid(b, g->hc_lo, T * n_lo);
+    matmul(b, up, g->lo, g->gate, T, n_lo, 0, 0);
+    bind(b, 0, g->act); ARGS(b, 1, h);
+    grid(b, g->hc_out, T * E);
+}
+// res[t][s] += blk[t] * 2 sigmoid(inject[t][s])
+static void hc_combine(pass *b) {
+    gpu *g = b->g; qwen4 *m = b->m;
+    HC h = { .E = m->n_embd, .H = m->hc, .LR = m->hc_lr, .T = b->T, .xn_off = g->xn, .lo_off = g->lo, .gate_off = g->gate,
+             .inj_off = g->inj, .out_off = g->cur, .res_off = g->res, .blk_off = g->blk };
+    bind(b, 0, g->act); ARGS(b, 1, h);
+    grid(b, g->hc_combine, b->T * m->n_embd * m->hc);
+}
+
+// ---------------------------------------------------------------- layer parts
+// per-layer embeddings: project the block's PLE rows, gate them against each residual stream, dilated conv into res
+static void encode_ple(pass *b, int il) {
+    gpu *g = b->g; qwen4 *m = b->m; const layer *l = &m->L[il]; const soffs *so = &g->so[il]; int T = b->T;
+    matmul(b, &l->ple_key, g->emb, g->pkey, T, 0, 0, 0);
+    matmul(b, &l->ple_value, g->emb, g->pval, T, 0, 0, 0);
+    PLE p = { .E = m->n_embd, .H = m->hc, .K = m->ple_conv_k, .dil = m->ple_ngram, .hist = (m->ple_conv_k - 1) * m->ple_ngram,
+              .T = T, .key_off = g->pkey, .val_off = g->pval, .res_off = g->res, .gated_off = g->pgated, .nrm_off = g->pnrm,
+              .wk_off = so->ple_wk, .wq_off = so->ple_wq, .wc_off = so->ple_wc, .wconv_off = so->ple_conv, .eps = m->eps };
+    bind(b, 0, g->act); bind(b, 1, g->S); ARGS(b, 2, p);
+    run(b, g->ple_gate, T * m->hc, 256);
+    bind(b, 2, g->hist); ARGS(b, 3, p);
+    grid(b, g->ple_conv, m->n_embd * m->hc);
+}
+
+// Gated DeltaNet: cur -> blk. Projections, causal conv, l2 norm of q/k, delta rule (chunked on the tensor units for
+// prefill, token by token otherwise) with the gated RMS norm, output projection.
+static void encode_deltanet(pass *b, int il) {
+    gpu *g = b->g; qwen4 *m = b->m; const layer *l = &m->L[il]; const soffs *so = &g->so[il]; int T = b->T;
+    uint32_t Dk = m->ssm_d_state, HK = m->ssm_n_group, HV = m->ssm_dt_rank, C = 2 * HK * Dk + HV * Dk;
+    matmul(b, &l->qkvz, g->cur, g->qkvz, T, 0, 0, 0);
+    matmul(b, &l->beta_alpha, g->cur, g->ba, T, 0, 0, 0);
+    stage(b, 2, "lin_proj");
+    LIN p = { .C = C, .K = m->ssm_conv_k, .QZ = C + HV * Dk, .T = T, .x_off = g->qkvz, .out_off = g->conv, .w_off = so->conv,
+              .Dk = Dk, .HK = HK, .HV = HV, .ba_off = g->ba, .z_off = g->qkvz + C, .o_off = g->o, .dtb_off = so->dtb,
+              .a_off = so->a, .nw_off = so->ssm_norm, .eps = m->eps, .w_s = g->gw, .u_s = g->gu, .aq_s = g->gaq, .g_s = g->gg };
+    bind(b, 0, g->act); bind(b, 1, g->S); bind(b, 2, g->conv_state[il]); ARGS(b, 3, p);
+    grid(b, g->ssm_conv, C);
+    ARGS(b, 1, p);
+    run(b, g->l2_heads, T * 2 * HK, Dk);
+    stage(b, 3, "conv_l2");
+    bind(b, 0, g->act); bind(b, 1, g->S); bind(b, 2, g->ssm_state[il]); ARGS(b, 3, p);
+    if (g->tensor_mm && T > MV_MAX_T && Dk == 128) {   // 64-token chunks, 32 state columns per threadgroup
+        run(b, g->gdn_prep, (NSUInteger)((T + 63) / 64) * HV, 128);
+        run(b, g->gdn_chunk, HV * (Dk / 32), 128);
+        run(b, g->gdn_norm, (NSUInteger)T * HV, Dk);
+    } else
+        run(b, g->delta_rule, HV, 4 * Dk);
+    stage(b, 4, "delta_rule");
+    matmul(b, &l->ssm_out, g->o, g->blk, T, 0, 0, 0);
+    stage(b, 2, "lin_proj");
+}
+
+// QSA indexer: cache the block's raw and pooled keys; once a token sees more than top_pools pools, select its pools.
+// Fills the QSA fields of the attention params.
+static void encode_indexer(pass *b, int il, ATT *att) {
+    gpu *g = b->g; qwen4 *m = b->m; const layer *l = &m->L[il]; const soffs *so = &g->so[il]; int T = b->T;
+    uint32_t kp = l->compress, top = m->idx_top_k / kp, NH = m->idx_n_head, D = m->idx_dim;
+    uint32_t j_lo = (uint32_t)b->pos0 / kp, j_hi = (uint32_t)(b->pos0 + T) / kp;   // pools completed by this block
+    // selection is discrete, like the router: f32 activations
+    matmul_f32(b, &l->idx_k, g->cur, g->kri, T, 0, 0, 0);
+    matmul_f32(b, &l->idx_q, g->cur, g->qi, T, 0, 0, 0);
+    IDX p = { .T = T, .pos0 = b->pos0, .NH = NH, .D = D, .n_rot = m->n_rot, .kpool = kp, .top_pools = top, .nw = g->nw,
+              .kr_off = g->kri, .q_off = g->qi, .qn_off = so->iqn, .kn_off = so->ikn, .sc_stride = g->nw * 32, .j_lo = j_lo,
+              .eps = m->eps, .base = m->rope_base };
+    bind(b, 0, g->act); bind(b, 1, g->S); bind(b, 2, g->ikr[il]); ARGS(b, 3, p); bind(b, 4, g->ikp[il]);
+    run(b, g->idx_prep, T * (NH + 1), D);
+    if (j_hi > j_lo) run(b, g->idx_pool, j_hi - j_lo, D);
+    att->kpool = kp; att->top_pools = top;
+    if (j_hi > top) {
+        bind(b, 1, g->ikp[il]); bind(b, 2, g->sc); bind(b, 4, g->sel);
+        run(b, g->idx_select, T, 1024);
+        att->use_sel = 1;
+    }
+}
+
+// Full attention: cur -> blk. Projections, q/k norm + rope (K/V into the cache), indexer, attention, output projection.
+static void encode_attention(pass *b, int il) {
+    gpu *g = b->g; qwen4 *m = b->m; const layer *l = &m->L[il]; const soffs *so = &g->so[il]; int T = b->T;
+    matmul(b, &l->wq, g->cur, g->qf, T, 0, 0, 0);
+    matmul(b, &l->wk, g->cur, g->kraw, T, 0, 0, 0);
+    matmul(b, &l->wv, g->cur, g->vraw, T, 0, 0, 0);
+    stage(b, 5, "attn_proj");
+    ATT p = { .D = m->head_dim, .NH = m->n_head, .NKV = m->n_head_kv, .n_rot = m->n_rot, .pos0 = b->pos0, .T = T,
+              .qf_off = g->qf, .k_off = g->kraw, .v_off = g->vraw, .q_off = g->q, .gate_off = g->gt, .att_off = g->att,
+              .qn_off = so->qn, .kn_off = so->kn, .eps = m->eps, .base = m->rope_base, .kpool = 1, .nw = g->nw,
+              .n_split = 1, .part_off = g->attp };
+    if (l->compress > 0) { encode_indexer(b, il, &p); stage(b, 11, "indexer"); }
+    bind(b, 0, g->act); bind(b, 1, g->S); bind(b, 2, g->kc[il]); bind(b, 3, g->vc[il]); ARGS(b, 4, p);
+    bind_at(b, 5, g->act, (size_t)g->qh * 4);
+    run(b, g->attn_prep, T * (m->n_head + m->n_head_kv), m->head_dim);
+    bind(b, 1, g->kc[il]); bind(b, 2, g->vc[il]); ARGS(b, 3, p); bind(b, 5, g->sel);
+    int G = m->n_head / m->n_head_kv;
+    if (g->tensor_mm && T > MV_MAX_T && m->head_dim == 256 && G <= 32) {   // fa: 32 rows = 32/G tokens x G heads
+        int QT = 32 / G;
+        // gathering only the selected pools pays once the masked dense walk covers > 4x the budget (measured: slower at 6k, faster at 12k)
+        // QWEN4_FA_DENSE: always the masked dense walk (tests/sparse_cmp compares the two)
+        bool sparse = p.use_sel && (uint32_t)(b->pos0 + T) / p.kpool > 4 * p.top_pools && !getenv("QWEN4_FA_DENSE");
+        bind_at(b, 4, g->act, (size_t)g->qh * 4);
+        run(b, sparse ? g->fa_sparse : g->fa, (NSUInteger)((T + QT - 1) / QT) * m->n_head_kv, 128);
+    } else {   // QT query tokens share each K/V tile: 32 * (NH/NKV) * QT threads <= 1024
+        int QT = T >= 4 && 32 * G * 4 <= 1024 ? 4 : 1;
+        // split-K: NKV threadgroups alone leave most of the GPU idle at long context
+        int ns = (b->pos0 + T) / ATT_SPLIT_KEYS;
+        p.n_split = T <= MV_MAX_T ? (ns < 1 ? 1 : ns > ATT_SPLIT_MAX ? ATT_SPLIT_MAX : ns) : 1;
+        ARGS(b, 3, p);
+        run(b, g->attn, (NSUInteger)((T + QT - 1) / QT) * m->n_head_kv * p.n_split, 32 * G * QT);
+        if (p.n_split > 1) run(b, g->attn_merge, T * m->n_head, m->head_dim);
+    }
+    stage(b, 6, "attn");
+    matmul(b, &l->wo, g->att, g->blk, T, 0, 0, 0);
+    stage(b, 5, "attn_proj");
+}
+
+// MoE: cur -> blk. Router top-K, routed experts (SwiGLU), shared expert with its sigmoid gate, weighted sum.
+static void encode_moe(pass *b, int il) {
+    gpu *g = b->g; qwen4 *m = b->m; const layer *l = &m->L[il]; int T = b->T;
+    uint32_t E = m->n_embd, K = m->n_expert_used, FF = m->n_ff_exp, NE = m->n_expert;
+    matmul_f32(b, &l->gate_inp, g->cur, g->lg, T, 0, 0, 0);   // router: half activations flip near-tie picks
+    MOE p = { .NE = NE, .K = K, .E = E, .FF = FF, .T = T, .lg_off = g->lg, .ids_off = g->i_ids, .w_off = g->w,
+              .a_off = g->ea, .b_off = g->eb, .n_ab = T * K * FF, .eo_off = g->eo, .sh_off = g->sh, .sg_off = g->sg,
+              .out_off = g->blk, .list_off = g->i_list, .cnt_off = g->i_cnt, .list_stride = T_MAX };
+    bind(b, 0, g->act); bind(b, 1, g->I); ARGS(b, 2, p);
+    run(b, g->router_topk, T, 256);
+    if (T > 1) {   // per-expert entry lists; for mh also their packed row offsets
+        bind(b, 0, g->I); ARGS(b, 1, p);
+        run(b, g->moe_lists, NE, 1024);
+        if (g->tensor_mm) { ARGS(b, 2, g->i_offs); ARGS(b, 3, g->i_prow); run(b, g->moe_offs, 1, NE); }
+    }
+    stage(b, 7, "router");
+    matmul_exp(b, &l->gate_exps, g->cur, g->ea, E, K, FF);
+    matmul_exp(b, &l->up_exps, g->cur, g->eb, E, K, FF);
+    bind(b, 0, g->act); ARGS(b, 1, p);
+    grid(b, g->swiglu, T * K * FF);
+    matmul_exp(b, &l->down_exps, g->ea, g->eo, FF, 1, E);
+    stage(b, 8, "experts");
+    matmul(b, &l->gate_shexp, g->cur, g->sa, T, 0, 0, 0);
+    matmul(b, &l->up_shexp, g->cur, g->sb, T, 0, 0, 0);
+    MOE ps = p; ps.a_off = g->sa; ps.b_off = g->sb; ps.n_ab = T * m->n_ff_shexp;
+    bind(b, 0, g->act); ARGS(b, 1, ps);
+    grid(b, g->swiglu, T * m->n_ff_shexp);
+    matmul(b, &l->down_shexp, g->sa, g->sh, T, 0, 0, 0);
+    W gs = l->gate_inp_shexp; gs.ne1 = 1;   // the shared-expert gate: one output
+    matmul(b, &gs, g->cur, g->sg, T, 0, 1, 0);
+    bind(b, 0, g->act); ARGS(b, 1, p);
+    grid(b, g->moe_sum, T * E);
+}
+
+// ---------------------------------------------------------------- one block of T tokens
+// CPU side of a block starting at m->n_past: embedding rows and PLE gathers into stg[slot] (they only need token ids)
+static void gather_block(qwen4 *m, const int32_t *toks, int T, int slot) {
+    gpu *g = m->gpu;
+    struct timespec t0_; clock_gettime(CLOCK_MONOTONIC, &t0_);
+    int E = m->n_embd, H = m->hc, HD = E * H, pos0 = m->n_past;
+    float *res = g->stg[slot].contents, *emb = res + (size_t)T_MAX * HD;
+    size_t rb = row_bytes(m->tok_embd.type, E);
+    for (int t = 0; t < T; t++) m->tokens[pos0 + t] = toks[t];
+    // parallel: the PLE rows are random reads in an 11.5 GB mmap, page faults dominate
+    dispatch_apply((size_t)T, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t t) {
+        float *r = res + t * HD;
+        dequant_row(m->tok_embd.type, (const uint8_t *)m->tok_embd.d + (size_t)toks[t] * rb, r, E);
+        for (int s = 1; s < H; s++) memcpy(r + s * E, r, E * sizeof(float));
+        ple_gather(m, pos0 + (int)t, emb + t * m->ple_n_heads * m->ple_head_dim);
+    });
+    struct timespec t1_; clock_gettime(CLOCK_MONOTONIC, &t1_);
+    if (getenv("QWEN4_PROF")) fprintf(stderr, "gather T=%d: %.1f ms\n", T, (t1_.tv_sec - t0_.tv_sec) * 1e3 + (t1_.tv_nsec - t0_.tv_nsec) * 1e-6);
+}
+
+// GPU side: encode and commit the block gathered in stg[slot]; advances n_past. The caller waits on the returned buffer.
+static id<MTLCommandBuffer> encode_block(qwen4 *m, int T, int slot) {
+    gpu *g = m->gpu;
+    pass b = { .m = m, .g = g, .T = T, .pos0 = m->n_past };
+    size_t HD = (size_t)m->n_embd * m->hc, ne = (size_t)m->ple_n_heads * m->ple_head_dim;
+    b.cb = [g->cq commandBuffer];
+    id<MTLBlitCommandEncoder> bl = [b.cb blitCommandEncoder];
+    [bl copyFromBuffer:g->stg[slot] sourceOffset:0 toBuffer:g->act destinationOffset:(size_t)g->res * 4 size:T * HD * 4];
+    [bl copyFromBuffer:g->stg[slot] sourceOffset:T_MAX * HD * 4 toBuffer:g->act destinationOffset:(size_t)g->emb * 4 size:T * ne * 4];
+    [bl endEncoding];
+    b.e = [b.cb computeCommandEncoder];
+    for (int il = 0; il < m->n_layer; il++) {
+        layer *l = &m->L[il]; soffs *so = &g->so[il];
+        if (l->ple) encode_ple(&b, il);
+        stage(&b, 0, "ple");
+        hc_mix(&b, so->hc_attn_norm, &l->hc_attn_down_inject, &l->hc_attn_up);
+        stage(&b, 1, "hc");
+        if (l->recurrent) encode_deltanet(&b, il); else encode_attention(&b, il);
+        hc_combine(&b);
+        stage(&b, 1, "hc");
+        hc_mix(&b, so->hc_ffn_norm, &l->hc_ffn_down_inject, &l->hc_ffn_up);
+        stage(&b, 1, "hc");
+        encode_moe(&b, il);
+        hc_combine(&b);
+        stage(&b, 9, "shexp_sum");
+    }
+    hc_mix(&b, g->s_out_norm, &m->out_hc_down, &m->out_hc_up);
+    matmul(&b, &m->output, g->cur + (uint32_t)(T - 1) * m->n_embd, g->logits, 1, 0, 0, 0);   // logits of the last token only
+    stage(&b, 10, "head");
+    [b.e endEncoding];
+    [b.cb commit];
+    m->n_past += T;
+    return b.cb;
+}
+
+static int finish(id<MTLCommandBuffer> cb) {
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusError) return 0;
+    fprintf(stderr, "GPU error: %s\n", cb.error.localizedDescription.UTF8String);
+    return -1;
+}
+
+// Evaluate n tokens in blocks of T_MAX; returns the logits after the last one.
+// Block i+1 is gathered on the CPU while the GPU runs block i; slot i % 2 is reused only after block i - 1 completed.
+float *qwen4_eval_gpu(qwen4 *m, const int32_t *toks, int n) {
+    if (n <= 0 || m->n_past + n > m->n_ctx) return NULL;
+    gpu *g = m->gpu;
+    // the remainder block goes first: its gather cannot overlap anything, the full blocks' gathers overlap the GPU
+    int first = n - (n - 1) / T_MAX * T_MAX;
+    gather_block(m, toks, first, 0);
+    id<MTLCommandBuffer> cur = encode_block(m, first, 0);
+    for (int j = first, k = 1; ; j += T_MAX, k++) {
+        id<MTLCommandBuffer> next = nil;
+        if (j < n) {
+            gather_block(m, toks + j, T_MAX, k & 1);
+            next = encode_block(m, T_MAX, k & 1);
+        }
+        if (finish(cur)) { if (next) [next waitUntilCompleted]; return NULL; }
+        if (!next) break;
+        cur = next;
+    }
+    return (float *)g->act.contents + g->logits;
+}
+
+float *qwen4_step_gpu(qwen4 *m, int32_t token) { return qwen4_eval_gpu(m, &token, 1); }
