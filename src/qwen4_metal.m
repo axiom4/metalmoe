@@ -8,6 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+int att_split_keys = 32, att_split_max = 64;   // tests/split_bench.c: 32-128 keys within ~5% at 1.4k-31k, no split ~2x slower
+
 // ---------------------------------------------------------------- encoding helpers
 // One block being encoded. stage() may swap cb and e (profiling), so encoders always go through the pass.
 typedef struct {
@@ -246,8 +248,8 @@ static void encode_attention(pass *b, int il) {
     } else {   // QT query tokens share each K/V tile: 32 * (NH/NKV) * QT threads <= 1024
         int QT = T >= 4 && 32 * G * 4 <= 1024 ? 4 : 1;
         // split-K: NKV threadgroups alone leave most of the GPU idle at long context
-        int ns = (b->pos0 + T) / ATT_SPLIT_KEYS;
-        p.n_split = T <= MV_MAX_T ? (ns < 1 ? 1 : ns > ATT_SPLIT_MAX ? ATT_SPLIT_MAX : ns) : 1;
+        int ns = (b->pos0 + T) / att_split_keys, mx = att_split_max < ATT_SPLIT_CAP ? att_split_max : ATT_SPLIT_CAP;
+        p.n_split = T <= MV_MAX_T ? (ns < 1 ? 1 : ns > mx ? mx : ns) : 1;
         ARGS(b, 3, p);
         run(b, g->attn, (NSUInteger)((T + QT - 1) / QT) * m->n_head_kv * p.n_split, 32 * G * QT);
         if (p.n_split > 1) run(b, g->attn_merge, T * m->n_head, m->head_dim);

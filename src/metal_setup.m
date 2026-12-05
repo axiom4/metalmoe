@@ -130,7 +130,7 @@ static void alloc_scratch(gpu *g, qwen4 *m) {
     g->qkvz = TZ(C + VD); g->ba = TZ(2 * HV); g->conv = TZ(C); g->o = TZ(VD);
     g->gw = TZ(VD); g->gu = TZ(VD); g->gaq = TZ(HV * 64); g->gg = TZ(HV);
     g->qf = TZ(2 * QD); g->kraw = TZ(KD); g->vraw = TZ(KD); g->q = TZ(QD); g->qh = TZ(QD / 2); g->gt = TZ(QD); g->att = TZ(QD);
-    g->attp = region(&top, (size_t)MV_MAX_T * m->n_head * ATT_SPLIT_MAX * (m->head_dim + 2));
+    g->attp = region(&top, (size_t)MV_MAX_T * m->n_head * ATT_SPLIT_CAP * (m->head_dim + 2));
     g->kri = TZ(m->idx_dim); g->qi = TZ((size_t)m->idx_n_head * m->idx_dim);
     g->lg = TZ(m->n_expert); g->w = TZ(K); g->ea = TZ(K * FF); g->eb = TZ(K * FF); g->eo = TZ(K * E);
     g->sa = TZ(m->n_ff_shexp); g->sb = TZ(m->n_ff_shexp); g->sh = TZ(E); g->sg = TZ(1);

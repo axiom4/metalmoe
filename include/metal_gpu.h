@@ -6,8 +6,8 @@
 
 #define T_MAX 2048        // tokens per prefill block (512 and 1024 measured slower)
 #define MV_MAX_T 4        // up to this many tokens the matvec kernel beats the tiled matmul
-#define ATT_SPLIT_KEYS 64 // decode attention: about this many keys per split (measured: 32-256 within noise at 6k-31k)
-#define ATT_SPLIT_MAX 64  // most key splits per kv head
+#define ATT_SPLIT_CAP 128 // decode attention split-K: capacity of the partials buffer, in splits per kv head
+extern int att_split_keys, att_split_max;   // about this many keys per split, at most this many splits (<= ATT_SPLIT_CAP)
 
 // Kernels with a single pipeline. The matmul kernels come in one pipeline per weight type (arrays in gpu).
 #define PIPELINES(X) \

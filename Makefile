@@ -15,7 +15,7 @@ KERNELS := src/kernels/common.metal include/gpu_params.h src/kernels/matmul.meta
            src/kernels/ple.metal
 
 # engine tests: GPU vs CPU, blocked vs token-by-token, small blocks, long-context decode, sparse vs masked attention
-ENGINE_TESTS := gpu_test gpu_bench prefill_test block_test decode_long sparse_cmp
+ENGINE_TESTS := gpu_test gpu_bench prefill_test block_test decode_long sparse_cmp split_bench
 # tests against llama.cpp
 REF_TESTS := tok_test logits_test ref_prefill_test
 
