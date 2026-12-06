@@ -37,11 +37,13 @@ float qwen4_gpu_router_margin(const qwen4 *m, int pos, uint32_t *route);
 // MTP layer over the last n positions of the previous block (n <= its size), entry i with token next[i]: the logits
 // of the last entry, a draft for the token after next[n - 1]. Entries must cover every position, in order.
 float *qwen4_mtp_eval(qwen4 *m, const int32_t *next, int n);
-// Speculative decoding with the MTP layer (qwen4_load_mtp). tok: the next token, chosen from the last logits and
-// not evaluated yet. Writes the 1 or 2 tokens that follow it to out and returns their count (-1 on error); the last one
+// Speculative decoding with the MTP layer (qwen4_load_mtp), and n-gram drafts when the last 3 tokens occurred before
+// (QWEN4_NO_NGRAM: off). tok: the next token, chosen from the last logits and not evaluated yet. Writes the 1 to
+// QWEN4_SPEC_MAX tokens that follow it to out and returns their count (-1 on error); the last one
 // is not evaluated yet: pass it as the next tok. Every token is the target's choice, as in plain decoding: greedy, or
 // with qwen4_set_sampling the same samples qwen4_sample gives plain decoding (exact speculative sampling).
-int qwen4_spec_next(qwen4 *m, int32_t tok, int32_t out[2]);
+#define QWEN4_SPEC_MAX 4   // = MV_MAX_T
+int qwen4_spec_next(qwen4 *m, int32_t tok, int32_t out[QWEN4_SPEC_MAX]);
 // The token at position pos (qwen4_n_past after evaluating the tokens before it) from its logits: greedy when
 // temp <= 0, else a sample of softmax(logits / temp) fixed by (seed, pos), among the tokens whose probability is at
 // least min_p times the largest (min_p <= 0: all), the top_k most likely (<= 0: all) and, of those, the fewest

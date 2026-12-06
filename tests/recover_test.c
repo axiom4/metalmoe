@@ -18,7 +18,7 @@ static int run(qwen4 *m, const int32_t *toks, int n, int fail, int spec, int32_t
     for (int g = 1, step = 0; g < N_GEN; step++) {
         if (fail && step == FAIL_AT) qwen4_gpu_fail_next();
         if (spec) {
-            int32_t o[2]; int k = qwen4_spec_next(m, out[g - 1], o);
+            int32_t o[QWEN4_SPEC_MAX]; int k = qwen4_spec_next(m, out[g - 1], o);
             if (k < 0) return -1;
             for (int i = 0; i < k && g < N_GEN; i++) out[g++] = o[i];
         } else {

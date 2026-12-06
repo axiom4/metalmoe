@@ -13,7 +13,10 @@ size_t row_bytes(uint32_t t, int64_t n) {
     case T_F16: case T_BF16: return n * 2;
     case T_Q8_0: return n / 32 * 34;
     case T_IQ4_NL: return n / 32 * 18;
+    case T_Q3_K: return n / 256 * 110;
     case T_Q4_K: return n / 256 * 144;
+    case T_Q5_K: return n / 256 * 176;
+    case T_Q6_K: return n / 256 * 210;
     }
     return 0;
 }
@@ -54,6 +57,52 @@ void dequant_row(uint32_t t, const void *src, float *y, int64_t n) {
                 for (int l = 0; l < 32; l++) y[32 + l] = d2 * (q[l] >> 4) - mm2;
                 y += 64;
             }
+        }
+        return;
+    case T_Q5_K:   // d, dmin, 12 scale bytes as q4_K, qh[32] (bit 2j / 2j+1: the 5th bit of 64-group j), qs[128]
+        for (int64_t b = 0; b < n / 256; b++, p += 176) {
+            float d = f16(p), dmin = f16(p + 2);
+            const uint8_t *sc = p + 4, *qh = p + 16, *q = p + 48;
+            for (int j = 0, is = 0; j < 4; j++, is += 2, q += 32) {
+                uint8_t s1, m1, s2, m2;
+                scale_min_k4(is, sc, &s1, &m1); scale_min_k4(is + 1, sc, &s2, &m2);
+                float d1 = d * s1, mm1 = dmin * m1, d2 = d * s2, mm2 = dmin * m2;
+                for (int l = 0; l < 32; l++) y[l] = d1 * ((q[l] & 15) + (qh[l] >> 2 * j & 1) * 16) - mm1;
+                for (int l = 0; l < 32; l++) y[32 + l] = d2 * ((q[l] >> 4) + (qh[l] >> (2 * j + 1) & 1) * 16) - mm2;
+                y += 64;
+            }
+        }
+        return;
+    case T_Q6_K:   // ql[128], qh[64], int8 scales[16] (one per 16 values), d
+        for (int64_t b = 0; b < n / 256; b++, p += 210) {
+            const uint8_t *ql = p, *qh = p + 128; const int8_t *sc = (const int8_t *)(p + 192);
+            float d = f16(p + 208);
+            for (int h = 0; h < 2; h++, ql += 64, qh += 32, sc += 8, y += 128)
+                for (int l = 0; l < 32; l++) {
+                    int is = l / 16;
+                    y[l]      = d * sc[is]     * (((ql[l] & 15)      | (qh[l] & 3) << 4)      - 32);
+                    y[l + 32] = d * sc[is + 2] * (((ql[l + 32] & 15) | (qh[l] >> 2 & 3) << 4) - 32);
+                    y[l + 64] = d * sc[is + 4] * (((ql[l] >> 4)      | (qh[l] >> 4 & 3) << 4) - 32);
+                    y[l + 96] = d * sc[is + 6] * (((ql[l + 32] >> 4) | (qh[l] >> 6 & 3) << 4) - 32);
+                }
+        }
+        return;
+    case T_Q3_K:   // hmask[32] (the 3rd bit, inverted: set = no -4), qs[64] 2-bit, 12 bytes of 16 6-bit scales, d
+        for (int64_t b = 0; b < n / 256; b++, p += 110) {
+            const uint8_t *hm = p, *q = p + 32, *s = p + 96;
+            float d = f16(p + 108);
+            int8_t sc[16];
+            for (int i = 0; i < 16; i++)   // low 4 bits: s[i % 8] nibble i / 8; high 2 bits: s[8 + i % 4] bits 2 (i / 4)
+                sc[i] = (int8_t)(((s[i % 8] >> 4 * (i / 8)) & 15) | ((s[8 + i % 4] >> 2 * (i / 4)) & 3) << 4) - 32;
+            for (int h = 0, is = 0; h < 2; h++, q += 32)
+                for (int sh = 0; sh < 4; sh++) {
+                    uint8_t mk = 1 << (4 * h + sh);
+                    for (int half = 0; half < 2; half++, is++)
+                        for (int l = 0; l < 16; l++) {
+                            int i = half * 16 + l;
+                            *y++ = d * sc[is] * (((q[i] >> 2 * sh) & 3) - (hm[i] & mk ? 0 : 4));
+                        }
+                }
         }
         return;
     }

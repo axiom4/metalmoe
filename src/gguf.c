@@ -46,7 +46,7 @@ static void type_geom(uint32_t t, int *blk, int *bytes) {
     case 2: *blk = 32; *bytes = 18; break;   case 8: *blk = 32; *bytes = 34; break;
     case 12: *blk = 256; *bytes = 144; break; case 13: *blk = 256; *bytes = 176; break;
     case 14: *blk = 256; *bytes = 210; break; case 10: *blk = 256; *bytes = 84; break;
-    case 20: *blk = 32; *bytes = 18; break;
+    case 11: *blk = 256; *bytes = 110; break; case 20: *blk = 32; *bytes = 18; break;
     default: *blk = 1; *bytes = 0;
     }
 }
@@ -155,7 +155,7 @@ uint64_t gguf_tensor_nbytes(const gtensor *t) {
 const char *gguf_type_name(uint32_t t) {
     switch (t) {
     case 0: return "f32"; case 1: return "f16"; case 2: return "q4_0"; case 8: return "q8_0";
-    case 10: return "q2_K"; case 12: return "q4_K"; case 13: return "q5_K"; case 14: return "q6_K";
+    case 10: return "q2_K"; case 11: return "q3_K"; case 12: return "q4_K"; case 13: return "q5_K"; case 14: return "q6_K";
     case 20: return "iq4_nl"; case 30: return "bf16"; default: return "?";
     }
 }

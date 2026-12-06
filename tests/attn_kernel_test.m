@@ -1,6 +1,7 @@
 // Attention kernels vs a CPU reference on synthetic data: fa (masked dense walk), fa_sparse (gathers only the
 // QSA-selected pools) and attn (decode path, split-K), all fed the same K/V cache, queries and pool selection.
-// The reference applies the QSA mask in double precision. No model needed.
+// The reference applies the QSA mask in double precision. K/V hold q8_0-representable values, so the q8_0 cache
+// variants (QWEN4_KV=q8: attn_q8, fa_q8, fa_sparse_q8) run on the same values against the same reference. No model needed.
 // usage: attn_kernel_test
 #import <Metal/Metal.h>
 #include "gpu_params.h"
@@ -15,7 +16,7 @@ enum { D = 256, NH = 16, NKV = 2, G = NH / NKV, KP = 4, TOP = 512, SPLIT_MAX = 6
 
 static id<MTLDevice> dev;
 static id<MTLCommandQueue> cq;
-static id<MTLComputePipelineState> p_fa, p_fa_sparse, p_attn, p_merge;
+static id<MTLComputePipelineState> p_fa, p_fa_sparse, p_attn, p_merge, p_fa_q8, p_fa_sparse_q8, p_attn_q8;
 
 static uint32_t rng = 12345;
 static float frand(void) { rng = rng * 1664525u + 1013904223u; return (rng >> 8) / 16777216.0f * 2 - 1; }
@@ -38,7 +39,7 @@ static int keep(const uint32_t *srow, int pos, int k, int use_sel) {
 
 typedef struct {
     int pos0, T, use_sel, n, nw;
-    id<MTLBuffer> A, kc, vc, qh, sel;
+    id<MTLBuffer> A, kc, vc, qh, sel, kq, vq;   // kq, vq: the same K/V as q8_0 rows
     ATT p;
     double *ref, *ref_nomask;   // [T][NH][D]
 } tcase;
@@ -56,7 +57,22 @@ static void setup(tcase *c, int pos0, int T, int use_sel) {
     __fp16 *kc = c->kc.contents, *vc = c->vc.contents, *qh = c->qh.contents;
     float *A = c->A.contents;
     uint32_t *sel = c->sel.contents;
-    for (size_t i = 0; i < (size_t)c->n * KD; i++) { kc[i] = frand(); vc[i] = frand(); }
+    c->kq = [dev newBufferWithLength:(size_t)c->n * KD / 32 * 34 options:MTLResourceStorageModeShared];
+    c->vq = [dev newBufferWithLength:(size_t)c->n * KD / 32 * 34 options:MTLResourceStorageModeShared];
+    for (int kv = 0; kv < 2; kv++) {   // blocks of 32: q8_0 as attn_prep_q8 writes it, the half cache gets the same values
+        __fp16 *h = kv ? vc : kc; uint8_t *q = (kv ? c->vq : c->kq).contents;
+        for (size_t b = 0; b < (size_t)c->n * KD / 32; b++) {
+            float x[32], amax = 0;
+            for (int i = 0; i < 32; i++) { x[i] = frand(); amax = fmaxf(amax, fabsf(x[i])); }
+            float d = amax / 127; __fp16 dh = d;
+            memcpy(q + b * 34, &dh, 2);
+            for (int i = 0; i < 32; i++) {
+                int8_t v = (int8_t)rintf(x[i] / d);
+                q[b * 34 + 2 + i] = (uint8_t)v;
+                h[b * 32 + i] = (__fp16)((float)dh * v);
+            }
+        }
+    }
     // queries scaled up so the softmax is peaked and the mask matters; f32 copy holds the same half values
     for (int t = 0; t < T; t++) for (int h = 0; h < NH; h++) for (int d = 0; d < D; d++) {
         __fp16 v = 8 * frand();
@@ -120,10 +136,11 @@ static double run(tcase *c, id<MTLComputePipelineState> ps, int n_split, double 
     c->p.n_split = n_split; c->p.split_keys = 8; c->p.split_max = n_split;   // splits of ceil(n / n_split) keys
     id<MTLCommandBuffer> cb = [cq commandBuffer];
     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
-    [e setBuffer:c->A offset:0 atIndex:0]; [e setBuffer:c->kc offset:0 atIndex:1]; [e setBuffer:c->vc offset:0 atIndex:2];
+    int q8 = ps == p_attn_q8 || ps == p_fa_q8 || ps == p_fa_sparse_q8;
+    [e setBuffer:c->A offset:0 atIndex:0]; [e setBuffer:q8 ? c->kq : c->kc offset:0 atIndex:1]; [e setBuffer:q8 ? c->vq : c->vc offset:0 atIndex:2];
     [e setBytes:&c->p length:sizeof c->p atIndex:3]; [e setBuffer:c->qh offset:0 atIndex:4]; [e setBuffer:c->sel offset:0 atIndex:5];
     [e setComputePipelineState:ps];
-    if (ps == p_attn) {   // same grid as encode_attention
+    if (ps == p_attn || ps == p_attn_q8) {   // same grid as encode_attention
         int QT = c->T >= 4 && 32 * G * 4 <= 1024 ? 4 : 1;
         [e dispatchThreadgroups:MTLSizeMake((c->T + QT - 1) / QT * NKV * n_split, 1, 1) threadsPerThreadgroup:MTLSizeMake(32 * G * QT, 1, 1)];
         if (n_split > 1) {
@@ -151,7 +168,7 @@ static void check(tcase *c, const char *name, id<MTLComputePipelineState> ps, in
     double e2, e = run(c, ps, n_split, &e2);
     int ok = e < TOL;
     fails += !ok;
-    printf("  %-10s split %-2d  max err %.2e  (vs unmasked %.2e)  %s\n", name, n_split, e, e2, ok ? "OK" : "FAIL");
+    printf("  %-12s split %-2d  max err %.2e  (vs unmasked %.2e)  %s\n", name, n_split, e, e2, ok ? "OK" : "FAIL");
 }
 
 int main(void) {
@@ -162,6 +179,7 @@ int main(void) {
     id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opt error:&err];
     if (!lib) { fprintf(stderr, "metal compile: %s\n", err.localizedDescription.UTF8String); return 1; }
     p_fa = mkpipe(lib, "fa"); p_fa_sparse = mkpipe(lib, "fa_sparse"); p_attn = mkpipe(lib, "attn"); p_merge = mkpipe(lib, "attn_merge");
+    p_fa_q8 = mkpipe(lib, "fa_q8"); p_fa_sparse_q8 = mkpipe(lib, "fa_sparse_q8"); p_attn_q8 = mkpipe(lib, "attn_q8");
 
     // pos0, T, use_sel: dense; selection with nv crossing TOP inside the block; long context, partial groups, decode
     // { 102, 2, 0 }: a short decode block (MTP verify) split 3 and 6 ways
@@ -177,6 +195,9 @@ int main(void) {
         if (ns > 1) check(&c, "attn", p_attn, ns);
         if (c.n > 7 * 64) check(&c, "attn", p_attn, 7);   // uneven split lengths
         if (c.T <= 4 && c.n < 7 * 64) { check(&c, "attn", p_attn, 3); check(&c, "attn", p_attn, 6); }
+        check(&c, "fa_q8", p_fa_q8, 1);
+        if (c.use_sel) check(&c, "fa_sparse_q8", p_fa_sparse_q8, 1);
+        check(&c, "attn_q8", p_attn_q8, ns);
         free(c.ref); free(c.ref_nomask);
     }
     printf("%s\n", fails ? "FAILED" : "all passed");

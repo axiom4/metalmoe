@@ -2,7 +2,8 @@
 
 A from-scratch inference engine for **Qwen4-35B-A3B** (GGUF architecture `qwen4exp`) in C and Metal, for Apple Silicon.
 It has two forward passes. A plain C one, token by token, is the reference. A Metal one does blocked prefill, decode
-and speculative decoding (greedy or sampled) with the model's multi-token-prediction (MTP) layer. llama.cpp is not
+and speculative decoding (greedy or sampled) with the model's multi-token-prediction (MTP) layer and n-gram drafts
+from the context. Weights in q3_K, q4_K, q5_K, q6_K, q8_0, iq4_nl, bf16 or f32; K/V cache in half or q8_0. llama.cpp is not
 used by the engine: the tests use it only as an oracle.
 
 Measured on an M5 Max (32-core GPU, 36 GB), Q4_K_M weights:
@@ -11,6 +12,7 @@ Measured on an M5 Max (32-core GPU, 36 GB), Q4_K_M weights:
 |---|---|
 | decode, Metal | ~64 tok/s (GPU ~13 ms per token) |
 | decode, Metal + MTP speculative | ~90 tok/s (1.9 tokens per step greedy, 1.8-1.9 sampled at temperature 0.7-1) |
+| decode, + n-gram drafts, text copied from the context | 132 vs 101 tok/s MTP alone (3.7 tokens per step, greedy) |
 | decode, CPU reference | ~0.3-0.4 s per token |
 
 ## Build and run
@@ -54,8 +56,8 @@ int32_t t = argmax(logits, qwen4_n_vocab(m));
 // plain greedy decode
 for (;;) t = argmax(qwen4_step_gpu(m, t), qwen4_n_vocab(m));
 
-// or speculative: 1-2 tokens per call, identical to greedy
-int32_t out[2];
+// or speculative: 1-QWEN4_SPEC_MAX (4) tokens per call, identical to greedy
+int32_t out[QWEN4_SPEC_MAX];
 for (;;) { int k = qwen4_spec_next(m, t, out); /* emit out[0..k) */ t = out[k - 1]; }
 
 // sampling: temperature 0.6, min-p 0.05, top-k 20, top-p 0.95, seed 1. Plain decode samples with qwen4_sample at
@@ -163,7 +165,7 @@ flowchart LR
 |---|---|
 | [src/gguf.c](src/gguf.c) | maps a GGUF file, reads keys and tensor descriptors, bounds-checks all of it |
 | [src/tokenizer.c](src/tokenizer.c) | Qwen pre-tokenizer regex and BPE merges, special tokens |
-| [src/quant.c](src/quant.c) | row dequantization and CPU dot products (f32, bf16, q8_0, q4_K, iq4_nl) |
+| [src/quant.c](src/quant.c) | row dequantization and CPU dot products (f32, f16, bf16, q8_0, q3_K, q4_K, q5_K, q6_K, iq4_nl) |
 | [src/qwen4.c](src/qwen4.c) | model loading and validation, MTP loading, CPU reference forward (with the QSA indexer), sampler |
 | [src/metal_setup.m](src/metal_setup.m) | compiles the kernels at runtime, wraps weights, allocates scratch and state |
 | [src/qwen4_metal.m](src/qwen4_metal.m) | encodes a block of tokens as one command buffer; prefill, decode, MTP, speculative step |
@@ -205,12 +207,15 @@ flowchart TB
 
 - **Gated DeltaNet** (linear attention): 16 key heads, 32 value heads of 128. A causal conv of width 4, then a
   recurrent state per value head (128x128) updated by the delta rule. Constant memory per token.
-- **Full attention**: 16 query heads, 2 KV heads of 256, rope on 64 dims, output gate. K/V cache in half.
+- **Full attention**: 16 query heads, 2 KV heads of 256, rope on 64 dims, output gate. K/V cache in half, or with
+  `QWEN4_KV=q8` in q8_0 (544 instead of 1024 bytes per position and layer: about 20 -> 11 KB per position over the 10
+  layers; perplexity 2.489 -> 2.507 on 1000 tokens of C, prefill and decode speed unchanged at 24k tokens).
 - **QSA indexer**: keys are pooled in groups of 4 positions. Once a token sees more than 512 pools (2048 positions),
   it attends only its top 512 pools by indexer score, plus its own incomplete pool.
 - **PLE** (per-layer embedding): rows of an 11.5 GB table addressed by hashes of the last 1-3 tokens. The table stays
   in the CPU mmap; the CPU gathers rows for each block.
-- **MoE**: 256 experts of width 512 (q4_K), 8 per token, plus a shared expert with a sigmoid gate.
+- **MoE**: 256 experts of width 512 (q4_K here; q3_K, q5_K, q6_K and q8_0 also run, mixed per tensor as in Q5_K_M),
+  8 per token, plus a shared expert with a sigmoid gate.
 
 ## Metal path
 
@@ -249,8 +254,9 @@ their top-k picks flip on near ties. The router kernel also records each positio
 A failed command buffer is recovered: the state is rebuilt by replaying the token history as one prefill, then the
 call is retried once.
 
-Weights are not copied. Metal buffers wrap the GGUF mmap (no-copy), in chunks of at most 16 GB. Small weights (norms,
-conv kernels) are dequantized into one f32 buffer.
+Weights are not copied. Metal buffers wrap the GGUF mmap (no-copy), in chunks of at most 16 GB; neighbouring chunks
+share a page, and a tensor belongs to the chunk that holds all of it. Small weights (norms, conv kernels) are
+dequantized into one f32 buffer.
 
 ## Expert cache
 
@@ -329,6 +335,14 @@ position, token), the same on CPU and GPU. The emitted token is always the targe
 same noise as the target. So a draft d is kept with probability p(d), a rejection yields p without d (exact
 speculative sampling), and the tokens equal plain sampled decoding with the same seed.
 
+**N-gram drafts.** When the last 3 tokens (the next one included) occurred earlier in the context, the tokens that
+followed them there are drafted instead, up to 3 (a block of 4 still runs on the matvec path), stopping after an end
+token. One command buffer verifies [tok, d1, d2, d3] with a pick on every row and runs the MTP entries of the rows.
+The drafts are kept up to the first pick that differs, then that pick is emitted. A partial acceptance restores the
+checkpoint after tok and replays the kept drafts; the MTP entry of the last kept row waits for the next step. Copied
+text (code being edited, files quoted back, earlier turns) is where this pays: 3.7 tokens per step there. Elsewhere
+the MTP step runs as before. `QWEN4_NO_NGRAM=1` turns it off.
+
 The output is bit-identical to plain greedy decoding. The verify block computes each row exactly as a block of 1
 would: the split-K partition of the attention depends only on the number of keys, and the matvec sums each token in the
 same order. K/V, indexer and token arrays are written by position, so a rejection needs no rollback for them.
@@ -344,7 +358,8 @@ Most tests take the first model shard; the ones marked llama.cpp need it install
 | `prefill_test model [file]` | blocked prefill vs token-by-token decode, timings |
 | `decode_long model file` | decode at long context vs one blocked prefill |
 | `sparse_cmp model file [n_ctx]` | sparse flash attention vs the masked dense walk |
-| `attn_kernel_test` | attention kernels vs a double-precision CPU reference, synthetic data, no model |
+| `attn_kernel_test` | attention kernels (half and q8_0 K/V) vs a double-precision CPU reference, synthetic data, no model |
+| `quant_test` | q3_K, q4_K, q5_K, q6_K, q8_0 rows quantized by ggml: dequantization bit-identical to ggml's, Metal matvec / matmuls vs a double reference, no model |
 | `mtp_test model mtp [n] [prompt]` | MTP draft acceptance against greedy |
 | `spec_test model mtp [n] [prompt]` | speculative vs plain decoding: identical tokens, speed (exit 2 if they differ) |
 | `qsa_test model` | CPU QSA indexer vs GPU, with top_k lowered so pool selection runs from position 11 |
@@ -372,7 +387,9 @@ Environment variables:
 | `REF_CPU=1` | `logits_test` runs llama.cpp on the CPU |
 | `SPEC_DIFF=1` | `spec_test` prints the per-row logit difference between verify rows and plain decode |
 | `SPEC_TEMP=t` | `spec_test` samples at temperature t (seed 1, min-p 0.05) on both paths; `SPEC_TOPK` (20) and `SPEC_TOPP` (0.95) set top-k and top-p |
-| `QWEN4_EXPERT_CACHE_GB=n` | keep the routed experts in an n GB cache instead of wiring all 18.1 GB (see Expert cache) |
+| `QWEN4_EXPERT_CACHE_GB=n` | keep the routed experts in an n GB cache instead of wiring all 18.1 GB (see Expert cache); needs gate, up and down of the same size (not Q5_K_M's q6_K down) |
+| `QWEN4_KV=q8` | K/V cache in q8_0 instead of half (disk snapshots of the other format are refused) |
+| `QWEN4_NO_NGRAM=1` | speculative steps use only the MTP draft |
 
 ## Known limits
 
@@ -384,7 +401,7 @@ Environment variables:
   below `QWEN4_ROUTER_TIE` fails as a bug. `logits_test` cannot see llama.cpp's routes, so any near tie on our side
   excuses the positions after it, and near ties are common (about one position in ten).
 - **MTP**: with the MTP layer loaded, every plain decode step also runs the pending MTP entry (about 2 ms), so drafts
-  stay good after mixing plain and speculative steps. One draft per step: a second draft measured slower, since the
+  stay good after mixing plain and speculative steps. One MTP draft per step: a second draft measured slower, since the
   verify block grows while acceptance drops.
 - **GPU errors**: after a failed command buffer, `qwen4_eval_gpu` and `qwen4_spec_next` rebuild the state by
   replaying the token history (one prefill of everything so far) and retry once. A second failure returns NULL (or
@@ -394,8 +411,9 @@ Environment variables:
   them back, and one token can take seconds (measured: 33 s of prefill for 1 token, 0.6-4 tok/s decode, at 15 GB of
   swap). Lower `-c`, `QWEN4_EXPERT_CACHE_GB` or fewer open apps help; the code cannot.
 - **Claude Code**: its quality as a coding agent is that of Qwen4-35B-A3B at Q4_K_M, below Claude. The server already
-  uses what costs no memory: thinking on by default and Qwen's sampling settings. Higher-precision weights (Q5_K_M,
-  Q6_K) would need q5_K / q6_K kernels and 5-9 GB more RAM, which this 36 GB machine does not have to spare. One
+  uses what costs no memory: thinking on by default and Qwen's sampling settings. Q5_K_M or Q6_K files run (q5_K and
+  q6_K kernels) but take 5-9 GB more RAM, which this 36 GB machine does not have to spare; Q3_K files take about 4 GB
+  less, at lower quality. One
   request at a time: subagents and side requests queue (batching several sequences would need a multi-sequence
   engine). No vision: the GGUF has no image encoder, so images become a placeholder. Top-p looks at the 1024 most
   likely tokens at most.

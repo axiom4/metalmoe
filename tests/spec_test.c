@@ -29,7 +29,7 @@ int main(int argc, char **argv) {
 
     // warm-up, untimed: page in the weights and both paths' MTP / expert rows (a cold mmap costs more than decoding)
     for (int pass = 0; pass < 2; pass++) {
-        int32_t t = argmax(qwen4_eval_gpu(m, toks, n), nv), out[2];
+        int32_t t = argmax(qwen4_eval_gpu(m, toks, n), nv), out[QWEN4_SPEC_MAX];
         for (int i = 0; i < n_gen / 2; i++) if (pass) qwen4_spec_next(m, t, out), t = out[0]; else t = argmax(qwen4_step_gpu(m, t), nv);
         qwen4_gpu_reset(m);
     }
@@ -51,7 +51,7 @@ int main(int argc, char **argv) {
     int g = 1, steps = 0;
     t0 = now();
     while (g < n_gen) {
-        int32_t out[2];
+        int32_t out[QWEN4_SPEC_MAX];
         int k = qwen4_spec_next(m, spec[g - 1], out);
         if (k < 0) { fprintf(stderr, "spec_next failed\n"); return 1; }
         if (plain && g + k <= n_gen) {   // SPEC_DIFF: verify rows vs the plain logits of the same positions

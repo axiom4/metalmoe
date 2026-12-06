@@ -65,13 +65,17 @@ static int wtype(int t) {
     case T_Q4_K: return WT_Q4_K;
     case T_BF16: return WT_BF16;
     case T_F32: return WT_F32;
+    case T_Q3_K: return WT_Q3_K;
+    case T_Q5_K: return WT_Q5_K;
+    case T_Q6_K: return WT_Q6_K;
     }
     fprintf(stderr, "no GPU matmul for type %d\n", t); exit(1);
 }
 
 static wchunk *chunk_of(gpu *g, const W *w) {
-    const uint8_t *p = w->d;
-    for (int i = 0; i < g->nch; i++) if (p >= g->ch[i].base && p < g->ch[i].base + g->ch[i].len) return &g->ch[i];
+    // the whole tensor: neighbouring chunks share a page, and one starting in it belongs to the next chunk
+    const uint8_t *p = w->d; size_t n = row_bytes(w->type, w->ne0) * w->ne1 * w->ne2;
+    for (int i = 0; i < g->nch; i++) if (p >= g->ch[i].base && p + n <= g->ch[i].base + g->ch[i].len) return &g->ch[i];
     fprintf(stderr, "weight not in a GPU chunk\n"); exit(1);
 }
 
@@ -268,7 +272,7 @@ static void encode_attention(pass *b, int il) {
     if (l->compress > 0) { encode_indexer(b, il, &p); stage(b, 11, "indexer"); }
     bind(b, 0, g->act); bind(b, 1, g->S); bind(b, 2, g->kc[il]); bind(b, 3, g->vc[il]); ARGS(b, 4, p);
     bind_at(b, 5, g->act, (size_t)g->qh * 4);
-    run(b, g->attn_prep, T * (m->n_head + m->n_head_kv), m->head_dim);
+    run(b, g->kv_q8 ? g->attn_prep_q8 : g->attn_prep, T * (m->n_head + m->n_head_kv), m->head_dim);
     bind(b, 1, g->kc[il]); bind(b, 2, g->vc[il]); ARGS(b, 3, p); bind(b, 5, g->sel);
     int G = m->n_head / m->n_head_kv;
     if (g->tensor_mm && T > MV_MAX_T && m->head_dim == 256 && G <= 32) {   // fa: 32 rows = 32/G tokens x G heads
@@ -277,7 +281,8 @@ static void encode_attention(pass *b, int il) {
         // QWEN4_FA_DENSE: always the masked dense walk (tests/sparse_cmp compares the two)
         bool sparse = p.use_sel && (uint32_t)(b->pos0 + T) / p.kpool > 4 * p.top_pools && !getenv("QWEN4_FA_DENSE");
         bind_at(b, 4, g->act, (size_t)g->qh * 4);
-        run(b, sparse ? g->fa_sparse : g->fa, (NSUInteger)((T + QT - 1) / QT) * m->n_head_kv, 128);
+        kpipe fa = g->kv_q8 ? (sparse ? g->fa_sparse_q8 : g->fa_q8) : (sparse ? g->fa_sparse : g->fa);
+        run(b, fa, (NSUInteger)((T + QT - 1) / QT) * m->n_head_kv, 128);
     } else {   // QT query tokens share each K/V tile: 32 * (NH/NKV) * QT threads <= 1024
         int QT = T >= 4 && 32 * G * 4 <= 1024 ? 4 : 1;
         // split-K: NKV threadgroups alone leave most of the GPU idle at long context
@@ -287,7 +292,7 @@ static void encode_attention(pass *b, int il) {
         p.split_keys = att_split_keys; p.split_max = mx;
         p.n_split = T <= MV_MAX_T ? (n_max + len - 1) / len : 1;
         ARGS(b, 3, p);
-        run(b, g->attn, (NSUInteger)((T + QT - 1) / QT) * m->n_head_kv * p.n_split, 32 * G * QT);
+        run(b, g->kv_q8 ? g->attn_q8 : g->attn, (NSUInteger)((T + QT - 1) / QT) * m->n_head_kv * p.n_split, 32 * G * QT);
         if (p.n_split > 1) run(b, g->attn_merge, T * m->n_head, m->head_dim);
     }
     stage(b, 6, "attn");
@@ -439,7 +444,7 @@ static id<MTLCommandBuffer> encode_block_open(qwen4 *m, pass *bp, int slot, int 
         stage(&b, 9, "shexp_sum");
     }
     hc_mix(&b, g->s_out_norm, &m->out_hc_down, &m->out_hc_up, 1);
-    matmul(&b, &m->output, g->cur + (uint32_t)(T - n_logits) * m->n_embd, g->logits, n_logits, 0, 0, 0);
+    if (n_logits) matmul(&b, &m->output, g->cur + (uint32_t)(T - n_logits) * m->n_embd, g->logits, n_logits, 0, 0, 0);
     stage(&b, 10, "head");
     *bp = b;
     return b.cb;
@@ -569,6 +574,69 @@ static void argmax_gpu(pass *b, uint32_t x_off, uint32_t out_off, int pos) {
     run(b, b->g->argmax_row, 1, 1024);
 }
 
+// the recurrent states back to the checkpoint the last verify block saved after its first token
+static void restore_ckpt(qwen4 *m, id<MTLCommandBuffer> cb) {
+    gpu *g = m->gpu;
+    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+    for (int il = 0; il < m->n_layer; il++) if (m->L[il].recurrent) {
+        [bl copyFromBuffer:g->ck_conv[il] sourceOffset:0 toBuffer:g->conv_state[il] destinationOffset:0 size:g->conv_state[il].length];
+        [bl copyFromBuffer:g->ck_ssm[il] sourceOffset:0 toBuffer:g->ssm_state[il] destinationOffset:0 size:g->ssm_state[il].length];
+    }
+    [bl copyFromBuffer:g->ck_hist sourceOffset:0 toBuffer:g->hist destinationOffset:0 size:g->hist.length];
+    [bl endEncoding];
+}
+
+// n-gram drafts: what followed the latest earlier occurrence of the last NGRAM_N tokens (tok last), up to kmax tokens,
+// ending at an end token. Text the model copies (code, files, earlier turns) is predicted many tokens ahead.
+enum { NGRAM_N = 3 };
+static int ngram_draft(qwen4 *m, int32_t tok, int32_t *d, int kmax) {
+    const int32_t *h = m->tokens; int n = m->n_past;
+    for (int j = n - NGRAM_N; j >= 0; j--) {   // h[j ..] == h[n - N + 1 ..], tok
+        if (h[j + NGRAM_N - 1] != tok || memcmp(h + j, h + n - NGRAM_N + 1, (NGRAM_N - 1) * sizeof *h)) continue;
+        int k = 0;
+        while (k < kmax && j + NGRAM_N + k < n && !(k && tok_is_eog(qwen4_tok(m), d[k - 1]))) d[k] = h[j + NGRAM_N + k], k++;
+        if (k >= 2) return k;   // one draft: the MTP's does as well
+    }
+    return 0;
+}
+
+// N-gram step: verify [tok, d[0..k)] in one block (k < MV_MAX_T: the matvec path), the target's pick on every row,
+// the MTP entries of rows 0..k-1 with the drafts. Keeps the drafts up to the first pick that differs, then that pick:
+// the same samples as plain decoding, as in spec_once. A partial acceptance rolls back to the checkpoint after tok and
+// replays the kept drafts. The MTP entry of the last kept row stays pending (spec_once or the next eval runs it).
+static int ngram_once(qwen4 *m, int32_t tok, const int32_t *d, int k, int32_t *out) {
+    gpu *g = m->gpu; int V = m->n_vocab, T = k + 1;
+    uint32_t so = g->i_tok + T_MAX;
+    int32_t *sp = (int32_t *)g->I.contents + so, blk[MV_MAX_T] = { tok };
+    memcpy(blk + 1, d, k * sizeof *d);
+    memcpy(sp, d, k * sizeof *d);   // the MTP entries' tokens; the picks go to sp[MV_MAX_T ..]
+    int pend = g->mtp_pending;
+    if (pend) ((int32_t *)g->I.contents)[g->i_tok + 2 * T_MAX] = tok;
+    g->mtp_pending = 0;
+    gather_block(m, blk, T, 0);
+    pass b = { .m = m, .g = g, .T = T, .pos0 = m->n_past, .ckpt = 1 };
+    b.cb = encode_block_open(m, &b, 0, T, pend);
+    for (int i = 0; i < T; i++) { if (i) concurrent(&b); argmax_gpu(&b, g->logits + i * V, so + MV_MAX_T + i, b.pos0 + i + 1); }
+    encode_mtp(&b, g->res, k, b.pos0, so);
+    [b.e endEncoding]; [b.cb commit];
+    m->n_past += T; g->last_T = T;
+    if (finish(b.cb)) return -1;
+    int a = 0;
+    while (a < k && sp[MV_MAX_T + a] == d[a]) out[a] = d[a], a++;
+    out[a] = sp[MV_MAX_T + a];
+    if (a < k) {   // back to the state after tok, then the kept drafts again
+        m->n_past = b.pos0 + 1; g->last_T = 1;
+        b.cb = [g->cq commandBuffer];
+        restore_ckpt(m, b.cb);
+        [b.cb commit];
+        id<MTLCommandBuffer> rb = nil;
+        if (a) gather_block(m, d, a, 0), rb = encode_block(m, a, 0, 0, 0, 0, 0);
+        if (finish(b.cb) || (rb && finish(rb))) return -1;
+    }
+    g->mtp_pending = 1;
+    return a + 1;
+}
+
 // Speculative step: verify [tok, draft] in one block, keep the draft if the target's pick agrees. With sampling the
 // picks are Gumbel-max samples keyed by position, the draft uses the same noise: the emitted token is always the
 // target's sample, so a draft d is kept with probability p(d) and a rejection yields p without d, as in
@@ -577,9 +645,12 @@ static void argmax_gpu(pass *b, uint32_t x_off, uint32_t out_off, int pos) {
 // (row 0, draft) and (row 1, pick 1) assuming acceptance, and the next draft. A rejection rolls the recurrent state
 // back to the checkpoint after tok and reruns the MTP on (row 0, pick 0). Spec slots s = I + i_tok + T_MAX:
 // s[0] the draft, s[1] pick of row 1, s[2] pick of row 0, s[3] the next draft (the MTP reads its tokens from s[0..]).
-static int spec_once(qwen4 *m, int32_t tok, int32_t out[2]) {
+static int spec_once(qwen4 *m, int32_t tok, int32_t *out) {
     gpu *g = m->gpu; int V = m->n_vocab;
     if (!m->has_mtp || m->n_past + 2 > m->n_ctx || tok < 0 || tok >= m->n_vocab) return -1;
+    int32_t d[MV_MAX_T - 1];
+    int k = m->n_past + MV_MAX_T <= m->n_ctx && !getenv("QWEN4_NO_NGRAM") ? ngram_draft(m, tok, d, MV_MAX_T - 1) : 0;
+    if (k) return ngram_once(m, tok, d, k, out);
     if (g->mtp_pending) {   // the entry of the last evaluated position, with tok
         float *lg = qwen4_mtp_eval(m, &tok, 1);
         if (!lg) return -1;
@@ -604,13 +675,7 @@ static int spec_once(qwen4 *m, int32_t tok, int32_t out[2]) {
         out[0] = sp[0] = sp[2]; n = 1;
         m->n_past--;
         b.cb = [g->cq commandBuffer];
-        id<MTLBlitCommandEncoder> bl = [b.cb blitCommandEncoder];
-        for (int il = 0; il < m->n_layer; il++) if (m->L[il].recurrent) {
-            [bl copyFromBuffer:g->ck_conv[il] sourceOffset:0 toBuffer:g->conv_state[il] destinationOffset:0 size:g->conv_state[il].length];
-            [bl copyFromBuffer:g->ck_ssm[il] sourceOffset:0 toBuffer:g->ssm_state[il] destinationOffset:0 size:g->ssm_state[il].length];
-        }
-        [bl copyFromBuffer:g->ck_hist sourceOffset:0 toBuffer:g->hist destinationOffset:0 size:g->hist.length];
-        [bl endEncoding];
+        restore_ckpt(m, b.cb);
         b.e = new_encoder(b.cb); b.ckpt = 0;
         encode_mtp(&b, g->res, 1, b.pos0, so);
         argmax_gpu(&b, g->mtp_logits, so + 3, b.pos0 + 2);
@@ -622,7 +687,7 @@ static int spec_once(qwen4 *m, int32_t tok, int32_t out[2]) {
 }
 
 // As qwen4_eval_gpu: after a GPU failure, rebuild the state up to tok's position and retry once.
-int qwen4_spec_next(qwen4 *m, int32_t tok, int32_t out[2]) {
+int qwen4_spec_next(qwen4 *m, int32_t tok, int32_t out[QWEN4_SPEC_MAX]) {
     int p0 = m->n_past;
     cur_gpu = m->gpu;
     for (int attempt = 0; attempt < 2; attempt++) {

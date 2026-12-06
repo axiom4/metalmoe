@@ -26,7 +26,7 @@ static void run(qwen4 *m, const int32_t *toks, float *out, int32_t *spec, int nv
     qwen4_gpu_reset(m);
     spec[0] = qwen4_sample(qwen4_eval_gpu(m, toks, N_PROMPT), nv, 0, 0, 0, 1, 0, 0);
     for (int g = 1; g < N_GEN;) {
-        int32_t o[2]; int k = qwen4_spec_next(m, spec[g - 1], o);
+        int32_t o[QWEN4_SPEC_MAX]; int k = qwen4_spec_next(m, spec[g - 1], o);
         if (k < 0) { spec[0] = -1; return; }
         for (int i = 0; i < k && g < N_GEN; i++) spec[g++] = o[i];
     }

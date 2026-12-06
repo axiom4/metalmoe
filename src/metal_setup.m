@@ -28,7 +28,7 @@ static int load_pipelines(gpu *g) {
 #define X(name) g->name = mkpipe(g, lib, #name);
     PIPELINES(X)
 #undef X
-    static const char *wt[WT_N] = { "q8_0", "q4_K", "bf16", "f32" };
+    static const char *wt[WT_N] = { "q8_0", "q4_K", "bf16", "f32", "q3_K", "q5_K", "q6_K" };
     for (int i = 0; i < WT_N; i++) {
         char nm[32];
         snprintf(nm, sizeof nm, "mv_%s", wt[i]);    g->mv[i] = mkpipe(g, lib, nm);
@@ -38,6 +38,8 @@ static int load_pipelines(gpu *g) {
     }
     const char *mm = getenv("QWEN4_MM");
     g->tensor_mm = !(mm && !strcmp(mm, "simd"));
+    const char *kv = getenv("QWEN4_KV");
+    g->kv_q8 = kv && !strcmp(kv, "q8");
     return 0;
 }
 
@@ -179,8 +181,9 @@ static void alloc_state(gpu *g, qwen4 *m) {
             g->ck_ssm[il] = m->has_mtp ? [g->dev newBufferWithLength:g->ssm_state[il].length options:MTLResourceStorageModePrivate] : g->ssm_state[il];
             continue;
         }
-        g->kc[il] = ctx_buf(g, (size_t)m->n_ctx * KD * 2, "K cache");
-        g->vc[il] = ctx_buf(g, (size_t)m->n_ctx * KD * 2, "V cache");
+        g->kv_rb = g->kv_q8 ? KD / 32 * 34 : KD * 2;
+        g->kc[il] = ctx_buf(g, (size_t)m->n_ctx * g->kv_rb, "K cache");
+        g->vc[il] = ctx_buf(g, (size_t)m->n_ctx * g->kv_rb, "V cache");
         if (l->compress > 0) {
             int kp = l->compress;
             g->ikr[il] = ctx_buf(g, (size_t)m->n_ctx * m->idx_dim * 4, "indexer keys");
@@ -230,15 +233,15 @@ struct qwen4_snap { id<MTLBuffer> buf; int32_t *tokens; int n, kv; };
 // whole; with kv the K/V and raw indexer rows before n and the pools they complete.
 static int snap_regions(qwen4 *m, int n, int kv, id<MTLBuffer> *b, size_t *len) {
     gpu *g = m->gpu; int r = 0;
-    size_t KD = (size_t)m->n_head_kv * m->head_dim, ID = (size_t)m->idx_dim * 4;
+    size_t ID = (size_t)m->idx_dim * 4;
     for (int il = 0; il < m->n_layer + m->has_mtp; il++) {
         layer *l = &m->L[il];
         if (l->recurrent) {
             b[r] = g->conv_state[il]; len[r++] = g->conv_state[il].length;
             b[r] = g->ssm_state[il]; len[r++] = g->ssm_state[il].length;
         } else if (kv) {
-            b[r] = g->kc[il]; len[r++] = n * KD * 2;
-            b[r] = g->vc[il]; len[r++] = n * KD * 2;
+            b[r] = g->kc[il]; len[r++] = n * g->kv_rb;
+            b[r] = g->vc[il]; len[r++] = n * g->kv_rb;
             if (l->compress > 0) { b[r] = g->ikr[il]; len[r++] = n * ID; b[r] = g->ikp[il]; len[r++] = n / l->compress * ID; }
         }
     }

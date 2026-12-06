@@ -879,7 +879,7 @@ static void messages(int fd, const jv *req) {
     qwen4_set_sampling(M, temp, g_minp, top_k, top_p, seed);
     const char *stop = "end_turn";
     for (;;) {
-        int32_t pend[2] = { qwen4_sample(lg, V, temp, g_minp, top_k, top_p, seed, qwen4_n_past(M)) };
+        int32_t pend[QWEN4_SPEC_MAX] = { qwen4_sample(lg, V, temp, g_minp, top_k, top_p, seed, qwen4_n_past(M)) };
         int np = 1, eog = 0;   // the end token: 1 met, 2 met and already evaluated (an accepted draft)
         for (;;) {
             for (int i = 0; i < np; i++) {
@@ -891,14 +891,14 @@ static void messages(int fd, const jv *req) {
             advance(&g, &o, 0);
             if (o.err) goto round_end;
             if (g.stop) { stop = "stop_sequence"; goto round_end; }
-            if (qwen4_n_past(M) + 3 > g_ctx) { stop = "max_tokens"; goto round_end; }
-            int32_t last = pend[np - 1], nx[2];
+            if (qwen4_n_past(M) + QWEN4_SPEC_MAX + 1 > g_ctx) { stop = "max_tokens"; goto round_end; }
+            int32_t last = pend[np - 1], nx[QWEN4_SPEC_MAX];
             hist_push(&last, 1);
             if (g_mtp) {
                 int k = qwen4_spec_next(M, last, nx);
                 if (k < 0) goto fail;
-                if (k == 2) hist_push(nx, 1);
-                pend[0] = nx[0]; pend[1] = nx[1]; np = k;
+                hist_push(nx, k - 1);   // all but the last are evaluated
+                memcpy(pend, nx, k * sizeof *nx); np = k;
             } else {
                 if (!(lg = qwen4_step_gpu(M, last))) goto fail;
                 pend[0] = qwen4_sample(lg, V, temp, g_minp, top_k, top_p, seed, qwen4_n_past(M)); np = 1;

@@ -34,6 +34,9 @@ kernel void NAME(device const uchar *W [[buffer(0)]], device float *A [[buffer(1
 }
 MV_KERNEL(mv_q8_0, chunk_q8_0, (p.n_in / 32) * 34)
 MV_KERNEL(mv_q4_K, chunk_q4_K, (p.n_in / 256) * 144)
+MV_KERNEL(mv_q3_K, chunk_q3_K, (p.n_in / 256) * 110)
+MV_KERNEL(mv_q5_K, chunk_q5_K, (p.n_in / 256) * 176)
+MV_KERNEL(mv_q6_K, chunk_q6_K, (p.n_in / 256) * 210)
 MV_KERNEL(mv_bf16, chunk_bf16, p.n_in * 2)
 MV_KERNEL(mv_f32,  chunk_f32,  p.n_in * 4)
 
@@ -88,6 +91,9 @@ kernel void NAME(device const uchar *W [[buffer(0)]], device float *A [[buffer(1
 }
 MM_KERNEL(mm_q8_0, dq_q8_0)
 MM_KERNEL(mm_q4_K, dq_q4_K)
+MM_KERNEL(mm_q3_K, dq_q3_K)
+MM_KERNEL(mm_q5_K, dq_q5_K)
+MM_KERNEL(mm_q6_K, dq_q6_K)
 MM_KERNEL(mm_bf16, dq_bf16)
 MM_KERNEL(mm_f32,  dq_f32)
 
@@ -121,6 +127,9 @@ kernel void mh(device const uchar *W [[buffer(0)]], device float *A [[buffer(1)]
             device const uchar *row = w + (ulong)(r0 + ar) * p.row_bytes;
             if (QT == 12) dq_q4_K(row, k0 / 32, ah, y);
             else if (QT == 8) dq_q8_0(row, k0 / 32, ah, y);
+            else if (QT == 11) dq_q3_K(row, k0 / 32, ah, y);
+            else if (QT == 13) dq_q5_K(row, k0 / 32, ah, y);
+            else if (QT == 14) dq_q6_K(row, k0 / 32, ah, y);
             else if (QT == 30) dq_bf16(row, k0 / 32, ah, y);
             else dq_f32(row, k0 / 32, ah, y);
         }
@@ -138,6 +147,8 @@ kernel void mh(device const uchar *W [[buffer(0)]], device float *A [[buffer(1)]
     }
 }
 #define MH(NR1, QT, NAME) template [[host_name(NAME)]] kernel void mh<NR1, QT>(device const uchar *, device float *, device const int *, constant MM &, device half *, uint3, uint);
+MH(64, 11, "mh64_q3_K") MH(64, 13, "mh64_q5_K") MH(64, 14, "mh64_q6_K")
+MH(128, 11, "mh128_q3_K") MH(128, 13, "mh128_q5_K") MH(128, 14, "mh128_q6_K")
 MH(64, 8, "mh64_q8_0")  MH(64, 12, "mh64_q4_K")  MH(64, 30, "mh64_bf16")  MH(64, 0, "mh64_f32")
 MH(128, 8, "mh128_q8_0") MH(128, 12, "mh128_q4_K") MH(128, 30, "mh128_bf16") MH(128, 0, "mh128_f32")
 

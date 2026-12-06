@@ -14,9 +14,9 @@ extern int att_split_keys, att_split_max;   // about this many keys per split, a
     X(ssm_conv) X(l2_heads) X(delta_rule) X(gdn_prep) X(gdn_chunk) X(gdn_norm) \
     X(attn_prep) X(attn) X(attn_merge) X(fa) X(fa_sparse) X(idx_prep) X(idx_pool) X(idx_select) \
     X(router_topk) X(moe_lists) X(moe_offs) X(swiglu) X(moe_sum) X(ple_gate) X(ple_conv) \
-    X(embed_q8_0) X(mtp_concat) X(argmax_row)
+    X(embed_q8_0) X(mtp_concat) X(argmax_row) X(attn_prep_q8) X(attn_q8) X(fa_q8) X(fa_sparse_q8)
 
-enum { WT_Q8_0, WT_Q4_K, WT_BF16, WT_F32, WT_N };   // weight types with GPU matmuls: index into the pipeline arrays
+enum { WT_Q8_0, WT_Q4_K, WT_BF16, WT_F32, WT_Q3_K, WT_Q5_K, WT_Q6_K, WT_N };   // weight types with GPU matmuls: index into the pipeline arrays
 
 typedef id<MTLComputePipelineState> kpipe;
 typedef struct { id<MTLBuffer> buf; const uint8_t *base; size_t len; } wchunk;   // no-copy window of the GGUF mmap
@@ -30,6 +30,7 @@ typedef struct {
 #undef X
     kpipe mv[WT_N], mm[WT_N], mh64[WT_N], mh128[WT_N];   // matvec; simdgroup matmul; tensor matmul, 64 / 128 columns
     int tensor_mm;            // 1: matmul2d on the tensor units, 0: simdgroup_float8x8 (QWEN4_MM=simd)
+    int kv_q8; size_t kv_rb;  // K/V cache rows: q8_0 (QWEN4_KV=q8) or half; bytes per position
 
     // weights
     wchunk ch[64]; int nch;   // the big ones, read in place from the mmap
@@ -56,7 +57,7 @@ typedef struct {
 
     // state carried across blocks
     id<MTLBuffer> conv_state[MAX_LAYERS], ssm_state[MAX_LAYERS];   // DeltaNet
-    id<MTLBuffer> kc[MAX_LAYERS], vc[MAX_LAYERS];                  // attention K/V cache, half [n_ctx][NKV * D]
+    id<MTLBuffer> kc[MAX_LAYERS], vc[MAX_LAYERS];                  // attention K/V cache [n_ctx] rows of kv_rb bytes (NKV * D values)
     id<MTLBuffer> ikr[MAX_LAYERS], ikp[MAX_LAYERS];                // QSA indexer: raw keys [n_ctx][D], pooled keys [n_ctx/kpool][D]
     id<MTLBuffer> sel, sc;    // QSA, per block token: selected-pool bits [T_MAX][nw], pool scores [T_MAX][32 nw]
     uint32_t nw;

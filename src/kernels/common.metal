@@ -55,6 +55,51 @@ static inline void chunk_q4_K(device const uchar *row, uint c, thread float4 *w)
         w[l] = ds * ((j & 1) ? float4(qq >> 4) : float4(qq & 15)) - dm;
     }
 }
+// q5_K: q4_K plus a 5th bit per value, qh bit j for chunk j
+static inline void chunk_q5_K(device const uchar *row, uint c, thread float4 *w) {
+    device const uchar *b = row + (c >> 3) * 176;
+    uint j = c & 7;
+    float ds, dm; q4k_scale(b, j, ds, dm);
+    device const uchar *q = b + 48 + (j >> 1) * 32, *qh = b + 16;
+    for (int l = 0; l < 8; l++) {
+        uchar4 qq = *(device const packed_uchar4 *)(q + 4 * l), hh = *(device const packed_uchar4 *)(qh + 4 * l);
+        w[l] = ds * (float4((j & 1) ? (qq >> 4) : (qq & 15)) + 16.0f * float4((hh >> uchar(j)) & 1)) - dm;
+    }
+}
+// q6_K: chunk j = 128-half j / 4, quarter j % 4 (ql low / high nibbles of bytes 0-31 / 32-63, qh bits 2 (j % 4)),
+// two int8 scales of 16 values each
+struct q6k { device const uchar *ql, *qh; float d0, d1; uchar s1, s2; };
+static inline q6k q6k_at(device const uchar *b, uint j) {
+    uint h = j >> 2, qq = j & 3;
+    device const char *sc = (device const char *)(b + 192) + h * 8 + qq * 2;
+    float d = float(*(device const half *)(b + 208));
+    return { b + h * 64 + (qq & 1) * 32, b + 128 + h * 32, d * sc[0], d * sc[1], uchar((qq >> 1) * 4), uchar(2 * qq) };
+}
+static inline void chunk_q6_K(device const uchar *row, uint c, thread float4 *w) {
+    q6k k = q6k_at(row + (c >> 3) * 210, c & 7);
+    for (int l = 0; l < 8; l++) {
+        uchar4 lo = (*(device const packed_uchar4 *)(k.ql + 4 * l) >> k.s1) & 15, hi = (*(device const packed_uchar4 *)(k.qh + 4 * l) >> k.s2) & 3;
+        w[l] = (l < 4 ? k.d0 : k.d1) * (float4(lo | (hi << 4)) - 32.0f);
+    }
+}
+// q3_K: scale i of 16 (6 bits: a nibble of bytes 0-7, 2 bits of bytes 8-11), as in dequant_row
+static inline float q3k_scale(device const uchar *b, uint i) {
+    device const uchar *s = b + 96;
+    int v = ((s[i % 8] >> (4 * (i / 8))) & 15) | (((s[8 + i % 4] >> (2 * (i / 4))) & 3) << 4);
+    return float(*(device const half *)(b + 108)) * float(v - 32);
+}
+// chunk j = 128-half j / 4, 2-bit plane j % 4 of qs; hmask bit 4 (j / 4) + j % 4 clear: minus 4
+static inline void chunk_q3_K(device const uchar *row, uint c, thread float4 *w) {
+    device const uchar *b = row + (c >> 3) * 110;
+    uint j = c & 7, h = j >> 2, sh = j & 3;
+    device const uchar *q = b + 32 + h * 32;
+    float d0 = q3k_scale(b, h * 8 + sh * 2), d1 = q3k_scale(b, h * 8 + sh * 2 + 1);
+    uchar m = 4 * h + sh;
+    for (int l = 0; l < 8; l++) {
+        uchar4 qq = (*(device const packed_uchar4 *)(q + 4 * l) >> uchar(2 * sh)) & 3, hm = (*(device const packed_uchar4 *)(b + 4 * l) >> m) & 1;
+        w[l] = (l < 4 ? d0 : d1) * (float4(qq) - 4.0f + 4.0f * float4(hm));
+    }
+}
 static inline void chunk_bf16(device const uchar *row, uint c, thread float4 *w) {
     device const ushort4 *v = (device const ushort4 *)((device const ushort *)row + c * 32);
     for (int j = 0; j < 8; j++) w[j] = as_type<float4>(uint4(v[j]) << 16);
@@ -82,6 +127,26 @@ template <typename TY> static inline void dq_q4_K(device const uchar *row, uint 
     float ds, dm; q4k_scale(b, j, ds, dm);
     device const uchar *q = b + 16 + (j >> 1) * 32 + h * 16;
     for (int i = 0; i < 16; i++) y[i] = TY(ds * ((j & 1) ? (q[i] >> 4) : (q[i] & 15)) - dm);
+}
+template <typename TY> static inline void dq_q5_K(device const uchar *row, uint c, uint h, threadgroup TY *y) {
+    device const uchar *b = row + (c >> 3) * 176;
+    uint j = c & 7;
+    float ds, dm; q4k_scale(b, j, ds, dm);
+    device const uchar *q = b + 48 + (j >> 1) * 32 + h * 16, *qh = b + 16 + h * 16;
+    for (int i = 0; i < 16; i++) y[i] = TY(ds * (((j & 1) ? (q[i] >> 4) : (q[i] & 15)) + 16 * ((qh[i] >> j) & 1)) - dm);
+}
+template <typename TY> static inline void dq_q6_K(device const uchar *row, uint c, uint h, threadgroup TY *y) {
+    q6k k = q6k_at(row + (c >> 3) * 210, c & 7);
+    float d = h ? k.d1 : k.d0; device const uchar *ql = k.ql + h * 16, *qh = k.qh + h * 16;
+    for (int i = 0; i < 16; i++) y[i] = TY(d * (float(((ql[i] >> k.s1) & 15) | (((qh[i] >> k.s2) & 3) << 4)) - 32.0f));
+}
+template <typename TY> static inline void dq_q3_K(device const uchar *row, uint c, uint h, threadgroup TY *y) {
+    device const uchar *b = row + (c >> 3) * 110;
+    uint j = c & 7, hb = j >> 2, sh = j & 3;
+    device const uchar *q = b + 32 + hb * 32 + h * 16, *hm = b + h * 16;
+    float d = q3k_scale(b, hb * 8 + sh * 2 + h);
+    uint m = 4 * hb + sh;
+    for (int i = 0; i < 16; i++) y[i] = TY(d * (float((q[i] >> (2 * sh)) & 3) - ((hm[i] >> m) & 1 ? 0.0f : 4.0f)));
 }
 template <typename TY> static inline void dq_bf16(device const uchar *row, uint c, uint h, threadgroup TY *y) {
     device const ushort *w = (device const ushort *)row + c * 32 + h * 16;

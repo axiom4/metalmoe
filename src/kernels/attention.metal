@@ -7,11 +7,24 @@ static inline bool qsa_keep(constant ATT &p, device const uint *srow, uint pos, 
 }
 // Bits of word w (pools 32w .. 32w+31) for pools j < n.
 static inline uint bits_lt(uint w, uint n) { return n <= 32 * w ? 0u : n >= 32 * w + 32 ? ~0u : (1u << (n - 32 * w)) - 1; }
-// K/V cache is half. attn_prep also writes q as half in qh[kv head][t][q head of the group][D] for fa.
+// K/V cache rows [NKV * D] per position: half, or (Q8, QWEN4_KV=q8) q8_0 blocks of 32 values (half scale, 32 int8).
+// Element e of key row k; kv_at4: e .. e + 3 (e % 4 == 0, inside one block)
+template <bool Q8> static inline half kv_at(device const uchar *c, ulong k, uint e, uint KD) {
+    if (!Q8) return ((device const half *)c)[k * KD + e];
+    device const uchar *b = c + k * (KD / 32 * 34) + e / 32 * 34;
+    return half(float(*(device const half *)b) * float(((device const char *)b)[2 + e % 32]));
+}
+template <bool Q8> static inline half4 kv_at4(device const uchar *c, ulong k, uint e, uint KD) {
+    if (!Q8) return *(device const half4 *)((device const half *)c + k * KD + e);
+    device const uchar *b = c + k * (KD / 32 * 34) + e / 32 * 34;
+    return half4(float(*(device const half *)b) * float4(*(device const packed_char4 *)(b + 2 + e % 32)));
+}
+// attn_prep also writes q as half in qh[kv head][t][q head of the group][D] for fa.
 // threadgroup g: token g / (NH+NKV); head h < NH: q (norm, rope, split gate); else k head (norm, rope, store) and v store
-kernel void attn_prep(device float *A [[buffer(0)]], device const float *S [[buffer(1)]], device half *kc [[buffer(2)]],
-                      device half *vc [[buffer(3)]], constant ATT &p [[buffer(4)]], device half *qh [[buffer(5)]],
-                      uint g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+template <bool Q8>
+kernel void attn_prep_t(device float *A [[buffer(0)]], device const float *S [[buffer(1)]], device uchar *kc [[buffer(2)]],
+                        device uchar *vc [[buffer(3)]], constant ATT &p [[buffer(4)]], device half *qh [[buffer(5)]],
+                        uint g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float sh[32], x[512];
     uint D = p.D, t = g / (p.NH + p.NKV), h = g % (p.NH + p.NKV), pos = p.pos0 + t;
     bool isq = h < p.NH;
@@ -33,19 +46,30 @@ kernel void attn_prep(device float *A [[buffer(0)]], device const float *S [[buf
         qh[(((ulong)(hh / G) * p.T + t) * G + hh % G) * D + tid] = half(x[tid]);
         A[p.gate_off + t * QD + hh * D + tid] = A[p.qf_off + t * 2 * QD + hh * 2 * D + D + tid];
     } else {
-        ulong o = (ulong)pos * KD + hh * D + tid;
-        kc[o] = half(x[tid]);
-        vc[o] = half(A[p.v_off + t * KD + hh * D + tid]);
+        uint e = hh * D + tid;
+        float kx = x[tid], vx = A[p.v_off + t * KD + e];
+        if (!Q8) { ((device half *)kc)[(ulong)pos * KD + e] = half(kx); ((device half *)vc)[(ulong)pos * KD + e] = half(vx); return; }
+        // a simdgroup is one block (D threads, D % 32 == 0): scale amax / 127
+        ulong o = (ulong)pos * (KD / 32 * 34) + e / 32 * 34;
+        float dk = simd_max(abs(kx)) / 127, dv = simd_max(abs(vx)) / 127;
+        if (tid % 32 == 0) { *(device half *)(kc + o) = half(dk); *(device half *)(vc + o) = half(dv); }
+        ((device char *)kc)[o + 2 + tid % 32] = char(dk > 0 ? rint(kx / dk) : 0);
+        ((device char *)vc)[o + 2 + tid % 32] = char(dv > 0 ? rint(vx / dv) : 0);
     }
 }
+template [[host_name("attn_prep")]] kernel void attn_prep_t<false>(device float *, device const float *, device uchar *, device uchar *,
+                                                                   constant ATT &, device half *, uint, uint);
+template [[host_name("attn_prep_q8")]] kernel void attn_prep_t<true>(device float *, device const float *, device uchar *, device uchar *,
+                                                                     constant ATT &, device half *, uint, uint);
 // Threadgroup g: split g % n_split; of the rest, kv head % NKV, tokens [QT*(rest / NKV), +QT).
 // Simdgroup = (token, q head of this kv group). Keys/values stream through threadgroup memory 8 at a time and are
 // shared by all QT*G simdgroups; online softmax. Split-K (decode): split s walks only keys [k_lo, k_hi) and, when
 // n_split > 1, writes its partial (acc, m, l) for attn_merge.
 #define KCH 8
-kernel void attn(device float *A [[buffer(0)]], device const half *kc [[buffer(1)]], device const half *vc [[buffer(2)]],
-                 constant ATT &p [[buffer(3)]], device const uint *sel [[buffer(5)]], uint g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                 uint ntid [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+template <bool Q8>
+kernel void attn_t(device float *A [[buffer(0)]], device const uchar *kc [[buffer(1)]], device const uchar *vc [[buffer(2)]],
+                   constant ATT &p [[buffer(3)]], device const uint *sel [[buffer(5)]], uint g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                   uint ntid [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float ks[KCH * 256], vs[KCH * 256];
     threadgroup uint kpos[KCH];
     uint D = p.D, G = p.NH / p.NKV, QT = ntid / (32 * G), KD = p.NKV * D, QD = p.NH * D, per = D / 32;
@@ -65,9 +89,8 @@ kernel void attn(device float *A [[buffer(0)]], device const half *kc [[buffer(1
     // one chunk of nk keys at positions kpos[0..nk)
     auto chunk = [&](uint nk) {
         for (uint i = tid; i < KCH * D; i += ntid) {
-            uint c = i / D, k = c < nk ? kpos[c] : n_max;
-            ulong o = (ulong)k * KD + kh * D + i % D;
-            ks[i] = k < n_max ? kc[o] : 0; vs[i] = k < n_max ? vc[o] : 0;
+            uint c = i / D, k = c < nk ? kpos[c] : n_max, e = kh * D + i % D;
+            ks[i] = k < n_max ? kv_at<Q8>(kc, k, e, KD) : 0; vs[i] = k < n_max ? kv_at<Q8>(vc, k, e, KD) : 0;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float s[KCH], mc = -INFINITY;
@@ -133,6 +156,9 @@ kernel void attn(device float *A [[buffer(0)]], device const half *kc [[buffer(1
         if (lane == 0) { o[D] = m; o[D + 1] = l; }
     }
 }
+#define ATTN(Q8, NAME) template [[host_name(NAME)]] kernel void attn_t<Q8>(device float *, device const uchar *, device const uchar *, \
+    constant ATT &, device const uint *, uint, uint, uint, uint, uint);
+ATTN(false, "attn") ATTN(true, "attn_q8")
 // merge the n_split partial softmaxes of attn. Threadgroup g = token g / NH, q head g % NH; thread d = output dim.
 kernel void attn_merge(device float *A [[buffer(0)]], constant ATT &p [[buffer(3)]],
                        uint g [[threadgroup_position_in_grid]], uint d [[thread_index_in_threadgroup]]) {
@@ -158,14 +184,16 @@ kernel void attn_merge(device float *A [[buffer(0)]], constant ATT &p [[buffer(3
 // SP = false: every key up to the last token of the group, K/V tiles read straight from the cache.
 // SP = true (QSA past top_k): only the pools any of the group's tokens selected (or sees densely, or has in its tail),
 // 8 pools = 32 keys per tile, their K then V rows gathered into threadgroup memory; each row still masks its own selection.
-template <bool SP>
-kernel void fa_t(device float *A [[buffer(0)]], device const half *kc [[buffer(1)]], device const half *vc [[buffer(2)]],
+// Q8: the K/V tiles are gathered (dequantized) into threadgroup memory as in SP.
+template <bool SP, bool Q8>
+kernel void fa_t(device float *A [[buffer(0)]], device const uchar *kc [[buffer(1)]], device const uchar *vc [[buffer(2)]],
                  constant ATT &p [[buffer(3)]], device const half *qh [[buffer(4)]], device const uint *sel [[buffer(5)]],
                  uint g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     using namespace mpp::tensor_ops;
     threadgroup float ss[FA_BQ * FA_BK], rs[FA_BQ];
     threadgroup half ps[FA_BQ * FA_BK];
-    threadgroup half kv[SP ? FA_BK * FA_D : 4];
+    constexpr bool ST = SP || Q8;   // K/V tiles staged in threadgroup memory
+    threadgroup half kv[ST ? FA_BK * FA_D : 4];
     threadgroup uint kpos[FA_BK];
     const int D = FA_D;
     uint G = p.NH / p.NKV, QT = FA_BQ / G, KD = p.NKV * D, QD = p.NH * D;
@@ -186,16 +214,16 @@ kernel void fa_t(device float *A [[buffer(0)]], device const half *kc [[buffer(1
     matmul2d<dO, execution_simdgroups<4>> opO;
     typedef tensor<device half, dextents<int32_t, 2>, tensor_inline> dev_t;
     typedef tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tg_t;
-    typedef metal::conditional_t<SP, tg_t, dev_t> kv_t;
+    typedef metal::conditional_t<ST, tg_t, dev_t> kv_t;
     auto cO = opO.template get_destination_cooperative_tensor<tg_t, kv_t, float>();
     for (uint16_t i = 0; i < cO.get_capacity(); i++) if (cO.is_valid_element(i)) cO[i] = 0;
 
     // one tile of nk keys at positions kpos[0..nk) (dense: k0 + c)
     auto tile = [&](uint k0, int nk) {
-        if (SP) {
+        if (ST) {
             for (uint i = tid; i < (uint)nk * (D / 4); i += 128) {
-                uint c = i / (D / 4), q = i % (D / 4), k = kpos[c];
-                ((threadgroup half4 *)kv)[i] = k < n_max ? ((device const half4 *)(kc + (ulong)k * KD + kh * D))[q] : half4(0);
+                uint c = i / (D / 4), q = i % (D / 4), k = SP ? kpos[c] : k0 + c;
+                ((threadgroup half4 *)kv)[i] = k < n_max ? kv_at4<Q8>(kc, k, kh * D + 4 * q, KD) : half4(0);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             tg_t tK(kv, dextents<int32_t, 2>(D, nk));
@@ -220,15 +248,15 @@ kernel void fa_t(device float *A [[buffer(0)]], device const half *kc [[buffer(1
         sum += simd_shuffle_xor(sum, 1); sum += simd_shuffle_xor(sum, 2);
         l = l * cr + sum; m = mn;
         if ((tid & 3) == 0) rs[r] = cr;
-        if (SP)   // K rows are consumed: the V rows of the same keys take their place
+        if (ST)   // K rows are consumed: the V rows of the same keys take their place
             for (uint i = tid; i < (uint)nk * (D / 4); i += 128) {
-                uint c = i / (D / 4), q = i % (D / 4), k = kpos[c];
-                ((threadgroup half4 *)kv)[i] = k < n_max ? ((device const half4 *)(vc + (ulong)k * KD + kh * D))[q] : half4(0);
+                uint c = i / (D / 4), q = i % (D / 4), k = SP ? kpos[c] : k0 + c;
+                ((threadgroup half4 *)kv)[i] = k < n_max ? kv_at4<Q8>(vc, k, kh * D + 4 * q, KD) : half4(0);
             }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint16_t i = 0; i < cO.get_capacity(); i++) if (cO.is_valid_element(i)) cO[i] *= rs[cO.get_multidimensional_index(i)[1]];
         tg_t tP(ps, dextents<int32_t, 2>(nk, FA_BQ), array<int32_t, 2>({1, FA_BK}));
-        if (SP) { tg_t tV(kv, dextents<int32_t, 2>(D, nk)); opO.run(tP, tV, cO); }
+        if (ST) { tg_t tV(kv, dextents<int32_t, 2>(D, nk)); opO.run(tP, tV, cO); }
         else {
             dev_t tV((device half *)vc + (ulong)k0 * KD + kh * D, dextents<int32_t, 2>(D, nk), array<int32_t, 2>({1, (int)KD}));
             opO.run(tP, tV, cO);
@@ -271,7 +299,6 @@ kernel void fa_t(device float *A [[buffer(0)]], device const half *kc [[buffer(1
         A[p.att_off + o] = cO[i] * rs[row] * sigm(A[p.gate_off + o]);
     }
 }
-template [[host_name("fa")]] kernel void fa_t<false>(device float *, device const half *, device const half *, constant ATT &,
-                                                     device const half *, device const uint *, uint, uint);
-template [[host_name("fa_sparse")]] kernel void fa_t<true>(device float *, device const half *, device const half *, constant ATT &,
-                                                           device const half *, device const uint *, uint, uint);
+#define FA(SP, Q8, NAME) template [[host_name(NAME)]] kernel void fa_t<SP, Q8>(device float *, device const uchar *, \
+    device const uchar *, constant ATT &, device const half *, device const uint *, uint, uint);
+FA(false, false, "fa") FA(true, false, "fa_sparse") FA(false, true, "fa_q8") FA(true, true, "fa_sparse_q8")

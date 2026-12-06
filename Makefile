@@ -19,7 +19,7 @@ ENGINE_TESTS := gpu_test gpu_bench prefill_test block_test decode_long sparse_cm
 # tests against llama.cpp
 REF_TESTS := tok_test logits_test ref_prefill_test
 
-all: $(B)/gguf_dump $(B)/expert_stats $(B)/qwen4_server $(B)/gguf_test $(B)/attn_kernel_test $(addprefix $(B)/,$(ENGINE_TESTS) $(REF_TESTS))
+all: $(B)/gguf_dump $(B)/expert_stats $(B)/qwen4_server $(B)/gguf_test $(B)/attn_kernel_test $(B)/quant_test $(addprefix $(B)/,$(ENGINE_TESTS) $(REF_TESTS))
 
 $(B)/kernels_src.h: $(KERNELS) | $(B)
 	for f in $(KERNELS); do echo "#line 1 \"$$f\""; cat $$f; done | xxd -i -n kernels_metal > $@
@@ -47,6 +47,10 @@ $(B)/expert_stats: tools/expert_stats.c $(ENGINE) $(HEADERS)
 # attention kernels vs a CPU reference on synthetic data (no model)
 $(B)/attn_kernel_test: tests/attn_kernel_test.m include/gpu_params.h $(B)/kernels_src.h
 	cc $(CFLAGS) $< $(METAL) -o $@
+
+# quantized types: dequant vs ggml, Metal matmuls vs a double reference (no model)
+$(B)/quant_test: tests/quant_test.m src/quant.c include/quant.h include/gpu_params.h $(B)/kernels_src.h
+	cc $(CFLAGS) src/quant.c $< -I$(G)/include -L$(G)/lib -lggml-base -Wl,-rpath,$(G)/lib $(METAL) -o $@
 
 $(B)/logits_test $(B)/ref_prefill_test: $(B)/%: tests/%.c $(ENGINE) $(HEADERS)
 	cc $(CFLAGS) $(ENGINE) $< $(REF) $(METAL) -o $@
