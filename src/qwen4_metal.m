@@ -31,7 +31,7 @@ static void grid(pass *b, kpipe p, NSUInteger n) { run(b, p, (n + 255) / 256, 25
 // ---------------------------------------------------------------- profiling (QWEN4_PROF=1)
 // Splits the command buffer at each stage boundary and sums GPU time per label; off by default (one buffer per block).
 #define NPROF 16
-static const char *prof_name[NPROF]; static double prof_t[NPROF]; static int prof_on = -1;
+static const char *prof_name[NPROF]; static double prof_t[NPROF], gpu_busy; static int prof_on = -1, n_blocks;
 static void stage(pass *b, int id, const char *name) {
     if (prof_on < 0) prof_on = getenv("QWEN4_PROF") != NULL;
     if (!prof_on) return;
@@ -42,7 +42,8 @@ static void stage(pass *b, int id, const char *name) {
 void qwen4_gpu_prof_dump(void) {
     double tot = 0; for (int i = 0; i < NPROF; i++) tot += prof_t[i];
     for (int i = 0; i < NPROF; i++) if (prof_name[i]) fprintf(stderr, "  %-14s %8.1f ms %5.1f%%\n", prof_name[i], prof_t[i] * 1e3, 100 * prof_t[i] / tot);
-    memset(prof_t, 0, sizeof prof_t);
+    if (n_blocks) fprintf(stderr, "  GPU busy %.2f ms per block over %d blocks\n", gpu_busy * 1e3 / n_blocks, n_blocks);
+    memset(prof_t, 0, sizeof prof_t); gpu_busy = 0; n_blocks = 0;
 }
 
 // ---------------------------------------------------------------- matmuls
@@ -301,14 +302,20 @@ static void gather_block(qwen4 *m, const int32_t *toks, int T, int slot) {
     int E = m->n_embd, H = m->hc, HD = E * H, pos0 = m->n_past;
     float *res = g->stg[slot].contents, *emb = res + (size_t)T_MAX * HD;
     size_t rb = row_bytes(m->tok_embd.type, E);
+    int NH = m->ple_n_heads, D = m->ple_head_dim;
     for (int t = 0; t < T; t++) m->tokens[pos0 + t] = toks[t];
-    // parallel: the PLE rows are random reads in an 11.5 GB mmap, page faults dominate
-    dispatch_apply((size_t)T, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t t) {
+    uint64_t *rows = malloc((size_t)T * NH * sizeof *rows);
+    for (int t = 0; t < T; t++) ple_rows(m, pos0 + t, rows + (size_t)t * NH);
+    // one task per (token, PLE head) plus one per embedding row: the PLE rows are random reads in an 11.5 GB mmap,
+    // and their page faults only overlap when issued from different threads (decode: 1.4 -> 0.3 ms)
+    dispatch_apply((size_t)T * (NH + 1), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+        size_t t = i / (NH + 1), h = i % (NH + 1);
+        if (h < (size_t)NH) { ple_head(m, rows[t * NH + h], emb + (t * NH + h) * D); return; }
         float *r = res + t * HD;
         dequant_row(m->tok_embd.type, (const uint8_t *)m->tok_embd.d + (size_t)toks[t] * rb, r, E);
         for (int s = 1; s < H; s++) memcpy(r + s * E, r, E * sizeof(float));
-        ple_gather(m, pos0 + (int)t, emb + t * m->ple_n_heads * m->ple_head_dim);
     });
+    free(rows);
     struct timespec t1_; clock_gettime(CLOCK_MONOTONIC, &t1_);
     if (getenv("QWEN4_PROF")) fprintf(stderr, "gather T=%d: %.1f ms\n", T, (t1_.tv_sec - t0_.tv_sec) * 1e3 + (t1_.tv_nsec - t0_.tv_nsec) * 1e-6);
 }
@@ -350,6 +357,7 @@ static id<MTLCommandBuffer> encode_block(qwen4 *m, int T, int slot) {
 
 static int finish(id<MTLCommandBuffer> cb) {
     [cb waitUntilCompleted];
+    gpu_busy += cb.GPUEndTime - cb.GPUStartTime; n_blocks++;   // the whole block only when not profiling
     if (cb.status != MTLCommandBufferStatusError) return 0;
     fprintf(stderr, "GPU error: %s\n", cb.error.localizedDescription.UTF8String);
     return -1;

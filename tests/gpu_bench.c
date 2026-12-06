@@ -21,6 +21,7 @@ int main(int argc, char **argv) {
     float *lg = NULL;
     for (int i = 0; i < n; i++) lg = qwen4_step_gpu(m, toks[i]);
     double t1 = now();
+    qwen4_gpu_prof_dump();   // reset counters; prints the prompt's stages under QWEN4_PROF
     int gen = 0;
     for (; gen < n_gen; gen++) {
         int id = argmax(lg, nv);
@@ -30,6 +31,8 @@ int main(int argc, char **argv) {
         lg = qwen4_step_gpu(m, id);
     }
     double t2 = now();
+    fprintf(stderr, "generation:\n");
+    qwen4_gpu_prof_dump();
     printf("\n[prompt %d tok %.1f ms/tok | gen %d tok %.1f ms/tok = %.1f tok/s]\n", n, (t1 - t0) / n * 1e3, gen, (t2 - t1) / gen * 1e3, gen / (t2 - t1));
     return 0;
 }

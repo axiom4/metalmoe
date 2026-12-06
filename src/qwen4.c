@@ -211,8 +211,7 @@ static void hc_combine(qwen4 *m, float *res, const float *blk, const float *inje
 }
 
 // ---------------------------------------------------------------- PLE n-gram embedding
-void ple_gather(qwen4 *m, int pos, float *emb) {
-    int D = m->ple_head_dim;
+void ple_rows(const qwen4 *m, int pos, uint64_t *rows) {
     int64_t ctx[8];
     int cut = 0;
     ctx[0] = m->tokens[pos];
@@ -221,16 +220,25 @@ void ple_gather(qwen4 *m, int pos, float *emb) {
         cut = cut || t < 0 || t == m->ple_eos;
         ctx[s] = cut ? m->ple_eos : t;
     }
-    size_t rb = row_bytes(m->ple_table.type, D);
     for (int n = 2; n <= m->ple_ngram; n++) {
         uint64_t mixed = (uint64_t)ctx[0] * m->ple_mult[0];
         for (int j = 1; j < n; j++) mixed ^= (uint64_t)ctx[j] * m->ple_mult[j];
         for (int g = 0; g < m->ple_heads_per_ngram; g++) {
             int h = (n - 2) * m->ple_heads_per_ngram + g;
-            uint64_t row = mixed % m->ple_vsz[h] + m->ple_off[h];
-            dequant_row(m->ple_table.type, (const uint8_t *)m->ple_table.d + row * rb, emb + h * D, D);
+            rows[h] = mixed % m->ple_vsz[h] + m->ple_off[h];
         }
     }
+}
+
+void ple_head(const qwen4 *m, uint64_t row, float *out) {
+    int D = m->ple_head_dim;
+    dequant_row(m->ple_table.type, (const uint8_t *)m->ple_table.d + row * row_bytes(m->ple_table.type, D), out, D);
+}
+
+void ple_gather(qwen4 *m, int pos, float *emb) {
+    uint64_t rows[32];
+    ple_rows(m, pos, rows);
+    for (int h = 0; h < m->ple_n_heads; h++) ple_head(m, rows[h], emb + h * m->ple_head_dim);
 }
 
 static void ple(qwen4 *m, layer *l, float *res) {

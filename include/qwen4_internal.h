@@ -48,5 +48,8 @@ struct qwen4 {
 
 // PLE: hash the n-gram ending at position m->n_past and gather its rows into emb [ple_n_heads * ple_head_dim]
 void ple_gather(qwen4 *m, int pos, float *emb);   // n-gram rows ending at m->tokens[pos]
+// the same in two steps: the table row of each head, then one head's row (a page fault when cold: fetch them in parallel)
+void ple_rows(const qwen4 *m, int pos, uint64_t *rows);   // rows[ple_n_heads]
+void ple_head(const qwen4 *m, uint64_t row, float *out);  // out[ple_head_dim]
 
 
