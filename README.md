@@ -66,6 +66,7 @@ t = qwen4_sample(qwen4_step_gpu(m, t), qwen4_n_vocab(m), 0.7f, 0.05f, 1, qwen4_n
 // snapshots: back to an earlier position (kv 0: same history only; kv 1: also after a reset or another history)
 qwen4_snap *s = qwen4_gpu_snap(m, 1);
 qwen4_gpu_restore(m, s);
+qwen4_snap_write(s, f);   // and qwen4_snap_read(m, f): to a file and back
 qwen4_snap_free(s);
 ```
 
@@ -81,9 +82,10 @@ failed, to test recovery.
 `/v1/messages/count_tokens`) on 127.0.0.1, so Claude Code can run on the local model:
 
 ```sh
-./build/qwen4_server models/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf models/mtp-Qwen4-35B-A3B-Q8_0.gguf -c 65536
+./build/qwen4_server models/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf models/mtp-Qwen4-35B-A3B-Q8_0.gguf -c 65536 \
+    -s ~/.cache/qwen4 -k "$QWEN4_KEY"
 
-ANTHROPIC_BASE_URL=http://127.0.0.1:8090 ANTHROPIC_AUTH_TOKEN=local ANTHROPIC_MODEL=qwen4 \
+ANTHROPIC_BASE_URL=http://127.0.0.1:8090 ANTHROPIC_AUTH_TOKEN="$QWEN4_KEY" ANTHROPIC_MODEL=qwen4 \
 ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen4 CLAUDE_CODE_MAX_CONTEXT_TOKENS=65536 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 claude
 ```
 
@@ -91,20 +93,25 @@ ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen4 CLAUDE_CODE_MAX_CONTEXT_TOKENS=65536 CLAUDE_
 |---|---|---|
 | `-p port` | 8090 | |
 | `-c n_ctx` | 65536 | context; give Claude Code the same value in `CLAUDE_CODE_MAX_CONTEXT_TOKENS` so it compacts in time (K/V and indexer: about 27 KB per position) |
-| `-t temp` | 0.6 | sampling temperature, with min-p 0.05 (0: greedy); the request's temperature is ignored |
+| `-t temp` | 0.6 | sampling temperature when the request gives none, with min-p 0.05 (0: greedy) |
 | `-e effort` | off | `low`, `high` or `xhigh`: the model reasons first when the request enables thinking, streamed as thinking blocks |
 | `-w url` | none | SearXNG instance for the web search server tool (Claude Code's WebSearch); without it the tool is not offered |
+| `-s dir` | none | keeps the system-prompt prefixes on disk (about 0.54 GB each, the 4 most recently used), so a new session after a restart starts after them |
+| `-k key` | none | requests must carry it in `x-api-key` or `Authorization: Bearer` (else 401) |
 
 - **Prompt**: the GGUF's chat template, written in C (`qwen4_server --selftest` checks it byte for byte against
   a Jinja rendering, and the tool-call parser). Tools become the template's function list; `tool_use` blocks its
   `<tool_call><function=…><parameter=…>` XML, `tool_result` blocks tool turns. Message text is tokenized without
   control tokens, so a file that contains `<|im_end|>` stays text. Images and documents become a placeholder.
 - **Output**: text streams as it is generated; tool calls are parsed at the end of the reply into `tool_use`
-  blocks, each parameter typed by the tool's schema.
-- **Prompt cache**: a request that extends the last conversation evaluates only the new tokens. A snapshot without
-  K/V at the end of each prompt rewinds the reply when its re-rendering tokenizes differently (and serves retries).
-  Three snapshots with K/V rows (about 0.45 GB each at 16k tokens) keep the system prompt with the tools (a new
-  session starts after its 16k tokens) and conversations left for another one (side requests).
+  blocks (up to 64), each parameter typed by the tool's schema; a call that does not parse is sent as text.
+  `stop_sequences` end the text before them (`stop_reason: stop_sequence`).
+- **Prompt cache**: a request that extends the last conversation evaluates only the new tokens. Checkpoints without
+  K/V (60 MB each, up to 6) at message boundaries 2048+ tokens apart and at the end of each prompt rewind a reply
+  whose re-rendering tokenizes differently, a retry, or a history changed later on (an edited or trimmed tool
+  result). Three snapshots with K/V rows (about 0.54 GB each at 16k tokens) keep the system prompt with the tools (a
+  new session starts after its 16k tokens) and conversations left for another one (side requests); with `-s` the
+  system-prompt ones also go to disk and load in about a second instead of a 20-45 s prefill.
 - **Web search**: Claude Code's WebSearch sends a side request with the `web_search_20250305` server tool. The model
   sees it as a `web_search(query)` function; each call runs on SearXNG (`/search?format=json`, top 8 results after
   `allowed_domains` / `blocked_domains`), the results go back to the model as a tool turn and to the client as
@@ -118,8 +125,9 @@ ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen4 CLAUDE_CODE_MAX_CONTEXT_TOKENS=65536 CLAUDE_
   ```
 - One request at a time; the others wait. Other server tools (web fetch, code execution) are not offered.
 
-Measured with Claude Code 2.1 (16.2k-token system prompt and tools): first prompt 22-45 s, each later turn 0.2-0.3 s
-of prefill when the machine is not paging, decode 65-80 tok/s.
+Measured with Claude Code 2.1 (16-20k-token system prompt and tools): first prompt 22-45 s (or the rest after the
+16k prefix loaded from disk), each later turn 0.2-0.3 s of prefill when the machine is not paging, decode 65-80 tok/s.
+The log line of each request splits its prefill into cache work (restores, disk), snapshots and evaluation.
 
 ## Source map
 
@@ -344,8 +352,8 @@ Most tests take the first model shard; the ones marked llama.cpp need it install
 | `ecache_test model file [mtp]` | expert cache (0.6 GB, constant eviction) vs every expert wired: bit-identical logits and speculative tokens |
 | `gguf_test` | GGUF parser on a synthetic file: truncations and corruptions are rejected, no model |
 | `sample_test` | `qwen4_sample`: frequencies follow softmax(logits / t) (chi-square), determinism, min-p cut, no model |
-| `snap_test model [mtp]` | snapshot restore without and with K/V rows: bit-identical logits |
-| `qwen4_server --selftest` | chat template rendering vs Jinja, tool-call and stream parsing, no model |
+| `snap_test model [mtp]` | snapshot restore without and with K/V rows and through a file: bit-identical logits; a truncated file is refused |
+| `qwen4_server --selftest` | chat template rendering vs Jinja, tool-call, thinking and stop-sequence stream parsing, domain filter, no model |
 | `gpu_bench model [n]` | decode speed and GPU time per token |
 | `split_bench model file` | decode attention split-K settings at long context |
 | `tok_test model [files]` | tokenizer vs llama.cpp (llama.cpp) |
@@ -380,13 +388,16 @@ Environment variables:
 - **GPU errors**: after a failed command buffer, `qwen4_eval_gpu` and `qwen4_spec_next` rebuild the state by
   replaying the token history (one prefill of everything so far) and retry once. A second failure returns NULL (or
   -1) with the state reset to empty.
-- **Memory**: with the 18.1 GB of experts wired, Claude Code and an editor open, a 36 GB machine pages: prefill
-  of a few tokens can then take seconds. `QWEN4_EXPERT_CACHE_GB` lowers the footprint.
-- **Web search**: results come from the engines SearXNG reaches (here DuckDuckGo; Google CSE failed TLS checks from
-  the container). Docker Desktop's VM competes with the model for memory: on 36 GB, give it little or run SearXNG
-  without Docker.
-- **Claude Code**: its quality as a coding agent is the 35B-A3B model's, well below Claude. Each new session pays the
-  16k-token prefill once per server run (the system prompt changes with the working directory and date).
+- **Memory**: the weights (20 GB, mapped from the file) and the server's own 4-5 GB (K/V for 65k positions, scratch,
+  snapshots) do not fit next to an editor, a browser and Docker in 36 GB: macOS then evicts weight pages and reads
+  them back, and one token can take seconds (measured: 33 s of prefill for 1 token, 0.6-4 tok/s decode, at 15 GB of
+  swap). Lower `-c`, `QWEN4_EXPERT_CACHE_GB` or fewer open apps help; the code cannot.
+- **Claude Code**: its quality as a coding agent is the 35B-A3B model's, well below Claude. One request at a time:
+  subagents and side requests queue (batching several sequences would need a multi-sequence engine). No vision: the
+  GGUF has no image encoder, so images become a placeholder. Sampling has temperature and min-p, not top-k / top-p.
+- **Web search**: results are SearXNG's title, URL and snippet (the pages are not read); the settings enable bing,
+  brave, duckduckgo, mojeek, startpage and wikipedia, of which bing, brave and duckduckgo answered here (qwant,
+  yahoo and Google CSE failed TLS checks from the container). Queries leave the machine through those engines.
 - **GGUF input**: the parser checks every size, offset, type and shape against the file and the hyperparameters
   against the kernels' limits. Weights themselves are not checked: NaNs in a tensor give NaN logits.
 - **Expert cache**: a miss stalls the GPU for one disk read per layer that has one. The prefetch guesses the next

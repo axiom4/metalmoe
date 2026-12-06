@@ -287,3 +287,35 @@ void qwen4_snap_free(qwen4_snap *s) {
     if (!s) return;
     [s->buf release]; free(s->tokens); free(s);
 }
+
+int qwen4_snap_n(const qwen4_snap *s, const int32_t **tokens) { if (tokens) *tokens = s->tokens; return s->n; }
+
+// file: magic, version, n, kv, bytes, the n tokens, the state bytes
+#define SNAP_MAGIC 0x50534e51u   // "QNSP"
+int qwen4_snap_write(const qwen4_snap *s, FILE *f) {
+    uint32_t h[4] = { SNAP_MAGIC, 1, (uint32_t)s->n, (uint32_t)s->kv };
+    uint64_t len = s->buf.length;
+    return fwrite(h, sizeof h, 1, f) == 1 && fwrite(&len, sizeof len, 1, f) == 1 &&
+           fwrite(s->tokens, sizeof *s->tokens, s->n, f) == (size_t)s->n && fwrite(s->buf.contents, 1, len, f) == len ? 0 : -1;
+}
+
+// Only a snapshot of this model's layout: its size must be what qwen4_gpu_snap would make here for n and kv.
+qwen4_snap *qwen4_snap_read(qwen4 *m, FILE *f) {
+    uint32_t h[4]; uint64_t len;
+    if (fread(h, sizeof h, 1, f) != 1 || fread(&len, sizeof len, 1, f) != 1 || h[0] != SNAP_MAGIC || h[1] != 1 ||
+        h[2] > (uint32_t)m->n_ctx || h[3] > 1) return NULL;
+    id<MTLBuffer> b[SNAP_REGIONS]; size_t sz[SNAP_REGIONS], total = 0;
+    int r = snap_regions(m, (int)h[2], (int)h[3], b, sz);
+    for (int i = 0; i < r; i++) total += sz[i];
+    if (len != total) return NULL;
+    qwen4_snap *s = calloc(1, sizeof *s);
+    if (!s) return NULL;
+    s->n = (int)h[2]; s->kv = (int)h[3];
+    s->tokens = malloc((s->n + 1) * sizeof *s->tokens);
+    s->buf = [((gpu *)m->gpu)->dev newBufferWithLength:total options:MTLResourceStorageModeShared];
+    int ok = s->tokens && s->buf && fread(s->tokens, sizeof *s->tokens, s->n, f) == (size_t)s->n &&
+             fread(s->buf.contents, 1, total, f) == total;
+    for (int i = 0; ok && i < s->n; i++) ok = s->tokens[i] >= 0 && s->tokens[i] < m->n_vocab;
+    if (!ok) { qwen4_snap_free(s); return NULL; }
+    return s;
+}

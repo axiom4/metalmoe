@@ -3,6 +3,7 @@
 #include "gguf.h"
 #include "tokenizer.h"
 #include <stdint.h>
+#include <stdio.h>
 
 typedef struct qwen4 qwen4;
 
@@ -61,6 +62,11 @@ typedef struct qwen4_snap qwen4_snap;
 qwen4_snap *qwen4_gpu_snap(qwen4 *m, int kv);
 int qwen4_gpu_restore(qwen4 *m, const qwen4_snap *s);
 void qwen4_snap_free(qwen4_snap *s);
+int qwen4_snap_n(const qwen4_snap *s, const int32_t **tokens);   // its positions; tokens: their ids, if not NULL
+// To a file and back. Reading checks the size against this model's layout and the token
+// ids; it cannot tell two models of the same shape apart, so keep files per model. -1 / NULL on failure.
+int qwen4_snap_write(const qwen4_snap *s, FILE *f);
+qwen4_snap *qwen4_snap_read(qwen4 *m, FILE *f);
 // Test hook: install GPU engine g (NULL: none) and return the previous one; engines are independent, the token
 // history and n_past are the model's.
 void *qwen4_gpu_swap(qwen4 *m, void *g);

@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static int same(const float *a, const float *b, int n) { return memcmp(a, b, n * sizeof *a) == 0; }
 
@@ -32,6 +33,18 @@ int main(int argc, char **argv) {
          same(lg, ref, nv);
     printf("restore with K/V: %s\n", ok ? "identical" : "DIFFERENT");
     bad |= !ok;
+    // through a file; a truncated one is refused
+    FILE *f = tmpfile();
+    qwen4_snap *s2 = NULL;
+    ok = f && !qwen4_snap_write(s1, f) && !fseek(f, 0, SEEK_SET) && (s2 = qwen4_snap_read(m, f)) && qwen4_snap_n(s2, NULL) == na;
+    qwen4_gpu_reset(m);
+    ok = ok && qwen4_eval_gpu(m, ty, ny) && !qwen4_gpu_restore(m, s2) && (lg = qwen4_eval_gpu(m, tx, nx)) && same(lg, ref, nv);
+    long len = f ? (fseek(f, 0, SEEK_END), ftell(f)) : 0;
+    ok = ok && !ftruncate(fileno(f), len / 2) && !fseek(f, 0, SEEK_SET) && !qwen4_snap_read(m, f);
+    printf("through a file: %s\n", ok ? "identical, truncation refused" : "WRONG");
+    bad |= !ok;
+    qwen4_snap_free(s2);
+    if (f) fclose(f);
     qwen4_snap_free(s0); qwen4_snap_free(s1);
     printf(bad ? "MISMATCH\n" : "OK\n");
     return bad;

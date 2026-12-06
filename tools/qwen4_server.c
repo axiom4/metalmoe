@@ -1,17 +1,20 @@
 // Anthropic Messages API on the Metal engine, for Claude Code: ANTHROPIC_BASE_URL=http://127.0.0.1:PORT.
 // usage: qwen4_server model-00001.gguf [mtp.gguf] [-p port] [-c n_ctx] [-t temp] [-e off|low|high|xhigh] [-w searxng_url]
+//                    [-s snapshot_dir] [-k api_key]
 //        qwen4_server --selftest   (template rendering and tool-call parsing, no model)
 // POST /v1/messages (stream or not) and /v1/messages/count_tokens. One request at a time: others wait in the listen
 // queue. The prompt follows the GGUF's chat template; tool calls use its XML format and come back as tool_use blocks.
 // The web search server tool (Claude Code's WebSearch) runs here, on a SearXNG instance (-w): the model calls it,
 // the results go back to it as a tool turn and to the client as web_search_tool_result blocks, and it goes on.
 // Prompt cache: the engine keeps the last conversation, and a request that extends it evaluates only the new tokens.
-// A snapshot at the end of each prompt rewinds the reply when its re-rendering tokenizes differently. The last NSTASH
-// long prefixes are kept with their K/V rows: conversations left for another one (Claude Code's short side requests
-// do not cost the main one its prefill) and the system prompt with the tools (a new session starts after it).
+// Checkpoints at message boundaries (the last at the end of the prompt) rewind a reply whose re-rendering tokenizes
+// differently, or a history changed after them. The last NSTASH long prefixes are kept with their K/V rows:
+// conversations left for another one (Claude Code's short side requests do not cost the main one its prefill) and
+// the system prompt with the tools, also on disk with -s (a new session, even after a restart, starts after it).
 #include "qwen4.h"
 #include <arpa/inet.h>
 #include <curl/curl.h>
+#include <dirent.h>
 #include <errno.h>
 #include <netinet/in.h>
 #include <signal.h>
@@ -21,10 +24,12 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
-enum { NSTASH = 3, STASH_MIN = 4096, PREFILL_CHUNK = 8192 };
+enum { NSTASH = 3, STASH_MIN = 4096, PREFILL_CHUNK = 8192, NCK = 6, CK_GAP = 2048, DISK_KEEP = 4, MAX_CALLS = 64 };
 
 // ---------- growable buffer ----------
 typedef struct { char *p; size_t n, cap; } sb;
@@ -197,7 +202,8 @@ static void jw(sb *b, const jv *v) {
 // ---------- prompt: the chat template, as tokens ----------
 // Template text is tokenized with control tokens recognized, message data without (a file that contains <|im_end|>
 // stays text). r.text keeps the whole prompt as text (the self-test compares it with the Jinja rendering).
-typedef struct { const tokenizer *t; sb text, pend; int special; int32_t *tok; int n, cap, sys_end; } rnd;   // sys_end: tokens before the messages
+// sys_end: tokens before the messages; bnd[nb]: token counts at the end of each message
+typedef struct { const tokenizer *t; sb text, pend; int special; int32_t *tok; int n, cap, sys_end, *bnd, nb; } rnd;
 
 static void flush(rnd *r) {
     if (!r->pend.n) return;
@@ -293,6 +299,7 @@ static void render(rnd *r, const jv *req, const char *effort) {
     flush(r); r->sys_end = r->n;
 
     for (int i = 0; msgs && msgs->t == J_ARR && i < msgs->n; i++) {
+        if (i) { flush(r); if (!(r->bnd = realloc(r->bnd, (r->nb + 1) * sizeof *r->bnd))) abort(); r->bnd[r->nb++] = r->n; }
         const jv *msg = &msgs->a[i], *c = jget(msg, "content");
         const char *role = jgets(msg, "role");
         if (!role) continue;
@@ -567,7 +574,8 @@ static int web_search(const jv *tool, const char *query, sb *text, sb *results) 
 
 // Generated text, streamed as it comes: thinking up to </think> (when effort is not off), then text up to the first
 // <tool_call>, then the calls, parsed at the end. Bytes that may start a tag or end inside a UTF-8 character wait.
-typedef struct { sb all; size_t sent, calls; int phase; } gen_t;
+// stops: the request's stop_sequences; stop: the one met (the text ends before it, phase 3)
+typedef struct { sb all; size_t sent, calls; int phase; const jv *stops; const char *stop; } gen_t;
 
 static size_t holdback(const char *s, size_t n, const char *tag) {
     size_t h = 0, u = 0;
@@ -586,13 +594,24 @@ static void advance(gen_t *g, out_t *o, int final) {
         size_t n = g->all.n - g->sent, tl = strlen(tag);
         int kind = g->phase ? 1 : 2;
         if (o->open != kind) while (n && strchr(" \t\n\r", *s)) s++, n--, g->sent++;   // the template trims both
-        const char *f = n ? memmem(s, n, tag, tl) : NULL;
+        const char *f = n ? memmem(s, n, tag, tl) : NULL, *stop = NULL;
+        size_t h = holdback(s, n, tag);
+        for (int i = 0; g->phase && g->stops && g->stops->t == J_ARR && i < g->stops->n; i++) {   // text only
+            const jv *x = &g->stops->a[i];
+            if (x->t != J_STR || !x->len) continue;
+            const char *e = memmem(s, n, x->s, x->len);
+            if (e && (!f || e < f)) f = e, stop = x->s, tl = x->len;
+            size_t hx = holdback(s, n, x->s);
+            if (hx > h) h = hx;
+        }
         if (f) {
             blk_text(o, kind, s, f - s); blk_close(o);
-            g->sent += f - s + tl; g->calls = g->sent - tl; g->phase++;
+            g->sent += f - s + tl; g->calls = g->sent - tl;
+            if (stop) { g->stop = stop; g->phase = 3; return; }
+            g->phase++;
             continue;
         }
-        size_t k = final ? n : n - holdback(s, n, tag);
+        size_t k = final ? n : n - h;
         blk_text(o, kind, s, k); g->sent += k;
         return;
     }
@@ -602,7 +621,11 @@ static void advance(gen_t *g, out_t *o, int final) {
 typedef struct { qwen4_snap *s; int32_t *t; int n; } slot;
 static qwen4 *M;
 static int32_t *hist; static int nh, hcap;   // the engine's token history (qwen4_n_past tokens)
-static slot mark, stash[NSTASH];             // mark: at the end of the last prompt; stash: other conversations, newest first
+static slot ck[NCK], stash[NSTASH];          // ck[0..nck): checkpoints of the history, by position; stash: newest first
+static int nck;
+static double t_snap;   // seconds spent taking snapshots in this request (log)
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
+static const char *g_snapdir; static uint64_t g_model_key;
 
 static void hist_push(const int32_t *t, int n) {
     if (nh + n > hcap) { hcap = 2 * (nh + n); if (!(hist = realloc(hist, hcap * sizeof *hist))) abort(); }
@@ -610,42 +633,150 @@ static void hist_push(const int32_t *t, int n) {
 }
 static int prefix(const int32_t *a, int na, const int32_t *b, int nb) { int i = 0; while (i < na && i < nb && a[i] == b[i]) i++; return i; }
 static void slot_free(slot *s) { qwen4_snap_free(s->s); free(s->t); memset(s, 0, sizeof *s); }
+static slot slot_new(qwen4_snap *s, const int32_t *t, int n) {
+    slot r = { s, malloc((n + 1) * sizeof *t), n };
+    if (!r.t) abort();
+    memcpy(r.t, t, n * sizeof *t);
+    return r;
+}
 // the slot's tokens start the prompt, which has at least one more (its logits are needed)
 static int covers(const slot *s, const int32_t *R, int n) { return s->s && s->n < n && prefix(R, n, s->t, s->n) == s->n; }
+static void ck_drop_from(int i) { while (nck > i) slot_free(&ck[--nck]); }
 static void drop_all(void) {
-    slot_free(&mark);
+    ck_drop_from(0);
     for (int i = 0; i < NSTASH; i++) slot_free(&stash[i]);
     qwen4_gpu_reset(M); nh = 0;
 }
 
-// a snapshot with K/V rows of the current state goes to the front of the stash; the oldest leaves
-static void stash_push(const int32_t *t) {
-    qwen4_snap *k = qwen4_gpu_snap(M, 1);
-    if (!k) return;
+// a checkpoint at the end of the history; when full, the one closest to its predecessor leaves (the first stays)
+static void ck_add(void) {
+    if (nck && ck[nck - 1].n >= nh) return;
+    double t = now();
+    qwen4_snap *s = qwen4_gpu_snap(M, 0);
+    t_snap += now() - t;
+    if (!s) return;
+    if (nck == NCK) {
+        int j = 1;
+        for (int i = 2; i < nck; i++) if (ck[i].n - ck[i - 1].n < ck[j].n - ck[j - 1].n) j = i;
+        slot_free(&ck[j]);
+        memmove(ck + j, ck + j + 1, (nck - j - 1) * sizeof *ck); nck--;
+    }
+    ck[nck++] = slot_new(s, hist, nh);
+}
+
+static void stash_front(slot s) {
     slot_free(&stash[NSTASH - 1]);
     memmove(stash + 1, stash, (NSTASH - 1) * sizeof *stash);
-    stash[0] = (slot){ k, malloc(qwen4_n_past(M) * sizeof *t), qwen4_n_past(M) };
-    memcpy(stash[0].t, t, stash[0].n * sizeof *t);
+    stash[0] = s;
 }
-// the current conversation, as of its mark, goes to the stash if long enough
+// the current state, with its K/V rows, to the front of the stash
+static void stash_push(void) {
+    double t = now();
+    qwen4_snap *k = qwen4_gpu_snap(M, 1);
+    t_snap += now() - t;
+    if (k) stash_front(slot_new(k, hist, nh));
+}
+// the current conversation, as of its last checkpoint, goes to the stash if long enough; the checkpoints go
 static void stash_current(void) {
-    if (mark.s && mark.n >= STASH_MIN && !qwen4_gpu_restore(M, mark.s)) stash_push(mark.t);
-    slot_free(&mark);
+    if (nck && ck[nck - 1].n >= STASH_MIN && !qwen4_gpu_restore(M, ck[nck - 1].s)) {
+        nh = ck[nck - 1].n;
+        stash_push();
+    }
+    ck_drop_from(0);
+}
+
+// ---- snapshots on disk (-s): file = magic, n, model key, the n tokens, then qwen4_snap_write's bytes
+typedef struct { uint32_t magic, n; uint64_t key; } dhead;
+#define DISK_MAGIC 0x31533451u
+static uint64_t fnv(const void *p, size_t n) {
+    uint64_t h = 1469598103934665603ULL;
+    for (size_t i = 0; i < n; i++) h = (h ^ ((const uint8_t *)p)[i]) * 1099511628211ULL;
+    return h;
+}
+static int is_snap(const char *name) { size_t l = strlen(name); return l > 6 && !strcmp(name + l - 6, ".qsnap"); }
+// the DISK_KEEP most recently used files stay
+static void disk_prune(void) {
+    DIR *d = opendir(g_snapdir);
+    if (!d) return;
+    for (;;) {
+        char old[1024] = ""; time_t t = 0; int n = 0;
+        struct dirent *e;
+        rewinddir(d);
+        while ((e = readdir(d))) {
+            char p[1024]; struct stat st;
+            if (!is_snap(e->d_name)) continue;
+            snprintf(p, sizeof p, "%s/%s", g_snapdir, e->d_name);
+            if (stat(p, &st)) continue;
+            n++;
+            if (!*old || st.st_mtime < t) t = st.st_mtime, snprintf(old, sizeof old, "%s", p);
+        }
+        if (n <= DISK_KEEP || unlink(old)) break;
+    }
+    closedir(d);
+}
+static void disk_save(const slot *s) {
+    char path[1024], tmp[1100];
+    snprintf(path, sizeof path, "%s/%016llx.qsnap", g_snapdir, (unsigned long long)(fnv(s->t, s->n * sizeof *s->t) ^ g_model_key));
+    if (!access(path, F_OK)) return;
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return;
+    dhead h = { DISK_MAGIC, (uint32_t)s->n, g_model_key };
+    int ok = fwrite(&h, sizeof h, 1, f) == 1 && fwrite(s->t, sizeof *s->t, s->n, f) == (size_t)s->n && !qwen4_snap_write(s->s, f);
+    ok = !fclose(f) && ok;
+    if (ok && !rename(tmp, path)) { fprintf(stderr, "saved %d positions to %s\n", s->n, path); disk_prune(); }
+    else unlink(tmp);
+}
+// the longest file prefix of R longer than `than` goes to the front of the stash; 1 if there was one
+static int disk_load(const int32_t *R, int n, int than) {
+    DIR *d = opendir(g_snapdir);
+    char best[1024] = "";
+    int bn = than;
+    for (struct dirent *e; d && (e = readdir(d)); ) {
+        char p[1024]; dhead h;
+        if (!is_snap(e->d_name)) continue;
+        snprintf(p, sizeof p, "%s/%s", g_snapdir, e->d_name);
+        FILE *f = fopen(p, "rb");
+        if (!f) continue;
+        if (fread(&h, sizeof h, 1, f) == 1 && h.magic == DISK_MAGIC && h.key == g_model_key && (int)h.n > bn && (int)h.n < n) {
+            int32_t *t = malloc(h.n * sizeof *t);
+            if (t && fread(t, sizeof *t, h.n, f) == h.n && prefix(R, n, t, h.n) == (int)h.n) bn = h.n, snprintf(best, sizeof best, "%s", p);
+            free(t);
+        }
+        fclose(f);
+    }
+    if (d) closedir(d);
+    if (!*best) return 0;
+    FILE *f = fopen(best, "rb");
+    qwen4_snap *s = f && !fseek(f, sizeof(dhead) + bn * sizeof(int32_t), SEEK_SET) ? qwen4_snap_read(M, f) : NULL;
+    const int32_t *t;
+    if (f) fclose(f);
+    if (!s || qwen4_snap_n(s, &t) != bn || prefix(R, n, t, bn) != bn) { qwen4_snap_free(s); return 0; }
+    utimes(best, NULL);   // recently used: pruned last
+    stash_front(slot_new(s, t, bn));
+    fprintf(stderr, "loaded %d positions from %s\n", bn, best);
+    return 1;
 }
 
 // Bring the engine to the longest cached prefix of prompt R; returns the positions kept.
 static int plan(const int32_t *R, int n) {
-    if (nh < n && prefix(R, n, hist, nh) == nh) return nh;
-    int best = -1;
-    for (int i = 0; i < NSTASH; i++) if (covers(&stash[i], R, n) && (best < 0 || stash[i].n > stash[best].n)) best = i;
-    if (covers(&mark, R, n) && (best < 0 || mark.n >= stash[best].n)) {
-        if (qwen4_gpu_restore(M, mark.s)) { drop_all(); return 0; }
-        nh = 0; hist_push(mark.t, mark.n);
+    int ext = nh < n && prefix(R, n, hist, nh) == nh ? nh : -1;   // the prompt extends the history
+    if (ext > 0 && ext >= STASH_MIN) return ext;
+    int c = -1, b = -1;
+    for (int i = 0; i < nck; i++) if (covers(&ck[i], R, n)) c = i;
+    for (int i = 0; i < NSTASH; i++) if (covers(&stash[i], R, n) && (b < 0 || stash[i].n > stash[b].n)) b = i;
+    int cn = c >= 0 ? ck[c].n : 0, bn = b >= 0 ? stash[b].n : 0, top = cn > bn ? cn : bn;
+    if (g_snapdir && disk_load(R, n, top > ext ? top : ext)) b = 0, bn = top = stash[0].n;
+    if (ext >= top) return ext;
+    if (c >= 0 && cn >= bn) {   // rewind; the checkpoints after it no longer match the K/V rows to come
+        if (qwen4_gpu_restore(M, ck[c].s)) { drop_all(); return 0; }
+        ck_drop_from(c + 1);
+        nh = 0; hist_push(ck[c].t, ck[c].n);
         return nh;
     }
-    if (best >= 0) {   // it stays in the stash, as the newest; the current conversation is pushed in front of it
-        slot s = stash[best];
-        memmove(stash + 1, stash, best * sizeof *stash);
+    if (b >= 0) {   // it stays in the stash, as the newest; the current conversation is pushed in front of it
+        slot s = stash[b];
+        memmove(stash + 1, stash, b * sizeof *stash);
         stash[0] = s;
         stash_current();
         if (qwen4_gpu_restore(M, s.s)) { drop_all(); return 0; }
@@ -658,14 +789,13 @@ static int plan(const int32_t *R, int n) {
 }
 
 // ---------- requests ----------
+static const char *g_key;   // -k: the API key requests must carry
 static float g_temp = 0.6f, g_minp = 0.05f; static int g_ctx = 65536, g_mtp; static const char *g_effort = "off";
-
-static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 
 static void reply(int fd, int code, const char *type, const sb *body) {
     sb h = {0};
     sb_printf(&h, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
-              code, code == 200 ? "OK" : code == 404 ? "Not Found" : code == 400 ? "Bad Request" : "Internal Server Error", type, body->n);
+              code, code == 200 ? "OK" : code == 404 ? "Not Found" : code == 400 ? "Bad Request" : code == 401 ? "Unauthorized" : "Internal Server Error", type, body->n);
     sb_put(&h, body->p ? body->p : "", body->n);
     out_t o = { .fd = fd };
     send_all(&o, h.p, h.n);
@@ -691,7 +821,9 @@ static void messages(int fd, const jv *req) {
     out_t o = { .fd = fd, .stream = st && st->t == J_TRUE };
     rnd r = { .t = t, .special = -1 };
     sb d = {0}, ping = {0};
-    gen_t g = { .phase = strcmp(effort, "off") ? 0 : 1 };
+    const jv *te = jget(req, "temperature");
+    float temp = te && te->t == J_NUM ? (float)atof(te->s) : g_temp;
+    gen_t g = { .phase = strcmp(effort, "off") ? 0 : 1, .stops = jget(req, "stop_sequences") };
     render(&r, req, effort);
     int n = r.n;
     if (n + 2 > g_ctx) {
@@ -700,7 +832,9 @@ static void messages(int fd, const jv *req) {
         goto out;
     }
     double t0 = now();
+    t_snap = 0;
     int reuse = plan(r.tok, n);
+    double tp = now() - t0;
     char id[32]; snprintf(id, sizeof id, "msg_%08x%08x%08x", arc4random(), arc4random(), arc4random());
     if (o.stream) {
         const char *h = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
@@ -711,24 +845,25 @@ static void messages(int fd, const jv *req) {
                       "\"cache_read_input_tokens\": %d, \"cache_creation_input_tokens\": 0, \"output_tokens\": 0}}}", n - reuse, reuse);
         event(&o, "message_start", &d); d.n = 0;
     }
-    // prefill up to the last prompt token, mark there (a retry or a re-tokenized reply rewinds to it), then the last
+    // prefill up to the last prompt token with checkpoints at message boundaries and there (a retry or a re-tokenized
+    // reply rewinds to it), then the last; the system prompt and tools go to the stash (and disk) at their end
     sb_puts(&ping, "{\"type\": \"ping\"}");
     float *lg = NULL;
-    // the system prompt and tools are stashed at their end the first time, for the sessions that start with them
-    int sys = r.sys_end >= STASH_MIN && r.sys_end > reuse && r.sys_end < n - 1 ? r.sys_end : 0;
+    int sys = r.sys_end >= STASH_MIN && r.sys_end > reuse && r.sys_end < n - 1 ? r.sys_end : 0, nb = 0;
     for (int i = 0; sys && i < NSTASH; i++) if (stash[i].n == sys && prefix(r.tok, sys, stash[i].t, sys) == sys) sys = 0;
     for (int p = reuse; p < n - 1 && !o.err; ) {
-        int end = sys > p ? sys : n - 1, k = end - p < PREFILL_CHUNK ? end - p : PREFILL_CHUNK;
+        while (nb < r.nb && r.bnd[nb] <= p) nb++;
+        int end = nb < r.nb && r.bnd[nb] < n - 1 ? r.bnd[nb] : n - 1;
+        if (sys > p && sys < end) end = sys;
+        int k = end - p < PREFILL_CHUNK ? end - p : PREFILL_CHUNK;
         if (!qwen4_eval_gpu(M, r.tok + p, k)) goto fail;
         hist_push(r.tok + p, k); p += k;
-        if (p == sys) stash_push(r.tok);
+        if (p == sys) { stash_push(); if (g_snapdir && stash[0].n == sys) disk_save(&stash[0]); }
+        if (p == n - 1 || (p == end && p - (nck ? ck[nck - 1].n : 0) >= CK_GAP)) ck_add();
         if (o.stream) event(&o, "ping", &ping);
     }
     if (o.err) goto out;
-    if (!mark.s || mark.n != n - 1) {
-        slot_free(&mark);
-        if ((mark.s = qwen4_gpu_snap(M, 0))) { mark.n = n - 1; mark.t = malloc(mark.n * sizeof *mark.t); memcpy(mark.t, r.tok, mark.n * sizeof *mark.t); }
-    }
+    if (reuse == n - 1) ck_add();
     if (!(lg = qwen4_eval_gpu(M, r.tok + n - 1, 1))) goto fail;
     hist_push(r.tok + n - 1, 1);
     double t1 = now();
@@ -738,10 +873,10 @@ static void messages(int fd, const jv *req) {
     const jv *ws = web_tool(tools), *mu = jget(ws, "max_uses");
     int max_uses = mu && mu->t == J_NUM ? atoi(mu->s) : 8, nsearch = 0, over = 0, nclient = 0, nout = 0;
     uint64_t seed = (uint64_t)arc4random() << 32 | arc4random();
-    qwen4_set_sampling(M, g_temp, g_minp, seed);
+    qwen4_set_sampling(M, temp, g_minp, seed);
     const char *stop = "end_turn";
     for (;;) {
-        int32_t pend[2] = { qwen4_sample(lg, V, g_temp, g_minp, seed, qwen4_n_past(M)) };
+        int32_t pend[2] = { qwen4_sample(lg, V, temp, g_minp, seed, qwen4_n_past(M)) };
         int np = 1, eog = 0;   // the end token: 1 met, 2 met and already evaluated (an accepted draft)
         for (;;) {
             for (int i = 0; i < np; i++) {
@@ -752,6 +887,7 @@ static void messages(int fd, const jv *req) {
             }
             advance(&g, &o, 0);
             if (o.err) goto round_end;
+            if (g.stop) { stop = "stop_sequence"; goto round_end; }
             if (qwen4_n_past(M) + 3 > g_ctx) { stop = "max_tokens"; goto round_end; }
             int32_t last = pend[np - 1], nx[2];
             hist_push(&last, 1);
@@ -762,13 +898,15 @@ static void messages(int fd, const jv *req) {
                 pend[0] = nx[0]; pend[1] = nx[1]; np = k;
             } else {
                 if (!(lg = qwen4_step_gpu(M, last))) goto fail;
-                pend[0] = qwen4_sample(lg, V, g_temp, g_minp, seed, qwen4_n_past(M)); np = 1;
+                pend[0] = qwen4_sample(lg, V, temp, g_minp, seed, qwen4_n_past(M)); np = 1;
             }
         }
     round_end:
         advance(&g, &o, 1);
-        call calls[16];
-        int nc = g.phase == 2 ? parse_calls(g.all.p + g.calls, tools, calls, 16) : 0, searched = 0;
+        if (g.stop) stop = "stop_sequence";
+        call calls[MAX_CALLS];
+        int nc = g.phase == 2 ? parse_calls(g.all.p + g.calls, tools, calls, MAX_CALLS) : 0, searched = 0;
+        if (g.phase == 2 && !nc) blk_text(&o, 1, g.all.p + g.calls, g.all.n - g.calls);   // not a call after all: shown as text
         rnd c = { .t = t, .special = -1 };   // the next round's prompt: the results as tool turns
         ctl(&c, eog == 2 ? "\n" : "<|im_end|>\n");
         for (int i = 0; i < nc; i++) {
@@ -804,12 +942,16 @@ static void messages(int fd, const jv *req) {
         if (!go) break;
         if (!lg) goto fail;
         free(g.all.p);
-        g = (gen_t){ .phase = strcmp(effort, "off") ? 0 : 1 };
+        g = (gen_t){ .phase = strcmp(effort, "off") ? 0 : 1, .stops = g.stops };
     }
     blk_close(&o);
     if (nclient) stop = "tool_use";
+    sb sq = {0};   // the stop sequence met, as JSON
+    if (g.stop && !strcmp(stop, "stop_sequence")) jw_str(&sq, g.stop, strlen(g.stop)); else sb_puts(&sq, "null");
     if (o.stream) {
-        sb_printf(&d, "{\"type\": \"message_delta\", \"delta\": {\"stop_reason\": \"%s\", \"stop_sequence\": null}, \"usage\": {\"output_tokens\": %d, \"server_tool_use\": {\"web_search_requests\": %d}}}", stop, nout, nsearch);
+        sb_printf(&d, "{\"type\": \"message_delta\", \"delta\": {\"stop_reason\": \"%s\", \"stop_sequence\": ", stop);
+        sb_put(&d, sq.p, sq.n);
+        sb_printf(&d, "}, \"usage\": {\"output_tokens\": %d, \"server_tool_use\": {\"web_search_requests\": %d}}}", nout, nsearch);
         event(&o, "message_delta", &d); d.n = 0;
         sb_puts(&d, "{\"type\": \"message_stop\"}");
         event(&o, "message_stop", &d);
@@ -817,13 +959,15 @@ static void messages(int fd, const jv *req) {
         sb_printf(&d, "{\"id\": \"%s\", \"type\": \"message\", \"role\": \"assistant\", \"model\": ", id);
         jw_str(&d, model ? model : "qwen4", model ? strlen(model) : 5);
         sb_puts(&d, ", \"content\": ["); sb_put(&d, o.body.p ? o.body.p : "", o.body.n);
-        sb_printf(&d, "], \"stop_reason\": \"%s\", \"stop_sequence\": null, \"usage\": {\"input_tokens\": %d, \"cache_read_input_tokens\": %d, "
-                      "\"cache_creation_input_tokens\": 0, \"output_tokens\": %d, \"server_tool_use\": {\"web_search_requests\": %d}}}", stop, n - reuse, reuse, nout, nsearch);
+        sb_printf(&d, "], \"stop_reason\": \"%s\", \"stop_sequence\": ", stop); sb_put(&d, sq.p, sq.n);
+        sb_printf(&d, ", \"usage\": {\"input_tokens\": %d, \"cache_read_input_tokens\": %d, \"cache_creation_input_tokens\": 0, "
+                      "\"output_tokens\": %d, \"server_tool_use\": {\"web_search_requests\": %d}}}", n - reuse, reuse, nout, nsearch);
         reply(fd, 200, "application/json", &d);
     }
+    free(sq.p);
     double t2 = now();
-    fprintf(stderr, "%d prompt tokens (%d cached), prefill %.1f s, %d tokens at %.1f tok/s, %s%s\n", n, reuse, t1 - t0,
-            nout, nout / (t2 - t1 + 1e-9), stop, o.err ? " (client gone)" : "");
+    fprintf(stderr, "%d prompt tokens (%d cached), prefill %.1f s (cache %.1f s, snapshots %.1f s), %d tokens at %.1f tok/s, %s%s\n",
+            n, reuse, t1 - t0, tp, t_snap, nout, nout / (t2 - t1 + 1e-9), stop, o.err ? " (client gone)" : "");
     goto out;
 fail:
     fprintf(stderr, "engine failure: cache dropped\n");
@@ -831,7 +975,7 @@ fail:
     if (o.stream) { d.n = 0; error_json(&d, "api_error", "inference failed"); event(&o, "error", &d); }
     else reply_error(fd, 500, "api_error", "inference failed");
 out:
-    free(d.p); free(ping.p); free(g.all.p); free(o.cur.p); free(o.body.p); free(r.text.p); free(r.pend.p); free(r.tok);
+    free(d.p); free(ping.p); free(g.all.p); free(o.cur.p); free(o.body.p); free(r.text.p); free(r.pend.p); free(r.tok); free(r.bnd);
 }
 
 static void count_tokens(int fd, const jv *req) {
@@ -839,7 +983,7 @@ static void count_tokens(int fd, const jv *req) {
     render(&r, req, effort_of(req));
     sb b = {0}; sb_printf(&b, "{\"input_tokens\": %d}", r.n);
     reply(fd, 200, "application/json", &b);
-    free(b.p); free(r.text.p); free(r.pend.p); free(r.tok);
+    free(b.p); free(r.text.p); free(r.pend.p); free(r.tok); free(r.bnd);
 }
 
 static void handle(int fd) {
@@ -853,9 +997,21 @@ static void handle(int fd) {
     }
     size_t hl = end - h.p + 4;
     long cl = 0;
+    int authed = !g_key;   // x-api-key (ANTHROPIC_API_KEY) or Authorization: Bearer (ANTHROPIC_AUTH_TOKEN)
     sscanf(h.p, "%15s %1023s", method, path);
-    for (const char *l = strstr(h.p, "\r\n"); l && l < end; l = strstr(l + 2, "\r\n"))
+    for (const char *l = strstr(h.p, "\r\n"); l && l < end; l = strstr(l + 2, "\r\n")) {
+        const char *v = NULL, *e = strstr(l + 2, "\r\n");
         if (!strncasecmp(l + 2, "content-length:", 15)) cl = strtol(l + 17, NULL, 10);
+        else if (!strncasecmp(l + 2, "x-api-key:", 10)) v = l + 12;
+        else if (!strncasecmp(l + 2, "authorization:", 14)) { v = l + 16; while (*v == ' ') v++; if (!strncasecmp(v, "bearer ", 7)) v += 7; else v = NULL; }
+        if (v && g_key) {
+            while (*v == ' ') v++;
+            size_t n = e - v, kn = strlen(g_key);
+            unsigned diff = n != kn;
+            for (size_t i = 0; i < n && i < kn; i++) diff |= (unsigned char)v[i] ^ (unsigned char)g_key[i];
+            authed |= !diff;
+        }
+    }
     if (cl < 0 || cl > (256L << 20)) goto out;
     sb_put(&body, h.p + hl, h.n - hl);
     while ((long)body.n < cl) {
@@ -866,6 +1022,7 @@ static void handle(int fd) {
     char *q = strchr(path, '?');
     if (q) *q = 0;
     fprintf(stderr, "%s %s\n", method, path);
+    if (!authed) { reply_error(fd, 401, "authentication_error", "invalid x-api-key"); goto out; }
     if (strcmp(method, "POST")) { sb ok = {0}; sb_puts(&ok, "{}"); reply(fd, 200, "application/json", &ok); free(ok.p); goto out; }
     int msg = !strcmp(path, "/v1/messages"), cnt = !strcmp(path, "/v1/messages/count_tokens");
     if (!msg && !cnt) { reply_error(fd, 404, "not_found_error", "unknown path"); goto out; }
@@ -951,6 +1108,18 @@ static int selftest(void) {
     printf("thinking split: %s\n", ok ? "ok" : "WRONG");
     if (!ok) printf("  %s\n", o2.body.p ? o2.body.p : "(none)");
     bad |= !ok;
+    // a stop sequence split across pieces: the text ends before it, nothing of it is sent
+    jv stops;
+    jparse_all("[\"END\"]", 7, &stops);
+    out_t o3 = { .fd = -1 };
+    gen_t g3 = { .phase = 1, .stops = &stops };
+    const char *sp[] = { "abc E", "ND more" };
+    for (int i = 0; i < 2 && !g3.stop; i++) { sb_puts(&g3.all, sp[i]); advance(&g3, &o3, 0); }
+    blk_close(&o3);
+    ok = g3.stop && !strcmp(g3.stop, "END") && o3.body.p && !strcmp(o3.body.p, "{\"type\": \"text\", \"text\": \"abc \"}");
+    printf("stop sequence: %s\n", ok ? "ok" : "WRONG");
+    bad |= !ok;
+    jfree(&stops); free(o3.body.p); free(o3.cur.p); free(g3.all.p);
     ok = in_domain("https://docs.searxng.org/dev", "searxng.org") && in_domain("http://a.b:80/", "a.b") &&
          !in_domain("https://notsearxng.org/", "searxng.org") && !in_domain("https://searxng.org.evil.com/", "searxng.org");
     printf("domain filter: %s\n", ok ? "ok" : "WRONG");
@@ -969,15 +1138,21 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-t") && i + 1 < argc) g_temp = atof(argv[++i]);
         else if (!strcmp(argv[i], "-e") && i + 1 < argc) g_effort = argv[++i];
         else if (!strcmp(argv[i], "-w") && i + 1 < argc) g_searx = argv[++i];
+        else if (!strcmp(argv[i], "-s") && i + 1 < argc) g_snapdir = argv[++i];
+        else if (!strcmp(argv[i], "-k") && i + 1 < argc) g_key = argv[++i];
         else if (!path) path = argv[i];
         else mtp = argv[i], g_mtp = 1;
     }
     if (!path || (strcmp(g_effort, "off") && strcmp(g_effort, "low") && strcmp(g_effort, "high") && strcmp(g_effort, "xhigh"))) {
         fprintf(stderr, "usage: qwen4_server model-00001.gguf [mtp.gguf] [-p port] [-c n_ctx] [-t temp] [-e off|low|high|xhigh] [-w searxng_url]\n"
+                        "                    [-s snapshot_dir] [-k api_key]\n"
                         "       qwen4_server --selftest\n");
         return 1;
     }
     if (!(M = qwen4_load(path, g_ctx)) || (mtp && qwen4_load_mtp(M, mtp)) || qwen4_gpu_init(M)) { fprintf(stderr, "cannot load the model\n"); return 1; }
+    struct stat st;   // disk snapshots belong to this model file
+    if (g_snapdir && (stat(path, &st) || (mkdir(g_snapdir, 0700) && errno != EEXIST))) { perror(g_snapdir); return 1; }
+    if (g_snapdir) { uint64_t k[3] = { (uint64_t)st.st_size, (uint64_t)st.st_mtime, (uint64_t)!!mtp }; g_model_key = fnv(k, sizeof k); }
     signal(SIGPIPE, SIG_IGN);
     int s = socket(AF_INET, SOCK_STREAM, 0), one = 1;
     struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };

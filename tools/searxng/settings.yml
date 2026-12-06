@@ -6,3 +6,17 @@ server:
   limiter: false
 search:
   formats: [html, json]
+# several general engines: one suspended after an error does not leave the search empty
+engines:
+  - name: brave
+    disabled: false
+  - name: bing
+    disabled: false
+  - name: mojeek
+    disabled: false
+  - name: startpage
+    disabled: false
+  - name: wikipedia
+    disabled: false
+  - name: google cse
+    disabled: true
