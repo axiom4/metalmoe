@@ -14,4 +14,3 @@ void vision_size(int w, int h, int *rw, int *rh);
 // RGB8 image -> embeddings [nx * ny][n_embd of the language model], row-major over the token grid nx x ny (malloc'd;
 // qwen4_add_image takes them). NULL on failure.
 float *vision_encode(vision *v, const uint8_t *rgb, int w, int h, int *nx, int *ny);
-int vision_n_embd(const vision *v);

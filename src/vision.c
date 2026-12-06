@@ -84,7 +84,6 @@ vision *vision_load(const char *path) {
     return v;
 }
 
-int vision_n_embd(const vision *v) { return v->n_out; }
 
 // ---------------------------------------------------------------- image in
 uint8_t *vision_decode(const void *data, size_t len, int *w, int *h) {

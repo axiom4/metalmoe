@@ -324,8 +324,9 @@ static void encode_moe(pass *b, int il) {
     concurrent(b); matmul(b, &l->up_shexp, g->cur, g->sb, T, 0, 0, 0);
     W gs = l->gate_inp_shexp; gs.ne1 = 1;   // the shared-expert gate: one output
     concurrent(b); matmul(b, &gs, g->cur, g->sg, T, 0, 1, 0);
-    // expert cache prefetch: the next layer's router on this layer's input guesses its picks (pre-gating)
-    int c = g->ec && il < m->n_layer, pf = c && il + 1 < m->n_layer;
+    // expert cache prefetch: the next layer's router on this layer's input guesses its picks (pre-gating);
+    // not in shadow-mode decode, which does not prefetch
+    int c = g->ec && il < m->n_layer, pf = c && il + 1 < m->n_layer && !(g->shadow && T * K <= SHADOW_LOAD_MAX);
     if (pf) { concurrent(b); matmul_f32(b, &m->L[il + 1].gate_inp, g->cur, g->lg2, T, 0, 0, 0); }
     MOE p = { .NE = NE, .K = K, .E = E, .FF = FF, .T = T, .lg_off = g->lg, .ids_off = g->i_ids, .w_off = g->w,
               .a_off = g->ea, .b_off = g->eb, .n_ab = T * K * FF, .eo_off = g->eo, .sh_off = g->sh, .sg_off = g->sg,
