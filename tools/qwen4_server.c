@@ -455,7 +455,9 @@ static void call_input(const jv *tools, const char *name, const char *k, const c
 
 typedef struct { char name[256]; sb input; } call;
 
-// "<tool_call>\n<function=NAME>\n<parameter=K>\nV\n</parameter>\n...</function>\n</tool_call>", repeated; at most max
+// "<tool_call>\n<function=NAME>\n<parameter=K>\nV\n</parameter>\n...</function>\n</tool_call>", repeated; at most max.
+// Only whole calls: one cut short (the reply hit max_tokens or the context) would reach the client without its last
+// parameters.
 static int parse_calls(const char *s, const jv *tools, call *calls, int max) {
     int nc = 0;
     while (nc < max && (s = strstr(s, "<function="))) {
@@ -481,6 +483,8 @@ static int parse_calls(const char *s, const jv *tools, call *calls, int max) {
             jw_str(&c->input, key, strlen(key)); sb_puts(&c->input, ": ");
             call_input(tools, c->name, key, v, ve - v, &c->input);
         }
+        while (*s == '\n' || *s == ' ') s++;
+        if (strncmp(s, "</function>", 11)) { free(c->input.p); break; }
         sb_puts(&c->input, "}");
         nc++;
     }
@@ -1048,7 +1052,7 @@ static void messages(int fd, const jv *req) {
         g = (gen_t){ .phase = strcmp(effort, "off") ? 0 : 1, .stops = g.stops };
     }
     blk_close(&o);
-    if (nclient) stop = "tool_use";
+    if (nclient && strcmp(stop, "max_tokens")) stop = "tool_use";
     sb sq = {0};   // the stop sequence met, as JSON
     if (g.stop && !strcmp(stop, "stop_sequence")) jw_str(&sq, g.stop, strlen(g.stop)); else sb_puts(&sq, "null");
     if (o.stream) {
@@ -1303,6 +1307,10 @@ static int selftest(void) {
     int nc = parse_calls(outp, jget(&r, "tools"), c, 4);
     int ok = nc == 2 && !strcmp(c[0].name, "Bash") && !strcmp(c[0].input.p, "{\"command\": \"ls -la\", \"timeout\": 5000}") &&
              !strcmp(c[1].name, "Other") && !strcmp(c[1].input.p, "{\"n\": [1, 2]}");
+    call cut[2];   // cut short inside its second parameter: no call
+    int ncut = parse_calls("<function=Write>\n<parameter=file_path>\n/a.html\n</parameter>\n<parameter=content>\n<html>", NULL, cut, 2);
+    for (int i = 0; i < ncut; i++) free(cut[i].input.p);
+    ok &= ncut == 0;
     printf("tool calls: %s\n", ok ? "parsed" : "WRONG");
     for (int i = 0; i < nc; i++) { if (!ok) printf("  %s %s\n", c[i].name, c[i].input.p); free(c[i].input.p); }
     bad |= !ok;
