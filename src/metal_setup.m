@@ -196,6 +196,7 @@ static void alloc_state(gpu *g, qwen4 *m) {
         g->sel = ctx_buf(g, (size_t)T_MAX * g->nw * 4, "pool selection");
         g->sc = ctx_buf(g, (size_t)T_MAX * g->nw * 32 * 4, "pool scores");
     } else g->sel = g->sc = [g->dev newBufferWithLength:4 options:MTLResourceStorageModePrivate];
+    g->mpos = [g->dev newBufferWithLength:(size_t)m->n_ctx * 16 options:MTLResourceStorageModeShared];
     g->hist = [g->dev newBufferWithLength:(size_t)(m->ple_conv_k - 1) * m->ple_ngram * HD * 4 options:MTLResourceStorageModeShared];
     g->ck_hist = m->has_mtp ? [g->dev newBufferWithLength:g->hist.length options:MTLResourceStorageModePrivate] : g->hist;
 }
@@ -230,7 +231,7 @@ struct qwen4_snap { id<MTLBuffer> buf; int32_t *tokens; int n, kv; };
 #define SNAP_REGIONS (4 * MAX_LAYERS + 8)
 
 // The buffers a snapshot of n positions copies, in order, and the bytes of each: recurrent states and PLE history
-// whole; with kv the K/V and raw indexer rows before n and the pools they complete.
+// whole, the M-RoPE positions before n; with kv the K/V and raw indexer rows before n and the pools they complete.
 static int snap_regions(qwen4 *m, int n, int kv, id<MTLBuffer> *b, size_t *len) {
     gpu *g = m->gpu; int r = 0;
     size_t ID = (size_t)m->idx_dim * 4;
@@ -246,6 +247,7 @@ static int snap_regions(qwen4 *m, int n, int kv, id<MTLBuffer> *b, size_t *len) 
         }
     }
     b[r] = g->hist; len[r++] = g->hist.length;
+    b[r] = g->mpos; len[r++] = (size_t)n * 16;
     return r;
 }
 
@@ -296,7 +298,7 @@ int qwen4_snap_n(const qwen4_snap *s, const int32_t **tokens) { if (tokens) *tok
 // file: magic, version, n, kv, bytes, the n tokens, the state bytes
 #define SNAP_MAGIC 0x50534e51u   // "QNSP"
 int qwen4_snap_write(const qwen4_snap *s, FILE *f) {
-    uint32_t h[4] = { SNAP_MAGIC, 1, (uint32_t)s->n, (uint32_t)s->kv };
+    uint32_t h[4] = { SNAP_MAGIC, 2, (uint32_t)s->n, (uint32_t)s->kv };
     uint64_t len = s->buf.length;
     return fwrite(h, sizeof h, 1, f) == 1 && fwrite(&len, sizeof len, 1, f) == 1 &&
            fwrite(s->tokens, sizeof *s->tokens, s->n, f) == (size_t)s->n && fwrite(s->buf.contents, 1, len, f) == len ? 0 : -1;
@@ -305,7 +307,7 @@ int qwen4_snap_write(const qwen4_snap *s, FILE *f) {
 // Only a snapshot of this model's layout: its size must be what qwen4_gpu_snap would make here for n and kv.
 qwen4_snap *qwen4_snap_read(qwen4 *m, FILE *f) {
     uint32_t h[4]; uint64_t len;
-    if (fread(h, sizeof h, 1, f) != 1 || fread(&len, sizeof len, 1, f) != 1 || h[0] != SNAP_MAGIC || h[1] != 1 ||
+    if (fread(h, sizeof h, 1, f) != 1 || fread(&len, sizeof len, 1, f) != 1 || h[0] != SNAP_MAGIC || h[1] != 2 ||
         h[2] > (uint32_t)m->n_ctx || h[3] > 1) return NULL;
     id<MTLBuffer> b[SNAP_REGIONS]; size_t sz[SNAP_REGIONS], total = 0;
     int r = snap_regions(m, (int)h[2], (int)h[3], b, sz);

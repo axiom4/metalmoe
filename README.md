@@ -97,15 +97,25 @@ ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen4 CLAUDE_CODE_MAX_CONTEXT_TOKENS=65536 CLAUDE_
 | `-p port` | 8090 | |
 | `-c n_ctx` | 65536 | context; give Claude Code the same value in `CLAUDE_CODE_MAX_CONTEXT_TOKENS` so it compacts in time (K/V and indexer: about 27 KB per position) |
 | `-t temp` | 0.6 | sampling temperature when the request gives none (0: greedy); with top-k 20 and top-p 0.95 (Qwen's settings for thinking, the request's `top_k` / `top_p` replace them) and min-p 0.05 |
-| `-e effort` | high | `off`, `low`, `high` or `xhigh`: the model reasons first, streamed as thinking blocks, unless the request disables thinking; `off` never |
+| `-e effort` | high | `off`, `low`, `high` or `xhigh`: the model reasons first, streamed as thinking blocks, when the request asks for thinking, or says nothing and offers tools with a model name other than a haiku (Claude Code's agent turns, not its titles and summaries); `off` never |
 | `-w url` | none | SearXNG instance for the web search server tool (Claude Code's WebSearch); without it the tool is not offered |
 | `-s dir` | none | keeps the system-prompt prefixes on disk (about 0.54 GB each, the 4 most recently used), so a new session after a restart starts after them |
 | `-k key` | none | requests must carry it in `x-api-key` or `Authorization: Bearer` (else 401) |
+| `-v mmproj` | none | the image encoder GGUF (`mmproj-Qwen4-35B-A3B-BF16.gguf`, 0.9 GB, from the same repository as the model): `image` blocks with a base64 source, in user messages and tool results (Claude Code's Read of a picture), go to the model; without it they become a placeholder |
+| `-n workers` | 1 | up to 8 engine processes on ports `port + 1 ..`, so subagents and side requests run beside the main conversation; each conversation (system prompt and first message) goes back to the worker holding its prompt cache. Weights are shared (one mmap); each worker adds its own K/V, scratch and cache (lower `-c`) |
 
 - **Prompt**: the GGUF's chat template, written in C (`qwen4_server --selftest` checks it byte for byte against
   a Jinja rendering, and the tool-call parser). Tools become the template's function list; `tool_use` blocks its
   `<tool_call><function=…><parameter=…>` XML, `tool_result` blocks tool turns. Message text is tokenized without
-  control tokens, so a file that contains `<|im_end|>` stays text. Images and documents become a placeholder.
+  control tokens, so a file that contains `<|im_end|>` stays text. Images (with `-v`) become
+  `<|vision_start|>`, one `<|image_pad|>` per 32x32-pixel cell, `<|vision_end|>`, as the template writes them;
+  documents and images without `-v` become a placeholder.
+- **Images**: decoded with ImageIO (any format it reads, over white when transparent), resized as Qwen-VL does
+  (sides multiples of 32, aspect kept, 8 to 1024 cells: `QWEN4_IMG_MIN_TOKENS`, `QWEN4_IMG_MAX_TOKENS`) and encoded
+  on the CPU ([src/vision.c](src/vision.c), about 2.5 s for 300 cells) only when the prompt cache does not already
+  hold them. Their rows replace the token embeddings of the cells, which take M-RoPE positions (t, t + row,
+  t + column); the text after the image continues at t + max(columns, rows). The prompt cache keys each cell by the
+  image's content, so a different picture at the same place is evaluated again.
 - **Output**: text streams as it is generated; tool calls are parsed at the end of the reply into `tool_use`
   blocks (up to 64), each parameter typed by the tool's schema; a call that does not parse is sent as text.
   `stop_sequences` end the text before them (`stop_reason: stop_sequence`).
@@ -126,7 +136,7 @@ ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen4 CLAUDE_CODE_MAX_CONTEXT_TOKENS=65536 CLAUDE_
     -v "$PWD/tools/searxng/settings.yml:/etc/searxng/settings.yml:ro" searxng/searxng
   ./build/qwen4_server … -w http://127.0.0.1:8888
   ```
-- One request at a time; the others wait. Other server tools (web fetch, code execution) are not offered.
+- One request at a time per worker (`-n`); the others wait. Other server tools (web fetch, code execution) are not offered.
 
 Measured with Claude Code 2.1 (16-20k-token system prompt and tools): first prompt 22-45 s (or the rest after the
 16k prefix loaded from disk), each later turn 0.2-0.3 s of prefill when the machine is not paging, decode 65-80 tok/s.
@@ -170,6 +180,7 @@ flowchart LR
 | [src/metal_setup.m](src/metal_setup.m) | compiles the kernels at runtime, wraps weights, allocates scratch and state |
 | [src/qwen4_metal.m](src/qwen4_metal.m) | encodes a block of tokens as one command buffer; prefill, decode, MTP, speculative step |
 | [include/gpu_params.h](include/gpu_params.h) | parameter structs shared by host and kernels; route hash and Gumbel noise, same on both |
+| [src/vision.c](src/vision.c) | image encoder (mmproj GGUF): decode, bicubic resize as mtmd (Pillow fixed point), ViT and merger on the CPU with Accelerate |
 | [src/expert_cache.m](src/expert_cache.m) | optional expert cache: slot pool, per-layer handshake, loader thread |
 | [tools/gguf_dump.c](tools/gguf_dump.c) | prints a GGUF's keys and tensors |
 | [tools/expert_stats.c](tools/expert_stats.c) | expert usage over a text: concentration per layer, resident expert bytes |
@@ -375,6 +386,7 @@ Most tests take the first model shard; the ones marked llama.cpp need it install
 | `tok_test model [files]` | tokenizer vs llama.cpp (llama.cpp) |
 | `logits_test model [prompt]` | CPU path vs llama.cpp per position; `QWEN4_GPU=1`: Metal path (llama.cpp) |
 | `ref_prefill_test model file` | blocked prefill vs llama.cpp batched, last-token logits (llama.cpp) |
+| `vision_test model mmproj image [prompt]` | image embeddings vs mtmd on the same pixels, then the logits after a prompt with the image (llama.cpp); a prompt without `<__media__>` gives the text-only baseline. Measured on a 640x488 photo: embeddings corr 0.9994, logits corr 0.961 and the same top token, as the 405-token text-only baseline (0.961) |
 
 Environment variables:
 
@@ -384,7 +396,9 @@ Environment variables:
 | `QWEN4_MM=simd` | prefill matmuls on simdgroup tiles instead of the tensor units |
 | `QWEN4_FA_DENSE=1` | prefill attention always walks every key with the QSA mask |
 | `QWEN4_GPU=1` | `logits_test` checks the Metal path |
-| `REF_CPU=1` | `logits_test` runs llama.cpp on the CPU |
+| `REF_CPU=1` | `logits_test` runs llama.cpp on the CPU; `vision_test` its image encoder (bf16 activations there: further from ours than its Metal one) |
+| `REF_EMB=1` | `vision_test` feeds llama.cpp's image rows to our language model, to separate the encoder from the M-RoPE path |
+| `QWEN4_IMG_MAX_TOKENS=n` | cells per image at most (1024; llama.cpp allows 4096, but the CPU encoder's attention grows as the square) |
 | `SPEC_DIFF=1` | `spec_test` prints the per-row logit difference between verify rows and plain decode |
 | `SPEC_TEMP=t` | `spec_test` samples at temperature t (seed 1, min-p 0.05) on both paths; `SPEC_TOPK` (20) and `SPEC_TOPP` (0.95) set top-k and top-p |
 | `QWEN4_EXPERT_CACHE_GB=n` | keep the routed experts in an n GB cache instead of wiring all 18.1 GB (see Expert cache); needs gate, up and down of the same size (not Q5_K_M's q6_K down) |
@@ -413,10 +427,16 @@ Environment variables:
 - **Claude Code**: its quality as a coding agent is that of Qwen4-35B-A3B at Q4_K_M, below Claude. The server already
   uses what costs no memory: thinking on by default and Qwen's sampling settings. Q5_K_M or Q6_K files run (q5_K and
   q6_K kernels) but take 5-9 GB more RAM, which this 36 GB machine does not have to spare; Q3_K files take about 4 GB
-  less, at lower quality. One
-  request at a time: subagents and side requests queue (batching several sequences would need a multi-sequence
-  engine). No vision: the GGUF has no image encoder, so images become a placeholder. Top-p looks at the 1024 most
-  likely tokens at most.
+  less, at lower quality. Requests run side by side only across worker processes (`-n`), not batched in one
+  forward pass: each worker costs its own K/V and scratch, and at this machine's swap (36 of 38 GB used) two workers
+  paged so hard that the GPU reset command buffers (`kIOGPUCommandBufferCallbackErrorInnocentVictim`) and a request
+  failed. Top-p looks at the 1024 most likely tokens at most.
+- **Images**: the encoder runs on the CPU (f32, Accelerate): seconds per picture, and its attention memory grows with
+  the square of the cells (64 MB per head at 1024 cells, 4096 patches), hence the 1024-cell default. Only the GPU
+  path takes images; the CPU reference has plain rope. The MTP layer drafts after an image cell from the image_pad
+  embedding, not the image row (fewer accepted drafts there, never different tokens). A GPU-failure replay after a
+  snapshot restored from another conversation (or from disk) no longer has that conversation's pictures and replays
+  their cells as text. `url` image sources are not fetched.
 - **Web search**: results are SearXNG's title, URL and snippet (the pages are not read); the settings enable bing,
   brave, duckduckgo, mojeek, startpage and wikipedia, of which bing, brave and duckduckgo answered here (qwant,
   yahoo and Google CSE failed TLS checks from the container). Queries leave the machine through those engines.

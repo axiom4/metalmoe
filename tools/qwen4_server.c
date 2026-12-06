@@ -1,6 +1,6 @@
 // Anthropic Messages API on the Metal engine, for Claude Code: ANTHROPIC_BASE_URL=http://127.0.0.1:PORT.
 // usage: qwen4_server model-00001.gguf [mtp.gguf] [-p port] [-c n_ctx] [-t temp] [-e off|low|high|xhigh] [-w searxng_url]
-//                    [-s snapshot_dir] [-k api_key]
+//                    [-s snapshot_dir] [-k api_key] [-n workers] [-v mmproj.gguf]
 //        qwen4_server --selftest   (template rendering and tool-call parsing, no model)
 // POST /v1/messages (stream or not) and /v1/messages/count_tokens. One request at a time: others wait in the listen
 // queue. The prompt follows the GGUF's chat template; tool calls use its XML format and come back as tool_use blocks.
@@ -12,11 +12,14 @@
 // conversations left for another one (Claude Code's short side requests do not cost the main one its prefill) and
 // the system prompt with the tools, also on disk with -s (a new session, even after a restart, starts after it).
 #include "qwen4.h"
+#include "vision.h"
 #include <arpa/inet.h>
 #include <curl/curl.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -203,7 +206,11 @@ static void jw(sb *b, const jv *v) {
 // Template text is tokenized with control tokens recognized, message data without (a file that contains <|im_end|>
 // stays text). r.text keeps the whole prompt as text (the self-test compares it with the Jinja rendering).
 // sys_end: tokens before the messages; bnd[nb]: token counts at the end of each message
-typedef struct { const tokenizer *t; sb text, pend; int special; int32_t *tok; int n, cap, sys_end, *bnd, nb; } rnd;
+// im[nim]: the images (-v), their pixels and the token where their image_pad cells start. Those cells hold keys < 0
+// instead of the image_pad id, one per cell and image content, so that the prompt cache tells images apart; eng_tokens
+// gives the engine's ids.
+typedef struct { uint8_t *rgb; int w, h, nx, ny, at; } rimg;
+typedef struct { const tokenizer *t; sb text, pend; int special; int32_t *tok; int n, cap, sys_end, *bnd, nb; rimg *im; int nim; } rnd;
 
 static void flush(rnd *r) {
     if (!r->pend.n) return;
@@ -247,10 +254,79 @@ static void content_text(const jv *c, sb *out) {
     }
 }
 
-static void user_turn(rnd *r, sb *u) {
-    if (!u->n) return;
-    ctl(r, "<|im_start|>user\n"); dat(r, u->p, u->n); ctl(r, "<|im_end|>\n");
-    u->n = 0;
+static void user_turn(rnd *r, sb *u, int *open) {
+    if (!u->n && !*open) return;
+    if (!*open) ctl(r, "<|im_start|>user\n");
+    dat(r, u->p, u->n); ctl(r, "<|im_end|>\n");
+    u->n = 0; *open = 0;
+}
+
+// ---------- images (-v mmproj) ----------
+static const char *g_mmproj;   // set: image blocks go to the model (the front process only sizes them)
+static vision *g_vis;
+static uint64_t fnv(const void *p, size_t n);
+static uint8_t *b64(const char *s, size_t n, size_t *out) {
+    uint8_t *o = malloc(n / 4 * 3 + 3);
+    uint32_t acc = 0; int bits = 0; size_t k = 0;
+    for (size_t i = 0; o && i < n; i++) {
+        const char c = s[i], *q = strchr("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", c);
+        if (c == '=') break;
+        if (!q || !c) continue;   // line breaks and spaces
+        acc = acc << 6 | (uint32_t)(q - "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"); bits += 6;
+        if (bits >= 8) bits -= 8, o[k++] = (uint8_t)(acc >> bits);
+    }
+    *out = k;
+    return o;
+}
+// An image block with a base64 source, as <|vision_start|>, one keyed cell per token of its grid, <|vision_end|>.
+// 0 if it is not one (or cannot be decoded): the caller names it in the text.
+static int image_tokens(rnd *r, const jv *blk) {
+    const jv *src = jget(blk, "source"), *data = jget(src, "data");
+    const char *ty = jgets(src, "type");
+    if (!g_mmproj || !ty || strcmp(ty, "base64") || !data || data->t != J_STR) return 0;
+    size_t len; int w, h, rw, rh;
+    uint8_t *bytes = b64(data->s, data->len, &len), *rgb = bytes ? vision_decode(bytes, len, &w, &h) : NULL;
+    free(bytes);
+    if (!rgb) return 0;
+    vision_size(w, h, &rw, &rh);
+    rimg im = { rgb, w, h, rw / 32, rh / 32, 0 };
+    uint64_t key = fnv(data->s, data->len);
+    ctl(r, "<|vision_start|>");
+    flush(r);
+    sb_puts(&r->text, "<|image_pad|>");
+    int n = im.nx * im.ny;
+    if (r->n + n + 1 > r->cap) { r->cap = 2 * (r->n + n + 1); if (!(r->tok = realloc(r->tok, r->cap * sizeof *r->tok))) abort(); }
+    im.at = r->n;
+    for (int i = 0; i < n; i++) r->tok[r->n++] = -1 - (int32_t)((key + (uint64_t)i * 0x9E3779B97F4A7C15ULL) >> 34);
+    ctl(r, "<|vision_end|>");
+    if (!(r->im = realloc(r->im, (r->nim + 1) * sizeof *r->im))) abort();
+    r->im[r->nim++] = im;
+    return 1;
+}
+// the engine's tokens: keyed image cells -> <|image_pad|>
+static int32_t *eng_tokens(const rnd *r) {
+    int32_t *e = malloc((r->n + 1) * sizeof *e), pad = tok_find(r->t, "<|image_pad|>");
+    if (!e) abort();
+    for (int i = 0; i < r->n; i++) e[i] = r->tok[i] < 0 ? pad : r->tok[i];
+    return e;
+}
+static void rnd_free(rnd *r) {
+    for (int i = 0; i < r->nim; i++) free(r->im[i].rgb);
+    free(r->im); free(r->text.p); free(r->pend.p); free(r->tok); free(r->bnd);
+}
+// a content value into turn text u, images in place: the text so far is written first, after the turn's opening hdr
+static void content_blocks(rnd *r, const jv *c, sb *u, const char *hdr, int *open) {
+    for (int i = 0; c && c->t == J_ARR && i < c->n; i++) {
+        const char *ty = jgets(&c->a[i], "type");
+        if (r->t && ty && !strcmp(ty, "image") && g_mmproj) {
+            if (!*open) ctl(r, hdr), *open = 1;
+            dat(r, u->p, u->n); u->n = 0;
+            if (image_tokens(r, &c->a[i])) continue;
+        }
+        jv one = { .t = J_ARR, .n = 1, .a = &c->a[i] };
+        content_text(&one, u);
+    }
+    if (!c || c->t != J_ARR) content_text(c, u);
 }
 
 // the web search server tool of a request, when a SearXNG instance is configured
@@ -304,23 +380,24 @@ static void render(rnd *r, const jv *req, const char *effort) {
         const char *role = jgets(msg, "role");
         if (!role) continue;
         if (!strcmp(role, "user")) {   // tool_result blocks become tool turns, the rest user turns, in block order
-            sb u = {0};
+            sb u = {0}; int open = 0;
             if (c && c->t == J_ARR) {
                 for (int b = 0; b < c->n; b++) {
                     const char *ty = jgets(&c->a[b], "type");
                     if (ty && !strcmp(ty, "tool_result")) {
-                        user_turn(r, &u);
-                        sb t = {0};
-                        content_text(jget(&c->a[b], "content"), &t);
-                        ctl(r, "<|im_start|>tool\n"); dat(r, t.p, t.n); ctl(r, "\n<|im_end|>\n");
+                        user_turn(r, &u, &open);
+                        sb t = {0}; int topen = 0;
+                        content_blocks(r, jget(&c->a[b], "content"), &t, "<|im_start|>tool\n", &topen);
+                        if (!topen) ctl(r, "<|im_start|>tool\n");
+                        dat(r, t.p, t.n); ctl(r, "\n<|im_end|>\n");
                         free(t.p);
                     } else {
                         jv one = { .t = J_ARR, .n = 1, .a = &c->a[b] };
-                        content_text(&one, &u);
+                        content_blocks(r, &one, &u, "<|im_start|>user\n", &open);
                     }
                 }
             } else content_text(c, &u);
-            user_turn(r, &u);
+            user_turn(r, &u, &open);
             free(u.p);
         } else if (!strcmp(role, "system") || !strcmp(role, "developer")) {   // Claude Code's hook and budget notes
             sb u = {0};
@@ -732,6 +809,7 @@ static int disk_load(const int32_t *R, int n, int than) {
     DIR *d = opendir(g_snapdir);
     char best[1024] = "";
     int bn = than;
+    int32_t *bt = NULL;   // the file's tokens (image cells keyed as in the prompt; the snapshot holds the engine's)
     for (struct dirent *e; d && (e = readdir(d)); ) {
         char p[1024]; dhead h;
         if (!is_snap(e->d_name)) continue;
@@ -740,7 +818,10 @@ static int disk_load(const int32_t *R, int n, int than) {
         if (!f) continue;
         if (fread(&h, sizeof h, 1, f) == 1 && h.magic == DISK_MAGIC && h.key == g_model_key && (int)h.n > bn && (int)h.n < n) {
             int32_t *t = malloc(h.n * sizeof *t);
-            if (t && fread(t, sizeof *t, h.n, f) == h.n && prefix(R, n, t, h.n) == (int)h.n) bn = h.n, snprintf(best, sizeof best, "%s", p);
+            if (t && fread(t, sizeof *t, h.n, f) == h.n && prefix(R, n, t, h.n) == (int)h.n) {
+                bn = h.n, snprintf(best, sizeof best, "%s", p);
+                free(bt); bt = t; t = NULL;
+            }
             free(t);
         }
         fclose(f);
@@ -749,11 +830,11 @@ static int disk_load(const int32_t *R, int n, int than) {
     if (!*best) return 0;
     FILE *f = fopen(best, "rb");
     qwen4_snap *s = f && !fseek(f, sizeof(dhead) + bn * sizeof(int32_t), SEEK_SET) ? qwen4_snap_read(M, f) : NULL;
-    const int32_t *t;
     if (f) fclose(f);
-    if (!s || qwen4_snap_n(s, &t) != bn || prefix(R, n, t, bn) != bn) { qwen4_snap_free(s); return 0; }
+    if (!s || qwen4_snap_n(s, NULL) != bn) { qwen4_snap_free(s); free(bt); return 0; }
     utimes(best, NULL);   // recently used: pruned last
-    stash_front(slot_new(s, t, bn));
+    stash_front(slot_new(s, bt, bn));
+    free(bt);
     fprintf(stderr, "loaded %d positions from %s\n", bn, best);
     return 1;
 }
@@ -811,8 +892,11 @@ static void reply_error(int fd, int code, const char *type, const char *msg) {
 }
 
 static const char *effort_of(const jv *req) {
-    const char *ty = jgets(jget(req, "thinking"), "type");
-    return ty && !strcmp(ty, "disabled") ? "off" : g_effort;
+    // asked for: the -e effort; disabled: off; not said: thinking for agent turns (tools offered) of the main model,
+    // not for Claude Code's side requests (titles, summaries: no tools, or the small fast model, a haiku)
+    const char *ty = jgets(jget(req, "thinking"), "type"), *model = jgets(req, "model");
+    if (ty) return strcmp(ty, "disabled") ? g_effort : "off";
+    return jget(req, "tools") && !(model && strstr(model, "haiku")) ? g_effort : "off";
 }
 
 static void messages(int fd, const jv *req) {
@@ -823,6 +907,7 @@ static void messages(int fd, const jv *req) {
     out_t o = { .fd = fd, .stream = st && st->t == J_TRUE };
     rnd r = { .t = t, .special = -1 };
     sb d = {0}, ping = {0};
+    int32_t *et = NULL;
     const jv *te = jget(req, "temperature"), *tk = jget(req, "top_k"), *tpj = jget(req, "top_p");
     float temp = te && te->t == J_NUM ? (float)atof(te->s) : g_temp, top_p = tpj && tpj->t == J_NUM ? (float)atof(tpj->s) : g_topp;
     int top_k = tk && tk->t == J_NUM ? atoi(tk->s) : g_topk;
@@ -837,6 +922,19 @@ static void messages(int fd, const jv *req) {
     double t0 = now();
     t_snap = 0;
     int reuse = plan(r.tok, n);
+    et = eng_tokens(&r);
+    for (int i = 0; i < r.nim; i++) {   // the images not in the reused prefix, encoded in order (qwen4_add_image binds them so)
+        rimg *im = &r.im[i];
+        if (im->at < reuse) continue;
+        int nx, ny;
+        double ti = now();
+        float *e = g_vis ? vision_encode(g_vis, im->rgb, im->w, im->h, &nx, &ny) : NULL;
+        if (!e || nx != im->nx || ny != im->ny || qwen4_add_image(M, e, nx, ny)) {
+            reply_error(fd, 400, "invalid_request_error", g_vis ? "cannot encode an image" : "images need the encoder (-v mmproj.gguf)");
+            goto out;
+        }
+        fprintf(stderr, "image %dx%d: %d tokens in %.2f s\n", im->w, im->h, nx * ny, now() - ti);
+    }
     double tp = now() - t0;
     char id[32]; snprintf(id, sizeof id, "msg_%08x%08x%08x", arc4random(), arc4random(), arc4random());
     if (o.stream) {
@@ -859,7 +957,7 @@ static void messages(int fd, const jv *req) {
         int end = nb < r.nb && r.bnd[nb] < n - 1 ? r.bnd[nb] : n - 1;
         if (sys > p && sys < end) end = sys;
         int k = end - p < PREFILL_CHUNK ? end - p : PREFILL_CHUNK;
-        if (!qwen4_eval_gpu(M, r.tok + p, k)) goto fail;
+        if (!qwen4_eval_gpu(M, et + p, k)) goto fail;
         hist_push(r.tok + p, k); p += k;
         if (p == sys) { stash_push(); if (g_snapdir && stash[0].n == sys) disk_save(&stash[0]); }
         if (p == n - 1 || (p == end && p - (nck ? ck[nck - 1].n : 0) >= CK_GAP)) ck_add();
@@ -867,7 +965,7 @@ static void messages(int fd, const jv *req) {
     }
     if (o.err) goto out;
     if (reuse == n - 1) ck_add();
-    if (!(lg = qwen4_eval_gpu(M, r.tok + n - 1, 1))) goto fail;
+    if (!(lg = qwen4_eval_gpu(M, et + n - 1, 1))) goto fail;
     hist_push(r.tok + n - 1, 1);
     double t1 = now();
 
@@ -978,7 +1076,7 @@ fail:
     if (o.stream) { d.n = 0; error_json(&d, "api_error", "inference failed"); event(&o, "error", &d); }
     else reply_error(fd, 500, "api_error", "inference failed");
 out:
-    free(d.p); free(ping.p); free(g.all.p); free(o.cur.p); free(o.body.p); free(r.text.p); free(r.pend.p); free(r.tok); free(r.bnd);
+    free(d.p); free(ping.p); free(g.all.p); free(o.cur.p); free(o.body.p); free(et); rnd_free(&r);
 }
 
 static void count_tokens(int fd, const jv *req) {
@@ -986,7 +1084,65 @@ static void count_tokens(int fd, const jv *req) {
     render(&r, req, effort_of(req));
     sb b = {0}; sb_printf(&b, "{\"input_tokens\": %d}", r.n);
     reply(fd, 200, "application/json", &b);
-    free(b.p); free(r.text.p); free(r.pend.p); free(r.tok); free(r.bnd);
+    free(b.p); rnd_free(&r);
+}
+
+// ---------- workers (-n): one engine per process, so requests run side by side ----------
+// The front process answers count_tokens and passes each /v1/messages request whole to a worker on port + 1 + i:
+// the one that last served the same conversation (system prompt and first message: its prompt cache), else the
+// idle one used least recently; all busy, it waits. The weights are one mmap'd file, shared by the processes' page
+// cache; each worker has its own K/V, scratch and prompt cache. The GPU interleaves their command buffers.
+enum { MAX_WORKERS = 8 };
+static struct { int port, busy; uint64_t key; double last; } g_w[MAX_WORKERS];
+static int g_nw;
+static pthread_mutex_t g_wmu = PTHREAD_MUTEX_INITIALIZER, g_tmu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_wcv = PTHREAD_COND_INITIALIZER;
+
+static uint64_t conv_key(const jv *req) {
+    sb s = {0}; const jv *ms = jget(req, "messages");
+    jw(&s, jget(req, "system"));
+    if (ms && ms->t == J_ARR && ms->n) jw(&s, &ms->a[0]);
+    uint64_t k = fnv(s.p, s.n); free(s.p);
+    return k;
+}
+
+static int pick_worker(uint64_t key) {
+    pthread_mutex_lock(&g_wmu);
+    int w = -1;
+    for (;;) {
+        for (int i = 0; i < g_nw; i++)
+            if (!g_w[i].busy && (w < 0 || (g_w[i].key == key) > (g_w[w].key == key) ||
+                                 ((g_w[i].key == key) == (g_w[w].key == key) && g_w[i].last < g_w[w].last))) w = i;
+        if (w >= 0) break;
+        pthread_cond_wait(&g_wcv, &g_wmu);
+    }
+    g_w[w].busy = 1; g_w[w].key = key;
+    pthread_mutex_unlock(&g_wmu);
+    return w;
+}
+
+// the request as received to worker w, its reply back as it streams; a worker still loading is retried for 10 minutes
+static void proxy(int fd, const sb *h, size_t hl, const sb *body, uint64_t key) {
+    int w = pick_worker(key), s = -1;
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(g_w[w].port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    for (int t = 0; t < 600 && s < 0; t++) {
+        s = socket(AF_INET, SOCK_STREAM, 0);
+        if (s >= 0 && connect(s, (struct sockaddr *)&a, sizeof a)) { close(s); s = -1; sleep(1); }
+    }
+    if (s < 0) reply_error(fd, 500, "api_error", "worker not reachable");
+    else {
+        fprintf(stderr, "-> worker %d\n", w);
+        out_t o = { .fd = s };
+        send_all(&o, h->p, hl); send_all(&o, body->p ? body->p : "", body->n);
+        out_t c = { .fd = fd };
+        char buf[65536]; ssize_t k;
+        while (!o.err && !c.err && (k = read(s, buf, sizeof buf)) > 0) send_all(&c, buf, k);
+        close(s);
+    }
+    pthread_mutex_lock(&g_wmu);
+    g_w[w].busy = 0; g_w[w].last = now();
+    pthread_cond_broadcast(&g_wcv);
+    pthread_mutex_unlock(&g_wmu);
 }
 
 static void handle(int fd) {
@@ -1035,11 +1191,16 @@ static void handle(int fd) {
         reply_error(fd, 400, "invalid_request_error", "body is not a JSON object");
         goto out;
     }
-    if (msg) messages(fd, &req); else count_tokens(fd, &req);
+    if (msg && g_nw) proxy(fd, &h, hl, &body, conv_key(&req));
+    else if (msg) messages(fd, &req);
+    else { pthread_mutex_lock(&g_tmu); count_tokens(fd, &req); pthread_mutex_unlock(&g_tmu); }
     jfree(&req);
 out:
     free(h.p); free(body.p);
 }
+
+static void *conn_thread(void *a) { int c = (int)(intptr_t)a; handle(c); close(c); return NULL; }
+static void *watch_parent(void *a) { char b; (void)a; while (read(0, &b, 1) > 0) {} _exit(0); }
 
 // ---------- self-test: rendering against the Jinja template, tool-call parsing ----------
 static int selftest(void) {
@@ -1127,6 +1288,15 @@ static int selftest(void) {
          !in_domain("https://notsearxng.org/", "searxng.org") && !in_domain("https://searxng.org.evil.com/", "searxng.org");
     printf("domain filter: %s\n", ok ? "ok" : "WRONG");
     bad |= !ok;
+    // effort: asked, disabled, an agent turn, a side request without tools, the small fast model
+    static const char *er[5] = { "{\"thinking\": {\"type\": \"adaptive\"}, \"model\": \"claude-haiku\"}",
+        "{\"thinking\": {\"type\": \"disabled\"}, \"tools\": []}", "{\"model\": \"claude-opus\", \"tools\": []}",
+        "{\"model\": \"claude-opus\"}", "{\"model\": \"claude-haiku-5\", \"tools\": []}" };
+    static const char *ew[5] = { "high", "off", "high", "off", "off" };
+    ok = 1;
+    for (int i = 0; i < 5; i++) { jv x; ok &= !jparse_all(er[i], strlen(er[i]), &x) && !strcmp(effort_of(&x), ew[i]); jfree(&x); }
+    printf("thinking effort: %s\n", ok ? "ok" : "WRONG");
+    bad |= !ok;
     printf(bad ? "FAILED\n" : "OK\n");
     return bad;
 }
@@ -1134,7 +1304,7 @@ static int selftest(void) {
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--selftest")) return selftest();
     const char *path = NULL, *mtp = NULL;
-    int port = 8090;
+    int port = 8090, worker = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-p") && i + 1 < argc) port = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-c") && i + 1 < argc) g_ctx = atoi(argv[++i]);
@@ -1143,16 +1313,50 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-w") && i + 1 < argc) g_searx = argv[++i];
         else if (!strcmp(argv[i], "-s") && i + 1 < argc) g_snapdir = argv[++i];
         else if (!strcmp(argv[i], "-k") && i + 1 < argc) g_key = argv[++i];
+        else if (!strcmp(argv[i], "-n") && i + 1 < argc) g_nw = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "-v") && i + 1 < argc) g_mmproj = argv[++i];
+        else if (!strcmp(argv[i], "--worker")) worker = 1;
         else if (!path) path = argv[i];
         else mtp = argv[i], g_mtp = 1;
     }
-    if (!path || (strcmp(g_effort, "off") && strcmp(g_effort, "low") && strcmp(g_effort, "high") && strcmp(g_effort, "xhigh"))) {
+    if (!path || g_nw < 0 || g_nw > MAX_WORKERS || (strcmp(g_effort, "off") && strcmp(g_effort, "low") && strcmp(g_effort, "high") && strcmp(g_effort, "xhigh"))) {
         fprintf(stderr, "usage: qwen4_server model-00001.gguf [mtp.gguf] [-p port] [-c n_ctx] [-t temp] [-e off|low|high|xhigh] [-w searxng_url]\n"
-                        "                    [-s snapshot_dir] [-k api_key]\n"
+                        "                    [-s snapshot_dir] [-k api_key] [-n workers (<= 8)] [-v mmproj.gguf]\n"
                         "       qwen4_server --selftest\n");
         return 1;
     }
-    if (!(M = qwen4_load(path, g_ctx)) || (mtp && qwen4_load_mtp(M, mtp)) || qwen4_gpu_init(M)) { fprintf(stderr, "cannot load the model\n"); return 1; }
+    if (g_nw == 1) g_nw = 0;
+    if (g_nw) {   // workers: this program again on port + 1 + i, without -n and -k; each exits when this one does (EOF on fd 0)
+        for (int i = 0; i < g_nw; i++) {
+            int pp[2]; char pt[16];
+            if (pipe(pp) || fcntl(pp[1], F_SETFD, FD_CLOEXEC)) { perror("pipe"); return 1; }   // later workers must not hold it
+            g_w[i].port = port + 1 + i;
+            snprintf(pt, sizeof pt, "%d", g_w[i].port);
+            pid_t pid = fork();
+            if (pid < 0) { perror("fork"); return 1; }
+            if (pid == 0) {
+                dup2(pp[0], 0); close(pp[0]); close(pp[1]);
+                char *av[64]; int n = 0;
+                for (int j = 0; j < argc && n < 58; j++) {
+                    if ((!strcmp(argv[j], "-n") || !strcmp(argv[j], "-k") || !strcmp(argv[j], "-p")) && j + 1 < argc) { j++; continue; }
+                    av[n++] = argv[j];
+                }
+                av[n++] = "-p"; av[n++] = pt; av[n++] = "--worker"; av[n] = NULL;
+                execv(argv[0], av);
+                perror("execv"); _exit(1);
+            }
+            close(pp[0]);   // the write end stays open, unused, until this process exits
+        }
+    }
+    if (worker) {   // the front process is gone: so is this one
+        pthread_t th;
+        pthread_create(&th, NULL, watch_parent, NULL);
+    }
+    // the front only renders and tokenizes (count_tokens): the model is mapped, the GPU is not set up
+    if (!(M = qwen4_load(path, g_nw ? 4096 : g_ctx)) || (!g_nw && ((mtp && qwen4_load_mtp(M, mtp)) || qwen4_gpu_init(M)))) {
+        fprintf(stderr, "cannot load the model\n"); return 1;
+    }
+    if (g_mmproj && !g_nw && !(g_vis = vision_load(g_mmproj))) { fprintf(stderr, "cannot load %s\n", g_mmproj); return 1; }
     struct stat st;   // disk snapshots belong to this model file
     if (g_snapdir && (stat(path, &st) || (mkdir(g_snapdir, 0700) && errno != EEXIST))) { perror(g_snapdir); return 1; }
     if (g_snapdir) { uint64_t k[3] = { (uint64_t)st.st_size, (uint64_t)st.st_mtime, (uint64_t)!!mtp }; g_model_key = fnv(k, sizeof k); }
@@ -1161,11 +1365,14 @@ int main(int argc, char **argv) {
     struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     if (s < 0 || bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 16)) { perror("listen"); return 1; }
-    fprintf(stderr, "listening on http://127.0.0.1:%d (n_ctx %d, temp %.2f, top-k %d, top-p %.2f, effort unless thinking is disabled: %s)\n", port, g_ctx, g_temp, g_topk, g_topp, g_effort);
+    fprintf(stderr, "listening on http://127.0.0.1:%d (n_ctx %d, temp %.2f, top-k %d, top-p %.2f, effort: %s, workers: %d)\n",
+            port, g_ctx, g_temp, g_topk, g_topp, g_effort, g_nw ? g_nw : 1);
     for (;;) {
         int c = accept(s, NULL, NULL);
         if (c < 0) continue;
-        handle(c);
-        close(c);
+        if (!g_nw) { handle(c); close(c); continue; }
+        pthread_t th;   // with workers, each connection on its own thread
+        if (pthread_create(&th, NULL, conn_thread, (void *)(intptr_t)c)) { close(c); continue; }
+        pthread_detach(th);
     }
 }

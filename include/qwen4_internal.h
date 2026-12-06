@@ -48,6 +48,8 @@ struct qwen4 {
     uint32_t *route;                  // per position: route signature (route_hash xor over layers and chosen experts)
     float **ikr, **ikp;               // QSA indexer: raw keys of the open pool [kpool][idx_dim], pooled keys [n_ctx/kpool][idx_dim]
     float *logits;
+    // images (qwen4_add_image): embeddings of the image_pad cells from pos (-1: not evaluated yet), grid nx x ny, M-RoPE t
+    struct qimage { float *embd; int n, nx, pos, t; } *img; int n_img, img_pad;
     void *gpu;                        // Metal state, NULL until qwen4_gpu_init
 };
 

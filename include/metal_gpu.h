@@ -61,6 +61,7 @@ typedef struct {
     id<MTLBuffer> ikr[MAX_LAYERS], ikp[MAX_LAYERS];                // QSA indexer: raw keys [n_ctx][D], pooled keys [n_ctx/kpool][D]
     id<MTLBuffer> sel, sc;    // QSA, per block token: selected-pool bits [T_MAX][nw], pool scores [T_MAX][32 nw]
     uint32_t nw;
+    id<MTLBuffer> mpos;       // per cell: M-RoPE position (t, h, w, 0), written by gather_block
     id<MTLBuffer> hist;       // PLE conv history
     id<MTLBuffer> ck_conv[MAX_LAYERS], ck_ssm[MAX_LAYERS], ck_hist;   // MTP verify: recurrent states after its first token
     int last_T;               // tokens in the last block (its residual rows feed the MTP layer)

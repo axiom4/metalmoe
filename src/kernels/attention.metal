@@ -24,7 +24,7 @@ template <bool Q8> static inline half4 kv_at4(device const uchar *c, ulong k, ui
 template <bool Q8>
 kernel void attn_prep_t(device float *A [[buffer(0)]], device const float *S [[buffer(1)]], device uchar *kc [[buffer(2)]],
                         device uchar *vc [[buffer(3)]], constant ATT &p [[buffer(4)]], device half *qh [[buffer(5)]],
-                        uint g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+                        device const uint4 *mp [[buffer(6)]], uint g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float sh[32], x[512];
     uint D = p.D, t = g / (p.NH + p.NKV), h = g % (p.NH + p.NKV), pos = p.pos0 + t;
     bool isq = h < p.NH;
@@ -35,7 +35,7 @@ kernel void attn_prep_t(device float *A [[buffer(0)]], device const float *S [[b
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint half_ = p.n_rot / 2;
     if (tid < half_) {                                   // NEOX rope on the first n_rot dims
-        float th = pos * pow(p.base, -2.0f * tid / p.n_rot), c = cos(th), sn = sin(th);
+        float th = mrope_pos(mp, pos, tid) * pow(p.base, -2.0f * tid / p.n_rot), c = cos(th), sn = sin(th);
         float a = x[tid], b = x[tid + half_];
         x[tid] = a * c - b * sn; x[tid + half_] = a * sn + b * c;
     }
@@ -58,9 +58,9 @@ kernel void attn_prep_t(device float *A [[buffer(0)]], device const float *S [[b
     }
 }
 template [[host_name("attn_prep")]] kernel void attn_prep_t<false>(device float *, device const float *, device uchar *, device uchar *,
-                                                                   constant ATT &, device half *, uint, uint);
+                                                                   constant ATT &, device half *, device const uint4 *, uint, uint);
 template [[host_name("attn_prep_q8")]] kernel void attn_prep_t<true>(device float *, device const float *, device uchar *, device uchar *,
-                                                                     constant ATT &, device half *, uint, uint);
+                                                                     constant ATT &, device half *, device const uint4 *, uint, uint);
 // Threadgroup g: split g % n_split; of the rest, kv head % NKV, tokens [QT*(rest / NKV), +QT).
 // Simdgroup = (token, q head of this kv group). Keys/values stream through threadgroup memory 8 at a time and are
 // shared by all QT*G simdgroups; online softmax. Split-K (decode): split s walks only keys [k_lo, k_hi) and, when

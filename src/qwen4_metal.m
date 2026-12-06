@@ -245,7 +245,7 @@ static void encode_indexer(pass *b, int il, ATT *att) {
     IDX p = { .T = T, .pos0 = b->pos0, .NH = NH, .D = D, .n_rot = m->n_rot, .kpool = kp, .top_pools = top, .nw = g->nw,
               .kr_off = g->kri, .q_off = g->qi, .qn_off = so->iqn, .kn_off = so->ikn, .sc_stride = g->nw * 32, .j_lo = j_lo,
               .eps = m->eps, .base = m->rope_base };
-    bind(b, 0, g->act); bind(b, 1, g->S); bind(b, 2, g->ikr[il]); ARGS(b, 3, p); bind(b, 4, g->ikp[il]);
+    bind(b, 0, g->act); bind(b, 1, g->S); bind(b, 2, g->ikr[il]); ARGS(b, 3, p); bind(b, 4, g->ikp[il]); bind(b, 5, g->mpos);
     run(b, g->idx_prep, T * (NH + 1), D);
     if (j_hi > j_lo) run(b, g->idx_pool, j_hi - j_lo, D);
     att->kpool = kp; att->top_pools = top;
@@ -271,7 +271,7 @@ static void encode_attention(pass *b, int il) {
               .n_split = 1, .part_off = g->attp };
     if (l->compress > 0) { encode_indexer(b, il, &p); stage(b, 11, "indexer"); }
     bind(b, 0, g->act); bind(b, 1, g->S); bind(b, 2, g->kc[il]); bind(b, 3, g->vc[il]); ARGS(b, 4, p);
-    bind_at(b, 5, g->act, (size_t)g->qh * 4);
+    bind_at(b, 5, g->act, (size_t)g->qh * 4); bind(b, 6, g->mpos);
     run(b, g->kv_q8 ? g->attn_prep_q8 : g->attn_prep, T * (m->n_head + m->n_head_kv), m->head_dim);
     bind(b, 1, g->kc[il]); bind(b, 2, g->vc[il]); ARGS(b, 3, p); bind(b, 5, g->sel);
     int G = m->n_head / m->n_head_kv;
@@ -383,9 +383,53 @@ static void encode_mtp(pass *b, uint32_t h_off, int n, int pos0, uint32_t tok_of
 }
 
 // ---------------------------------------------------------------- one block of T tokens
-// CPU side of a block starting at m->n_past: embedding rows and PLE gathers into stg[slot] (they only need token ids)
+// ---------------------------------------------------------------- images
+int qwen4_add_image(qwen4 *m, float *embd, int nx, int ny) {
+    if (m->img_pad < 0 || nx < 1 || ny < 1) { free(embd); return -1; }
+    struct qimage *a = realloc(m->img, (m->n_img + 1) * sizeof *a);
+    if (!a) { free(embd); return -1; }
+    m->img = a;
+    m->img[m->n_img++] = (struct qimage){ .embd = embd, .n = nx * ny, .nx = nx, .pos = -1 };
+    return 0;
+}
+// images evaluated at cells >= n: the caller is about to overwrite them
+static void drop_images(qwen4 *m, int n) {
+    int k = 0;
+    for (int i = 0; i < m->n_img; i++)
+        if (m->img[i].pos >= n) free(m->img[i].embd); else m->img[k++] = m->img[i];
+    m->n_img = k;
+}
+// The image whose embedding cell p (token tok) takes: the one evaluated there before (a replay), else at the start of
+// a run of image_pad the next image not evaluated yet. NULL: a text cell.
+static struct qimage *image_at(qwen4 *m, int p, int32_t tok, int start, uint32_t t) {
+    if (tok != m->img_pad) return NULL;
+    for (int i = 0; i < m->n_img; i++) if (m->img[i].pos >= 0 && p >= m->img[i].pos && p < m->img[i].pos + m->img[i].n) return &m->img[i];
+    if (!start) return NULL;
+    for (int i = 0; i < m->n_img; i++) if (m->img[i].pos < 0) { m->img[i].pos = p; m->img[i].t = t; return &m->img[i]; }
+    return NULL;
+}
+
+// CPU side of a block starting at m->n_past: embedding rows and PLE gathers into stg[slot] (they only need token ids),
+// M-RoPE positions into mpos. Image cells take their image's rows and (t, t + y, t + x); a text cell continues one past
+// the largest component of the cell before it.
 static void gather_block(qwen4 *m, const int32_t *toks, int T, int slot) {
     gpu *g = m->gpu;
+    const float **src = malloc((size_t)T * sizeof *src);
+    uint32_t *mp = g->mpos.contents;
+    for (int t = 0, p = m->n_past; t < T; t++, p++) {
+        uint32_t *q = mp + 4 * (size_t)p, *pr = q - 4;
+        uint32_t nt = p ? (pr[0] > pr[1] ? pr[0] : pr[1]) : 0;
+        nt = p ? (nt > pr[2] ? nt : pr[2]) + 1 : 0;
+        int start = p == 0 || (t ? toks[t - 1] : m->tokens[p - 1]) != m->img_pad;
+        struct qimage *im = image_at(m, p, toks[t], start, nt);
+        src[t] = NULL;
+        if (im) {
+            int i = p - im->pos;
+            q[0] = im->t; q[1] = im->t + i / im->nx; q[2] = im->t + i % im->nx;
+            src[t] = im->embd + (size_t)i * m->n_embd;
+        } else q[0] = q[1] = q[2] = nt;
+        q[3] = 0;
+    }
     struct timespec t0_; clock_gettime(CLOCK_MONOTONIC, &t0_);
     int E = m->n_embd, H = m->hc, HD = E * H, pos0 = m->n_past;
     float *res = g->stg[slot].contents, *emb = res + (size_t)T_MAX * HD;
@@ -400,10 +444,11 @@ static void gather_block(qwen4 *m, const int32_t *toks, int T, int slot) {
         size_t t = i / (NH + 1), h = i % (NH + 1);
         if (h < (size_t)NH) { ple_head(m, rows[t * NH + h], emb + (t * NH + h) * D); return; }
         float *r = res + t * HD;
-        dequant_row(m->tok_embd.type, (const uint8_t *)m->tok_embd.d + (size_t)toks[t] * rb, r, E);
+        if (src[t]) memcpy(r, src[t], E * sizeof(float));
+        else dequant_row(m->tok_embd.type, (const uint8_t *)m->tok_embd.d + (size_t)toks[t] * rb, r, E);
         for (int s = 1; s < H; s++) memcpy(r + s * E, r, E * sizeof(float));
     });
-    free(rows);
+    free(rows); free(src);
     struct timespec t1_; clock_gettime(CLOCK_MONOTONIC, &t1_);
     if (getenv("QWEN4_PROF")) fprintf(stderr, "gather T=%d: %.1f ms\n", T, (t1_.tv_sec - t0_.tv_sec) * 1e3 + (t1_.tv_nsec - t0_.tv_nsec) * 1e-6);
 }
@@ -531,6 +576,7 @@ static int recover(qwen4 *m, int p0) {
 // One retry after a recovery; a second failure returns NULL with the state back at the caller's position.
 float *qwen4_eval_gpu(qwen4 *m, const int32_t *toks, int n) {
     int p0 = m->n_past;
+    drop_images(m, p0);
     cur_gpu = m->gpu;
     for (int attempt = 0; attempt < 2; attempt++) {
         gpu_failed = 0;

@@ -2,11 +2,11 @@ P := $(shell brew --prefix llama.cpp)
 G := $(shell brew --prefix ggml)
 B := build
 CFLAGS := -O3 -Wall -mcpu=native -Iinclude -I$(B)
-METAL := -fno-objc-arc -framework Metal -framework Foundation
+METAL := -fno-objc-arc -framework Metal -framework Foundation -framework Accelerate -framework ImageIO -framework CoreGraphics
 # llama.cpp is linked only by the tests that use it as the reference oracle
 REF := -I$(P)/include -I$(G)/include -L$(P)/lib -lllama -Wl,-rpath,$(P)/lib -Wno-deprecated-declarations
 
-ENGINE := src/gguf.c src/tokenizer.c src/quant.c src/qwen4.c src/metal_setup.m src/qwen4_metal.m src/expert_cache.m
+ENGINE := src/gguf.c src/tokenizer.c src/quant.c src/qwen4.c src/metal_setup.m src/qwen4_metal.m src/expert_cache.m src/vision.c
 HEADERS := $(wildcard include/*.h) $(B)/kernels_src.h
 # Metal source compiled at runtime: the kernel files concatenated, with the shared param structs after common.metal.
 # #line keeps compiler errors pointing at the original file.
@@ -17,7 +17,7 @@ KERNELS := src/kernels/common.metal include/gpu_params.h src/kernels/matmul.meta
 # engine tests: GPU vs CPU, blocked vs token-by-token, small blocks, long-context decode, sparse vs masked attention
 ENGINE_TESTS := gpu_test gpu_bench prefill_test block_test decode_long sparse_cmp split_bench mtp_test spec_test ctx_test recover_test qsa_test sample_test ecache_test snap_test
 # tests against llama.cpp
-REF_TESTS := tok_test logits_test ref_prefill_test
+REF_TESTS := tok_test logits_test ref_prefill_test vision_test
 
 all: $(B)/gguf_dump $(B)/expert_stats $(B)/qwen4_server $(B)/gguf_test $(B)/attn_kernel_test $(B)/quant_test $(addprefix $(B)/,$(ENGINE_TESTS) $(REF_TESTS))
 
@@ -54,6 +54,10 @@ $(B)/quant_test: tests/quant_test.m src/quant.c include/quant.h include/gpu_para
 
 $(B)/logits_test $(B)/ref_prefill_test: $(B)/%: tests/%.c $(ENGINE) $(HEADERS)
 	cc $(CFLAGS) $(ENGINE) $< $(REF) $(METAL) -o $@
+
+# image input vs llama.cpp mtmd: embeddings and logits
+$(B)/vision_test: tests/vision_test.c $(ENGINE) $(HEADERS)
+	cc $(CFLAGS) $(ENGINE) $< $(REF) -lmtmd $(METAL) -o $@
 
 $(B):
 	mkdir -p $@

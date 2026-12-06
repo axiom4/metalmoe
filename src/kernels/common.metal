@@ -156,3 +156,9 @@ template <typename TY> static inline void dq_f32(device const uchar *row, uint c
     device const float *w = (device const float *)row + c * 32 + h * 16;
     for (int i = 0; i < 16; i++) y[i] = TY(w[i]);
 }
+// Interleaved M-RoPE (rope sections 11/11/10 over 32 pairs): pair i turns by the cell's t (i % 3 == 0), h (1) or w (2)
+// position; mp[cell] = (t, h, w, 0). Text cells have t = h = w: plain rope at t.
+static inline float mrope_pos(device const uint4 *mp, uint cell, uint i) {
+    uint4 q = mp[cell];
+    return float(i % 3 == 1 ? q.y : i % 3 == 2 ? q.z : q.x);
+}

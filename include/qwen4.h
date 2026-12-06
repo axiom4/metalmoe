@@ -26,6 +26,11 @@ float *qwen4_step_gpu(qwen4 *m, int32_t token);
 float *qwen4_eval_gpu(qwen4 *m, const int32_t *toks, int n);
 void qwen4_gpu_prof_dump(void);   // per-stage GPU time when QWEN4_PROF=1
 void qwen4_gpu_reset(qwen4 *m);
+// Image embeddings [nx * ny][n_embd] (vision_encode), owned by the engine from here (freed with free()): on the GPU
+// path the next run of nx * ny <|image_pad|> tokens takes them instead of the token embeddings, with M-RoPE positions
+// (t, t + y, t + x); the text after it continues from t + max(nx, ny). Bound in order, one per run of image_pad.
+// 0, or -1 if this model has no <|image_pad|> token.
+int qwen4_add_image(qwen4 *m, float *embd, int nx, int ny);
 // Test hook: the next GPU command buffer counts as failed (eval and spec_next recover by replaying the history).
 void qwen4_gpu_fail_next(void);
 // Router record of the last evaluation of position pos, CPU or GPU path: the smallest margin p_K - p_{K+1} over the

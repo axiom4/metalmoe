@@ -1,17 +1,18 @@
 // ---------------------------------------------------------------- QSA indexer
-// Pool j = cells [kpool*j, kpool*j + kpool). Its key: mean of the raw indexer keys, RMS norm, rope at kpool*j.
+// Pool j = cells [kpool*j, kpool*j + kpool). Its key: mean of the raw indexer keys, RMS norm, rope at the position of cell kpool*j.
 // A token scores its visible pools by sum_h relu(q_h . key_j) / sqrt(D) and attends the top top_pools plus its tail.
-static inline void rope_tg(threadgroup float *x, uint tid, uint pos, uint n_rot, float base) {
+static inline void rope_tg(threadgroup float *x, uint tid, device const uint4 *mp, uint pos, uint n_rot, float base) {
     uint h = n_rot / 2;
     if (tid < h) {
-        float th = pos * pow(base, -2.0f * tid / n_rot), c = cos(th), sn = sin(th), a = x[tid], b = x[tid + h];
+        float th = mrope_pos(mp, pos, tid) * pow(base, -2.0f * tid / n_rot), c = cos(th), sn = sin(th), a = x[tid], b = x[tid + h];
         x[tid] = a * c - b * sn; x[tid + h] = a * sn + b * c;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 // threadgroup g: token g / (NH + 1); head < NH: norm + rope the indexer query in place; head NH: store the raw key
 kernel void idx_prep(device float *A [[buffer(0)]], device const float *S [[buffer(1)]], device float *kr [[buffer(2)]],
-                     constant IDX &p [[buffer(3)]], uint g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+                     constant IDX &p [[buffer(3)]], device const uint4 *mp [[buffer(5)]],
+                     uint g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float sh[32], x[256];
     uint t = g / (p.NH + 1), h = g % (p.NH + 1), pos = p.pos0 + t;
     if (h == p.NH) { kr[(ulong)pos * p.D + tid] = A[p.kr_off + t * p.D + tid]; return; }
@@ -19,12 +20,12 @@ kernel void idx_prep(device float *A [[buffer(0)]], device const float *S [[buff
     float v = q[tid];
     x[tid] = v * rsqrt(tg_sum(v * v, sh, tid, p.D) / p.D + p.eps) * S[p.qn_off + tid];
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    rope_tg(x, tid, pos, p.n_rot, p.base);
+    rope_tg(x, tid, mp, pos, p.n_rot, p.base);
     q[tid] = x[tid];
 }
 // threadgroup g: pool j_lo + g, completed by this block
 kernel void idx_pool(device const float *S [[buffer(1)]], device const float *kr [[buffer(2)]], constant IDX &p [[buffer(3)]],
-                     device float *kp [[buffer(4)]], uint g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+                     device float *kp [[buffer(4)]], device const uint4 *mp [[buffer(5)]], uint g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float sh[32], x[256];
     uint j = p.j_lo + g;
     float v = 0;
@@ -32,7 +33,7 @@ kernel void idx_pool(device const float *S [[buffer(1)]], device const float *kr
     v /= p.kpool;
     x[tid] = v * rsqrt(tg_sum(v * v, sh, tid, p.D) / p.D + p.eps) * S[p.kn_off + tid];
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    rope_tg(x, tid, j * p.kpool, p.n_rot, p.base);
+    rope_tg(x, tid, mp, j * p.kpool, p.n_rot, p.base);
     kp[(ulong)j * p.D + tid] = x[tid];
 }
 // threadgroup t (1024 threads): when the token sees more than top_pools pools, score them and set the bits of the top ones.

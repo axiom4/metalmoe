@@ -158,6 +158,10 @@ qwen4 *qwen4_load(const char *path, int n_ctx) {
         need(c >= 0 && c <= 64 && (c == 0 || 4 % c == 0), "compress_ratios (0, 1, 2 or 4: pools tile the attention key chunks)");
         m->L[i].compress = m->L[i].recurrent ? 0 : c;
     }
+    // the GPU rope interleaves t/h/w pair by pair (mrope_pos): sections 11/11/10 of the 32 pairs, as in llama.cpp IMROPE
+    const gkv *rs = arr_of(g0, A "rope.dimension_sections", GT_I32, 4);
+    int32_t sec[4]; memcpy(sec, rs->v.a.p, sizeof sec);
+    need(m->n_rot == 64 && sec[0] == 11 && sec[1] == 11 && sec[2] == 10 && sec[3] == 0, "rope.dimension_sections (11, 11, 10, 0)");
     for (uint64_t i = 0; i < pl->v.a.n; i++) {
         int32_t il; memcpy(&il, pl->v.a.p + 4 * i, 4);
         need(il >= 0 && il < m->n_layer, "ple.layers index");
@@ -167,6 +171,7 @@ qwen4 *qwen4_load(const char *path, int n_ctx) {
 
     m->tok = tok_load(&m->shard[0]);
     need(m->tok != NULL, "tokenizer");
+    m->img_pad = tok_find(m->tok, "<|image_pad|>");
     m->tok_embd = get(m, "token_embd.weight", 1);
     m->n_vocab = (int)m->tok_embd.ne1;
     need(m->tok_embd.ne0 == m->n_embd && m->tok_embd.ne2 == 1 && m->n_vocab > 0 && tok_n_vocab(m->tok) <= m->n_vocab,
