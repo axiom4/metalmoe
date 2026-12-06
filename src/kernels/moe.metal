@@ -1,7 +1,7 @@
 // ---------------------------------------------------------------- MoE
 // per token (threadgroup t): softmax over the router logits, top-K, renormalised weights
 kernel void router_topk(device float *A [[buffer(0)]], device int *I [[buffer(1)]], constant MOE &p [[buffer(2)]],
-                        device atomic_uint *mg [[buffer(3)]],
+                        device atomic_uint *mg [[buffer(3)]], device atomic_uint *ecnt [[buffer(4)]],
                         uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float sh[32], shv[32];
     threadgroup int shi[32];
@@ -28,7 +28,10 @@ kernel void router_topk(device float *A [[buffer(0)]], device int *I [[buffer(1)
         device atomic_uint *r = mg + 2 * (p.mg_pos + t);
         float next = tg_max(taken ? -1.0f : pr, sh, tid, TG);
         if (tid == 0) atomic_fetch_min_explicit(r, as_type<uint>(max(last - next, 0.0f)), memory_order_relaxed);
-        if (taken) atomic_fetch_xor_explicit(r + 1, route_hash(p.layer, tid), memory_order_relaxed);
+        if (taken) {
+            atomic_fetch_xor_explicit(r + 1, route_hash(p.layer, tid), memory_order_relaxed);
+            atomic_fetch_add_explicit(&ecnt[p.layer * p.NE + tid], 1, memory_order_relaxed);   // usage statistics
+        }
     }
     if (tid < p.K) A[p.w_off + t * p.K + tid] /= max(wsum, 6.103515625e-5f);
 }

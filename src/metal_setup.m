@@ -52,7 +52,7 @@ static void map_weights(gpu *g, qwen4 *m) {
         gguf *f = &m->shard[s];
         const gtensor **ts = malloc(f->n_tensors * sizeof *ts); int n = 0;
         for (uint64_t i = 0; i < f->n_tensors; i++)
-            if (f->t[i].data != m->ple_table.d) ts[n++] = &f->t[i];
+            if (f->t[i].data != m->ple_table.d && !(ecache_bytes() && ecache_is_expert(m, f->t[i].data))) ts[n++] = &f->t[i];
         qsort(ts, n, sizeof *ts, cmp_tensor_off);
         int i = 0;
         while (i < n) {
@@ -145,8 +145,10 @@ static void alloc_scratch(gpu *g, qwen4 *m) {
 
     g->i_ids = 0; g->i_list = T_MAX * K; g->i_cnt = g->i_list + m->n_expert * T_MAX;
     g->i_offs = g->i_cnt + m->n_expert; g->i_prow = g->i_offs + m->n_expert; g->i_tok = g->i_prow + T_MAX * K;
-    g->I = [g->dev newBufferWithLength:(g->i_tok + 2 * (size_t)T_MAX + 1) * 4 options:MTLResourceStorageModeShared];
+    g->i_tbl = g->i_tok + 2 * T_MAX + 1;
+    g->I = [g->dev newBufferWithLength:(g->i_tbl + (size_t)m->n_layer * m->n_expert) * 4 options:MTLResourceStorageModeShared];
     g->rmg = [g->dev newBufferWithLength:(size_t)m->n_ctx * 8 options:MTLResourceStorageModeShared];
+    g->ecnt = [g->dev newBufferWithLength:(size_t)m->n_layer * m->n_expert * 4 options:MTLResourceStorageModeShared];
 
     size_t xw = K * (E > FF ? E : FF);   // widest packed row set per token: MoE entries, or a dense input
     size_t dense[] = { HD, VD, 2 * QD, QD, C + VD, (size_t)m->n_ff_shexp };
@@ -205,6 +207,7 @@ int qwen4_gpu_init(qwen4 *m) {
     load_small_weights(g, m);
     alloc_scratch(g, m);
     alloc_state(g, m);
+    ecache_init(g, m);
     m->gpu = g;
     qwen4_gpu_reset(m);
     return 0;

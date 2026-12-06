@@ -6,7 +6,7 @@ METAL := -fno-objc-arc -framework Metal -framework Foundation
 # llama.cpp is linked only by the tests that use it as the reference oracle
 REF := -I$(P)/include -I$(G)/include -L$(P)/lib -lllama -Wl,-rpath,$(P)/lib -Wno-deprecated-declarations
 
-ENGINE := src/gguf.c src/tokenizer.c src/quant.c src/qwen4.c src/metal_setup.m src/qwen4_metal.m
+ENGINE := src/gguf.c src/tokenizer.c src/quant.c src/qwen4.c src/metal_setup.m src/qwen4_metal.m src/expert_cache.m
 HEADERS := $(wildcard include/*.h) $(B)/kernels_src.h
 # Metal source compiled at runtime: the kernel files concatenated, with the shared param structs after common.metal.
 # #line keeps compiler errors pointing at the original file.
@@ -15,11 +15,11 @@ KERNELS := src/kernels/common.metal include/gpu_params.h src/kernels/matmul.meta
            src/kernels/ple.metal src/kernels/mtp.metal
 
 # engine tests: GPU vs CPU, blocked vs token-by-token, small blocks, long-context decode, sparse vs masked attention
-ENGINE_TESTS := gpu_test gpu_bench prefill_test block_test decode_long sparse_cmp split_bench mtp_test spec_test ctx_test recover_test qsa_test sample_test
+ENGINE_TESTS := gpu_test gpu_bench prefill_test block_test decode_long sparse_cmp split_bench mtp_test spec_test ctx_test recover_test qsa_test sample_test ecache_test
 # tests against llama.cpp
 REF_TESTS := tok_test logits_test ref_prefill_test
 
-all: $(B)/gguf_dump $(B)/gguf_test $(B)/attn_kernel_test $(addprefix $(B)/,$(ENGINE_TESTS) $(REF_TESTS))
+all: $(B)/gguf_dump $(B)/expert_stats $(B)/gguf_test $(B)/attn_kernel_test $(addprefix $(B)/,$(ENGINE_TESTS) $(REF_TESTS))
 
 $(B)/kernels_src.h: $(KERNELS) | $(B)
 	for f in $(KERNELS); do echo "#line 1 \"$$f\""; cat $$f; done | xxd -i -n kernels_metal > $@
@@ -35,6 +35,9 @@ $(B)/tok_test: tests/tok_test.c src/gguf.c src/tokenizer.c $(HEADERS)
 	cc $(CFLAGS) src/gguf.c src/tokenizer.c tests/tok_test.c $(REF) -o $@
 
 $(addprefix $(B)/,$(ENGINE_TESTS)): $(B)/%: tests/%.c $(ENGINE) $(HEADERS)
+	cc $(CFLAGS) $(ENGINE) $< $(METAL) -o $@
+
+$(B)/expert_stats: tools/expert_stats.c $(ENGINE) $(HEADERS)
 	cc $(CFLAGS) $(ENGINE) $< $(METAL) -o $@
 
 # attention kernels vs a CPU reference on synthetic data (no model)

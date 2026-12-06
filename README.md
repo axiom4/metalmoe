@@ -108,7 +108,9 @@ flowchart LR
 | [src/metal_setup.m](src/metal_setup.m) | compiles the kernels at runtime, wraps weights, allocates scratch and state |
 | [src/qwen4_metal.m](src/qwen4_metal.m) | encodes a block of tokens as one command buffer; prefill, decode, MTP, speculative step |
 | [include/gpu_params.h](include/gpu_params.h) | parameter structs shared by host and kernels; route hash and Gumbel noise, same on both |
+| [src/expert_cache.m](src/expert_cache.m) | optional expert cache: slot pool, per-layer handshake, loader thread |
 | [tools/gguf_dump.c](tools/gguf_dump.c) | prints a GGUF's keys and tensors |
+| [tools/expert_stats.c](tools/expert_stats.c) | expert usage over a text: concentration per layer, resident expert bytes |
 
 The kernels are concatenated into `build/kernels_src.h` at build time and compiled by Metal when the program starts.
 
@@ -189,6 +191,42 @@ call is retried once.
 Weights are not copied. Metal buffers wrap the GGUF mmap (no-copy), in chunks of at most 16 GB. Small weights (norms,
 conv kernels) are dequantized into one f32 buffer.
 
+## Expert cache
+
+By default the 10240 routed experts of the main layers (18.1 GB) sit in no-copy buffers over the mmap, and
+Metal keeps all of them resident. Routing is concentrated but depends on the text: over 8000 tokens, 99% of the
+routings go to 6060 experts on prose and 7350 on code, and 5-12% are never used.
+
+`QWEN4_EXPERT_CACHE_GB=n` keeps them out of the GPU buffers and in a pool of n GB of slots (at least one layer's 256
+experts), least recently used out. After each layer's router the command buffer signals a shared event and waits.
+A loader thread reads the picks, `pread`s the missing experts into free slots, writes the slot table and releases
+the GPU. The expert matmuls read their weights through the table, so the output is bit-identical (`ecache_test`).
+
+```mermaid
+sequenceDiagram
+    participant GPU
+    participant T as loader thread
+    participant F as GGUF file
+    GPU->>GPU: layer l: attention, router
+    GPU->>T: event 2r+1 (picks in I)
+    T->>T: table lookup, LRU victims
+    T->>F: pread missing experts into slots
+    T->>GPU: event 2r+2 (table written)
+    GPU->>GPU: layer l experts via the table
+```
+
+Measured on a busy machine (plain decode 31.7 ms per token, prefill 689 tok/s without the cache). Tokens without a
+miss cost the same as without the cache, so the 40 handshakes are cheap. Misses wait for the disk:
+
+| cache | resident experts | decode | misses |
+|---|---|---|---|
+| off | 18.1 GB | 31.7 ms/tok | - |
+| 12 GB | 12 GB | 39.5 ms/tok (+25%) | 1.7% (5.5 experts per token) |
+| 5 GB | 5 GB | 40.7 ms/tok (+28%) | 8.4% (27 per token) |
+
+Prefill with 5 GB: 509 tok/s (-26%). Reads go through the page cache, which macOS reclaims under pressure, unlike
+the wired buffers. `tools/expert_stats` measures usage on your own text.
+
 ## Speculative decoding with MTP
 
 The MTP layer is one extra transformer layer (attention + MoE) with its own caches. From the target's residual streams
@@ -242,6 +280,7 @@ Most tests take the first model shard; the ones marked llama.cpp need it install
 | `qsa_test model` | CPU QSA indexer vs GPU, with top_k lowered so pool selection runs from position 11 |
 | `recover_test model [mtp]` | injected GPU failures mid-decode (plain, speculative, first prefill): identical tokens |
 | `ctx_test model file` | the same logits at n_ctx 8192 and 140000 |
+| `ecache_test model file [mtp]` | expert cache (0.6 GB, constant eviction) vs every expert wired: bit-identical logits and speculative tokens |
 | `gguf_test` | GGUF parser on a synthetic file: truncations and corruptions are rejected, no model |
 | `sample_test` | `qwen4_sample`: frequencies follow softmax(logits / t) (chi-square), determinism, no model |
 | `gpu_bench model [n]` | decode speed and GPU time per token |
@@ -261,6 +300,7 @@ Environment variables:
 | `REF_CPU=1` | `logits_test` runs llama.cpp on the CPU |
 | `SPEC_DIFF=1` | `spec_test` prints the per-row logit difference between verify rows and plain decode |
 | `SPEC_TEMP=t` | `spec_test` samples at temperature t (seed 1) on both paths |
+| `QWEN4_EXPERT_CACHE_GB=n` | keep the routed experts in an n GB cache instead of wiring all 18.1 GB (see Expert cache) |
 
 ## Known limits
 
@@ -279,5 +319,7 @@ Environment variables:
   -1) with the state reset to empty.
 - **GGUF input**: the parser checks every size, offset, type and shape against the file and the hyperparameters
   against the kernels' limits. Weights themselves are not checked: NaNs in a tensor give NaN logits.
+- **Expert cache**: a miss stalls the GPU for one disk read per layer that has one. No prefetch: the next layer's
+  experts are only known after its router. The MTP layer's experts stay wired.
 - **CPU reference** runs the QSA indexer, but with f32 KV and serial sums: about 0.4 s per token, so long-context
   checks use the GPU paths against each other (`ctx_test`, `decode_long`, `sparse_cmp`).

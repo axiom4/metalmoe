@@ -46,3 +46,11 @@ int qwen4_spec_next(qwen4 *m, int32_t tok, int32_t out[2]);
 int32_t qwen4_sample(const float *logits, int n, float temp, uint64_t seed, int pos);
 // Sampling for qwen4_spec_next, after qwen4_gpu_init; temp 0 (the default): greedy.
 void qwen4_set_sampling(qwen4 *m, float temp, uint64_t seed);
+// Expert usage on the GPU path: [layer * n_expert + e] = tokens routed to expert e of layer, since qwen4_gpu_init.
+// Writable: zero it to start a new count.
+uint32_t *qwen4_gpu_expert_counts(qwen4 *m);
+// Expert cache (QWEN4_EXPERT_CACHE_GB): routings served, experts loaded, pool slots. All zero when off.
+void qwen4_gpu_expert_cache_stats(const qwen4 *m, uint64_t *hits, uint64_t *loads, int *slots);
+// Test hook: install GPU engine g (NULL: none) and return the previous one; engines are independent, the token
+// history and n_past are the model's.
+void *qwen4_gpu_swap(qwen4 *m, void *g);

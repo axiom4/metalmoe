@@ -127,24 +127,27 @@ static void matmul_f32(pass *b, const W *w, uint32_t x, uint32_t y, int T, uint3
 
 // MoE expert matmul over the T*K routed entries; entry v = token * K + slot reads x row v / x_div, writes y row v.
 // T <= MV_MAX_T: matvec on the T*K selected experts. Larger T: per expert over its entry list (moe_lists, moe_offs for mh).
-static void matmul_exp(pass *b, const W *w, uint32_t x, uint32_t y, uint32_t xs, uint32_t x_div, uint32_t n_out) {
+// mat >= 0: the expert cache holds this layer's experts, mat = 0 gate, 1 up, 2 down; tbl: the layer's slot table in I
+static void matmul_exp(pass *b, const W *w, uint32_t x, uint32_t y, uint32_t xs, uint32_t x_div, uint32_t n_out, int mat, uint32_t tbl) {
     gpu *g = b->g; qwen4 *m = b->m;
-    wchunk *c = chunk_of(g, w);
     int wt = wtype(w->type), T = b->T, K = m->n_expert_used;
     uint32_t n_in = (uint32_t)w->ne0;
-    uint64_t rb = row_bytes(w->type, n_in), off = (uint64_t)((const uint8_t *)w->d - c->base), es = rb * w->ne1;
+    uint64_t rb = row_bytes(w->type, n_in), es = rb * w->ne1, off;
+    id<MTLBuffer> buf;
+    if (mat >= 0) { buf = g->pool; off = mat * es; es *= 3; }
+    else { wchunk *c = chunk_of(g, w); buf = c->buf; off = (uint64_t)((const uint8_t *)w->d - c->base); tbl = 0; }
     if (T > MV_MAX_T && g->tensor_mm) pack(b, n_in, (uint32_t)T * K, x, xs, 1, x_div);
-    bind(b, 0, c->buf); bind(b, 1, g->act); bind(b, 2, g->I);
+    bind(b, 0, buf); bind(b, 1, g->act); bind(b, 2, g->I);
     if (T <= MV_MAX_T) {   // one slot per entry: x_div == K, the K slots of a token read its row; x_div == 1, own row
         MV p = { .n_in = n_in, .n_out = n_out, .w_off = off, .e_stride = es, .x_off = x, .x_stride = xs,
-                 .y_off = y, .y_stride = n_out, .lanes = mv_lanes(n_in), .n_tok = 1, .x_div = x_div };
+                 .y_off = y, .y_stride = n_out, .lanes = mv_lanes(n_in), .n_tok = 1, .x_div = x_div, .tbl_off = tbl };
         ARGS(b, 3, p);
         run3(b, g->mv[wt], (n_out + 256 / p.lanes - 1) / (256 / p.lanes), (NSUInteger)T * K, 1, 256);
         return;
     }
     MM p = { .n_in = n_in, .n_out = n_out, .w_off = off, .e_stride = es, .row_bytes = rb, .x_off = x, .x_stride = xs,
              .y_off = y, .y_stride = n_out, .T = T, .use_list = 1, .list_off = g->i_list, .cnt_off = g->i_cnt,
-             .list_stride = T_MAX, .x_div = x_div, .offs_off = g->i_offs };
+             .list_stride = T_MAX, .x_div = x_div, .offs_off = g->i_offs, .tbl_off = tbl };
     ARGS(b, 3, p);
     if (g->tensor_mm) { bind(b, 4, g->xh); run3(b, g->mh64[wt], (n_out + 63) / 64, (T + 63) / 64, m->n_expert, 128); }
     else run3(b, g->mm[wt], (n_out + 63) / 64, (T + 31) / 32, m->n_expert, 128);
@@ -310,7 +313,7 @@ static void encode_moe(pass *b, int il) {
     MOE ps = p; ps.a_off = g->sa; ps.b_off = g->sb; ps.n_ab = T * m->n_ff_shexp;
     bind(b, 0, g->act); ARGS(b, 1, ps);
     grid(b, g->swiglu, T * m->n_ff_shexp);
-    bind(b, 0, g->act); bind(b, 1, g->I); ARGS(b, 2, p); bind(b, 3, g->rmg);
+    bind(b, 0, g->act); bind(b, 1, g->I); ARGS(b, 2, p); bind(b, 3, g->rmg); bind(b, 4, g->ecnt);
     concurrent(b); run(b, g->router_topk, T, 256);
     if (T > MV_MAX_T) {   // per-expert entry lists; for mh also their packed row offsets
         bind(b, 0, g->I); ARGS(b, 1, p);
@@ -318,12 +321,15 @@ static void encode_moe(pass *b, int il) {
         if (g->tensor_mm) { ARGS(b, 2, g->i_offs); ARGS(b, 3, g->i_prow); run(b, g->moe_offs, 1, NE); }
     }
     stage(b, 7, "router");
-    matmul_exp(b, &l->gate_exps, g->cur, g->ea, E, K, FF);
-    concurrent(b); matmul_exp(b, &l->up_exps, g->cur, g->eb, E, K, FF);
+    int c = g->ec && il < m->n_layer;   // cached experts: wait until the service thread loaded this layer's picks
+    uint32_t tbl = g->i_tbl + il * NE;
+    if (c) b->e = ecache_handshake(g, b->cb, b->e, il, T * K);
+    matmul_exp(b, &l->gate_exps, g->cur, g->ea, E, K, FF, c ? 0 : -1, tbl);
+    concurrent(b); matmul_exp(b, &l->up_exps, g->cur, g->eb, E, K, FF, c ? 1 : -1, tbl);
     concurrent(b); matmul(b, &l->down_shexp, g->sa, g->sh, T, 0, 0, 0);
     bind(b, 0, g->act); ARGS(b, 1, p);
     grid(b, g->swiglu, T * K * FF);
-    matmul_exp(b, &l->down_exps, g->ea, g->eo, FF, 1, E);
+    matmul_exp(b, &l->down_exps, g->ea, g->eo, FF, 1, E, c ? 2 : -1, tbl);
     stage(b, 8, "experts");
     bind(b, 0, g->act); ARGS(b, 1, p);
     grid(b, g->moe_sum, T * E);
@@ -446,7 +452,8 @@ static id<MTLCommandBuffer> encode_block(qwen4 *m, int T, int slot, int ckpt, in
     return b.cb;
 }
 
-static int gpu_failed, fail_next;   // fail_next: test hook, the next finished command buffer counts as failed
+static int gpu_failed, fail_next;
+static gpu *cur_gpu;   // for finish(): the engine whose expert-cache handshakes to drop after a failure   // fail_next: test hook, the next finished command buffer counts as failed
 void qwen4_gpu_fail_next(void) { fail_next = 1; }
 static int finish(id<MTLCommandBuffer> cb) {
     [cb waitUntilCompleted];
@@ -455,6 +462,7 @@ static int finish(id<MTLCommandBuffer> cb) {
     if (fail_next) fail_next = 0;
     else fprintf(stderr, "GPU error: %s\n", cb.error.localizedDescription.UTF8String);
     gpu_failed = 1;
+    if (cur_gpu) ecache_release(cur_gpu);
     return -1;
 }
 
@@ -511,6 +519,7 @@ static int recover(qwen4 *m, int p0) {
 // One retry after a recovery; a second failure returns NULL with the state back at the caller's position.
 float *qwen4_eval_gpu(qwen4 *m, const int32_t *toks, int n) {
     int p0 = m->n_past;
+    cur_gpu = m->gpu;
     for (int attempt = 0; attempt < 2; attempt++) {
         gpu_failed = 0;
         float *r = eval_once(m, toks, n);
@@ -603,6 +612,7 @@ static int spec_once(qwen4 *m, int32_t tok, int32_t out[2]) {
 // As qwen4_eval_gpu: after a GPU failure, rebuild the state up to tok's position and retry once.
 int qwen4_spec_next(qwen4 *m, int32_t tok, int32_t out[2]) {
     int p0 = m->n_past;
+    cur_gpu = m->gpu;
     for (int attempt = 0; attempt < 2; attempt++) {
         gpu_failed = 0;
         int r = spec_once(m, tok, out);
@@ -618,3 +628,7 @@ float qwen4_gpu_router_margin(const qwen4 *m, int pos, uint32_t *route) {
     if (route) *route = r[1];
     return ((const float *)r)[0];
 }
+
+uint32_t *qwen4_gpu_expert_counts(qwen4 *m) { gpu *g = m->gpu; return g ? g->ecnt.contents : NULL; }
+
+void *qwen4_gpu_swap(qwen4 *m, void *g) { void *o = m->gpu; m->gpu = g; return o; }

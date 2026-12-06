@@ -9,7 +9,8 @@ kernel void NAME(device const uchar *W [[buffer(0)]], device float *A [[buffer(1
                  device const int *ids [[buffer(2)]], constant MV &p [[buffer(3)]],                    \
                  uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) { \
     uint L = p.lanes, row = tg.x * (256 / L) + tid / L, j = tid % L, slot = tg.y;                      \
-    device const uchar *w = W + p.w_off + (p.e_stride ? (ulong)ids[slot] * p.e_stride : 0)             \
+    device const uchar *w = W + p.w_off                                                                \
+                          + (p.e_stride ? (ulong)(p.tbl_off ? ids[p.tbl_off + ids[slot]] : ids[slot]) * p.e_stride : 0) \
                           + (ulong)row * (ROWBYTES);                                                   \
     device const float *x = A + p.x_off + (slot / p.x_div) * p.x_stride;                               \
     float a[MV_MAX_T] = {};                                                                            \
@@ -54,7 +55,7 @@ kernel void NAME(device const uchar *W [[buffer(0)]], device float *A [[buffer(1
         xr[tid] = v < 0 ? -1 : v / (int)p.x_div; yr[tid] = v;                                          \
     }                                                                                                  \
     threadgroup_barrier(mem_flags::mem_threadgroup);                                                   \
-    device const uchar *w = W + p.w_off + (ulong)e * p.e_stride;                                       \
+    device const uchar *w = W + p.w_off + (ulong)(p.tbl_off ? (uint)I[p.tbl_off + e] : e) * p.e_stride; \
     simdgroup_float8x8 acc[2][4];                                                                      \
     for (int i = 0; i < 2; i++) for (int j = 0; j < 4; j++) acc[i][j] = simdgroup_float8x8(0);         \
     uint ar = tid >> 1, ah = tid & 1, bc = tid >> 2, bp = tid & 3;                                     \
@@ -105,7 +106,7 @@ kernel void mh(device const uchar *W [[buffer(0)]], device float *A [[buffer(1)]
     if (c0 >= ncol) return;
     int nc = (int)min((uint)NR1, ncol - c0);
     ulong xr = (p.use_list ? (uint)I[p.offs_off + e] : 0) + c0;
-    device const uchar *w = W + p.w_off + (ulong)e * p.e_stride;
+    device const uchar *w = W + p.w_off + (ulong)(p.tbl_off ? (uint)I[p.tbl_off + e] : e) * p.e_stride;
     typedef tensor<device half, dextents<int32_t, 2>, tensor_inline> dt;
     auto tA = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sa, dextents<int32_t, 2>(32, 64));
     constexpr auto desc = matmul2d_descriptor(64, NR1, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);

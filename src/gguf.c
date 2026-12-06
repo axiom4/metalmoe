@@ -51,14 +51,21 @@ static void type_geom(uint32_t t, int *blk, int *bytes) {
     }
 }
 
+static int parse(gguf *g, int fd);
+
 int gguf_open(gguf *g, const char *path) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) return -1;
+    int r = parse(g, fd);
+    if (r) close(fd); else g->fd = fd;
+    return r;
+}
+
+static int parse(gguf *g, int fd) {
     struct stat st;
-    if (fstat(fd, &st) || st.st_size < 24) { close(fd); return -2; }
+    if (fstat(fd, &st) || st.st_size < 24) return -2;
     g->size = st.st_size;
     g->map = mmap(NULL, g->size, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
     if (g->map == MAP_FAILED || memcmp(g->map, "GGUF", 4)) return -2;
     cur c = { g->map + 4, g->map + g->size, 0 };
     uint32_t ver = r32(&c);

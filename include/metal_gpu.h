@@ -46,6 +46,7 @@ typedef struct {
              emb, pkey, pval, pgated, pnrm, logits,    // PLE, head
              mres, mtp_logits;                         // MTP: its residual streams (target rows stay in res), head
     id<MTLBuffer> rmg;        // per position: min over layers of the router's p_K - p_{K+1} (float bits), route signature
+    id<MTLBuffer> ecnt;       // [layer][expert]: tokens routed there since qwen4_gpu_init (MTP layer excluded)
     id<MTLBuffer> I;          // ints: router ids, per-expert entry lists and counts, list offsets, packed-row sources
     uint32_t i_ids, i_list, i_cnt, i_offs, i_prow, i_tok;   // i_tok: token ids embedded on the GPU (MTP)
     id<MTLBuffer> xh;         // half activations packed for mh
@@ -63,4 +64,14 @@ typedef struct {
     int last_T;               // tokens in the last block (its residual rows feed the MTP layer)
     float temp; uint64_t seed;   // speculative decoding: temperature (0: greedy) and seed, qwen4_set_sampling
     int mtp_pending, draft;   // MTP: the entry of the last position still to run; else the draft for the next token
+    struct ecache *ec;        // expert cache (expert_cache.m), NULL when off
+    id<MTLBuffer> pool;       // its slots: [slot][gate, up, down]
+    uint32_t i_tbl;           // its table in I: [layer][expert] -> slot
 } gpu;
+
+typedef struct ecache ecache;
+size_t ecache_bytes(void);                         // QWEN4_EXPERT_CACHE_GB, 0: off
+int ecache_is_expert(const qwen4 *m, const void *d);   // a routed-expert tensor of a main layer
+void ecache_init(gpu *g, qwen4 *m);                // after the I buffer exists
+id<MTLComputeCommandEncoder> ecache_handshake(gpu *g, id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> e, int il, int n);
+void ecache_release(gpu *g);

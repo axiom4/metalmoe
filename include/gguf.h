@@ -22,6 +22,7 @@ typedef struct {
 
 typedef struct {
     uint8_t *map; size_t size;
+    int fd;                 // kept open after a successful gguf_open (pread of expert-cache misses)
     uint64_t n_kv, n_tensors;
     gkv *kv; gtensor *t;
 } gguf;
