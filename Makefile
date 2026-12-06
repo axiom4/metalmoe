@@ -39,7 +39,7 @@ $(addprefix $(B)/,$(ENGINE_TESTS)): $(B)/%: tests/%.c $(ENGINE) $(HEADERS)
 
 # Anthropic Messages API for Claude Code (qwen4_server --selftest: no model)
 $(B)/qwen4_server: tools/qwen4_server.c $(ENGINE) $(HEADERS)
-	cc $(CFLAGS) $(ENGINE) $< $(METAL) -o $@
+	cc $(CFLAGS) $(ENGINE) $< $(METAL) -o $@ -lcurl
 
 $(B)/expert_stats: tools/expert_stats.c $(ENGINE) $(HEADERS)
 	cc $(CFLAGS) $(ENGINE) $< $(METAL) -o $@

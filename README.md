@@ -93,6 +93,7 @@ ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen4 CLAUDE_CODE_MAX_CONTEXT_TOKENS=65536 CLAUDE_
 | `-c n_ctx` | 65536 | context; give Claude Code the same value in `CLAUDE_CODE_MAX_CONTEXT_TOKENS` so it compacts in time (K/V and indexer: about 27 KB per position) |
 | `-t temp` | 0.6 | sampling temperature, with min-p 0.05 (0: greedy); the request's temperature is ignored |
 | `-e effort` | off | `low`, `high` or `xhigh`: the model reasons first when the request enables thinking, streamed as thinking blocks |
+| `-w url` | none | SearXNG instance for the web search server tool (Claude Code's WebSearch); without it the tool is not offered |
 
 - **Prompt**: the GGUF's chat template, written in C (`qwen4_server --selftest` checks it byte for byte against
   a Jinja rendering, and the tool-call parser). Tools become the template's function list; `tool_use` blocks its
@@ -104,7 +105,18 @@ ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen4 CLAUDE_CODE_MAX_CONTEXT_TOKENS=65536 CLAUDE_
   K/V at the end of each prompt rewinds the reply when its re-rendering tokenizes differently (and serves retries).
   Three snapshots with K/V rows (about 0.45 GB each at 16k tokens) keep the system prompt with the tools (a new
   session starts after its 16k tokens) and conversations left for another one (side requests).
-- One request at a time; the others wait. Server tools without an input schema (web search) are not offered.
+- **Web search**: Claude Code's WebSearch sends a side request with the `web_search_20250305` server tool. The model
+  sees it as a `web_search(query)` function; each call runs on SearXNG (`/search?format=json`, top 8 results after
+  `allowed_domains` / `blocked_domains`), the results go back to the model as a tool turn and to the client as
+  `server_tool_use` and `web_search_tool_result` blocks, and the reply goes on, up to `max_uses` searches. A local
+  SearXNG with the JSON format on ([tools/searxng/settings.yml](tools/searxng/settings.yml)):
+
+  ```sh
+  docker run -d --name searxng -p 127.0.0.1:8888:8080 -e SEARXNG_SECRET=$(openssl rand -hex 32) \
+    -v "$PWD/tools/searxng/settings.yml:/etc/searxng/settings.yml:ro" searxng/searxng
+  ./build/qwen4_server … -w http://127.0.0.1:8888
+  ```
+- One request at a time; the others wait. Other server tools (web fetch, code execution) are not offered.
 
 Measured with Claude Code 2.1 (16.2k-token system prompt and tools): first prompt 22-45 s, each later turn 0.2-0.3 s
 of prefill when the machine is not paging, decode 65-80 tok/s.
@@ -370,6 +382,9 @@ Environment variables:
   -1) with the state reset to empty.
 - **Memory**: with the 18.1 GB of experts wired, Claude Code and an editor open, a 36 GB machine pages: prefill
   of a few tokens can then take seconds. `QWEN4_EXPERT_CACHE_GB` lowers the footprint.
+- **Web search**: results come from the engines SearXNG reaches (here DuckDuckGo; Google CSE failed TLS checks from
+  the container). Docker Desktop's VM competes with the model for memory: on 36 GB, give it little or run SearXNG
+  without Docker.
 - **Claude Code**: its quality as a coding agent is the 35B-A3B model's, well below Claude. Each new session pays the
   16k-token prefill once per server run (the system prompt changes with the working directory and date).
 - **GGUF input**: the parser checks every size, offset, type and shape against the file and the hyperparameters

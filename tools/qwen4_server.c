@@ -1,14 +1,17 @@
 // Anthropic Messages API on the Metal engine, for Claude Code: ANTHROPIC_BASE_URL=http://127.0.0.1:PORT.
-// usage: qwen4_server model-00001.gguf [mtp.gguf] [-p port] [-c n_ctx] [-t temp] [-e off|low|high|xhigh]
+// usage: qwen4_server model-00001.gguf [mtp.gguf] [-p port] [-c n_ctx] [-t temp] [-e off|low|high|xhigh] [-w searxng_url]
 //        qwen4_server --selftest   (template rendering and tool-call parsing, no model)
 // POST /v1/messages (stream or not) and /v1/messages/count_tokens. One request at a time: others wait in the listen
 // queue. The prompt follows the GGUF's chat template; tool calls use its XML format and come back as tool_use blocks.
+// The web search server tool (Claude Code's WebSearch) runs here, on a SearXNG instance (-w): the model calls it,
+// the results go back to it as a tool turn and to the client as web_search_tool_result blocks, and it goes on.
 // Prompt cache: the engine keeps the last conversation, and a request that extends it evaluates only the new tokens.
 // A snapshot at the end of each prompt rewinds the reply when its re-rendering tokenizes differently. The last NSTASH
 // long prefixes are kept with their K/V rows: conversations left for another one (Claude Code's short side requests
 // do not cost the main one its prefill) and the system prompt with the tools (a new session starts after it).
 #include "qwen4.h"
 #include <arpa/inet.h>
+#include <curl/curl.h>
 #include <errno.h>
 #include <netinet/in.h>
 #include <signal.h>
@@ -244,6 +247,16 @@ static void user_turn(rnd *r, sb *u) {
     u->n = 0;
 }
 
+// the web search server tool of a request, when a SearXNG instance is configured
+static const char *g_searx;
+static const jv *web_tool(const jv *tools) {
+    for (int i = 0; g_searx && tools && tools->t == J_ARR && i < tools->n; i++) {
+        const char *ty = jgets(&tools->a[i], "type");
+        if (ty && !strncmp(ty, "web_search", 10) && jgets(&tools->a[i], "name")) return &tools->a[i];
+    }
+    return NULL;
+}
+
 static void render(rnd *r, const jv *req, const char *effort) {
     const jv *tools = jget(req, "tools"), *msgs = jget(req, "messages"), *sys = jget(req, "system");
     ctl(r, "<|im_start|>system\nReasoning effort is set to "); ctl(r, effort); ctl(r, ".");
@@ -251,13 +264,15 @@ static void render(rnd *r, const jv *req, const char *effort) {
     for (int i = 0; tools && tools->t == J_ARR && i < tools->n; i++) {
         const jv *t = &tools->a[i], *schema = jget(t, "input_schema");
         const char *name = jgets(t, "name"), *desc = jgets(t, "description");
-        if (!name || !schema) continue;   // server tools (web search...) have no schema: not for this model
+        if (!name || (!schema && t != web_tool(tools))) continue;   // other server tools: not here
         if (!nt++) ctl(r, "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
                           "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
         sb js = {0};
         sb_puts(&js, "{\"type\": \"function\", \"function\": {\"name\": "); jw_str(&js, name, strlen(name));
         if (desc) { sb_puts(&js, ", \"description\": "); jw_str(&js, desc, strlen(desc)); }
-        sb_puts(&js, ", \"parameters\": "); jw(&js, schema); sb_puts(&js, "}}");
+        if (!schema) sb_puts(&js, ", \"description\": \"Search the web. Returns the title, URL and a snippet of the top results.\", "
+                              "\"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}}, \"required\": [\"query\"]}}}");
+        else { sb_puts(&js, ", \"parameters\": "); jw(&js, schema); sb_puts(&js, "}}"); }
         dat(r, js.p, js.n); ctl(r, "\n");
         free(js.p);
     }
@@ -300,6 +315,11 @@ static void render(rnd *r, const jv *req, const char *effort) {
             } else content_text(c, &u);
             user_turn(r, &u);
             free(u.p);
+        } else if (!strcmp(role, "system") || !strcmp(role, "developer")) {   // Claude Code's hook and budget notes
+            sb u = {0};
+            content_text(c, &u);
+            if (u.n) { ctl(r, "<|im_start|>system\n"); dat(r, u.p, u.n); ctl(r, "<|im_end|>\n"); }
+            free(u.p);
         } else if (!strcmp(role, "assistant")) {
             sb think = {0}, text = {0};
             if (c && c->t == J_ARR) {
@@ -340,7 +360,8 @@ static void call_input(const jv *tools, const char *name, const char *k, const c
     const char *type = NULL;
     for (int i = 0; tools && tools->t == J_ARR && i < tools->n; i++) {
         const char *tn = jgets(&tools->a[i], "name");
-        if (tn && !strcmp(tn, name)) type = jgets(jget(jget(jget(&tools->a[i], "input_schema"), "properties"), k), "type");
+        const jv *schema = jget(&tools->a[i], "input_schema");
+        if (tn && !strcmp(tn, name)) type = schema ? jgets(jget(jget(schema, "properties"), k), "type") : "string";
     }
     jv x;
     if ((!type || strcmp(type, "string")) && !jparse_all(v, n, &x)) { jw(out, &x); jfree(&x); }
@@ -435,12 +456,14 @@ static void blk_text(out_t *o, int kind, const char *s, size_t n) {
     } else sb_put(&o->cur, s, n);
     free(d.p);
 }
-static void blk_tool(out_t *o, const call *c) {
-    char id[32]; snprintf(id, sizeof id, "toolu_%08x%08x%08x", arc4random(), arc4random(), arc4random());
+// a tool_use (or server_tool_use, srv set) block; its id in id[32]
+static void blk_tool(out_t *o, const call *c, int srv, char *id) {
+    snprintf(id, 32, "%s_%08x%08x%08x", srv ? "srvtoolu" : "toolu", arc4random(), arc4random(), arc4random());
+    const char *type = srv ? "server_tool_use" : "tool_use";
     blk_close(o);
     sb d = {0};
     if (o->stream) {
-        sb_printf(&d, "{\"type\": \"content_block_start\", \"index\": %d, \"content_block\": {\"type\": \"tool_use\", \"id\": \"%s\", \"name\": ", o->idx, id);
+        sb_printf(&d, "{\"type\": \"content_block_start\", \"index\": %d, \"content_block\": {\"type\": \"%s\", \"id\": \"%s\", \"name\": ", o->idx, type, id);
         jw_str(&d, c->name, strlen(c->name)); sb_puts(&d, ", \"input\": {}}}");
         event(o, "content_block_start", &d); d.n = 0;
         sb_printf(&d, "{\"type\": \"content_block_delta\", \"index\": %d, \"delta\": {\"type\": \"input_json_delta\", \"partial_json\": ", o->idx);
@@ -450,11 +473,96 @@ static void blk_tool(out_t *o, const call *c) {
         event(o, "content_block_stop", &d);
     } else {
         if (o->body.n) sb_puts(&o->body, ", ");
-        sb_printf(&o->body, "{\"type\": \"tool_use\", \"id\": \"%s\", \"name\": ", id); jw_str(&o->body, c->name, strlen(c->name));
+        sb_printf(&o->body, "{\"type\": \"%s\", \"id\": \"%s\", \"name\": ", type, id); jw_str(&o->body, c->name, strlen(c->name));
         sb_puts(&o->body, ", \"input\": "); sb_put(&o->body, c->input.p, c->input.n); sb_puts(&o->body, "}");
     }
     free(d.p);
     o->idx++;
+}
+// a block sent whole (web_search_tool_result)
+static void blk_whole(out_t *o, const sb *block) {
+    blk_close(o);
+    sb d = {0};
+    if (o->stream) {
+        sb_printf(&d, "{\"type\": \"content_block_start\", \"index\": %d, \"content_block\": ", o->idx);
+        sb_put(&d, block->p, block->n); sb_puts(&d, "}");
+        event(o, "content_block_start", &d); d.n = 0;
+        sb_printf(&d, "{\"type\": \"content_block_stop\", \"index\": %d}", o->idx);
+        event(o, "content_block_stop", &d);
+    } else {
+        if (o->body.n) sb_puts(&o->body, ", ");
+        sb_put(&o->body, block->p, block->n);
+    }
+    free(d.p);
+    o->idx++;
+}
+
+// ---------- web search on SearXNG ----------
+static size_t curl_sink(char *p, size_t size, size_t n, void *b) { sb_put(b, p, size * n); return size * n; }
+
+// the host of url is d or below it
+static int in_domain(const char *url, const char *d) {
+    const char *h = strstr(url, "://"), *e;
+    h = h ? h + 3 : url;
+    for (e = h; *e && *e != '/' && *e != ':' && *e != '?'; e++) {}
+    size_t hn = e - h, dn = strlen(d);
+    return hn >= dn && !strncasecmp(e - dn, d, dn) && (hn == dn || e[-dn - 1] == '.');
+}
+static int domain_listed(const char *url, const jv *list) {
+    for (int i = 0; list && list->t == J_ARR && i < list->n; i++) if (list->a[i].t == J_STR && in_domain(url, list->a[i].s)) return 1;
+    return 0;
+}
+
+// Top results for query, as text for the model and as web_search_result blocks (a JSON array) for the client;
+// the tool's allowed_domains / blocked_domains filter them. 0, or -1 with the reason in text.
+static int web_search(const jv *tool, const char *query, sb *text, sb *results) {
+    sb body = {0}, url = {0};
+    CURL *c = curl_easy_init();
+    char *q = c ? curl_easy_escape(c, query, 0) : NULL;
+    long code = 0;
+    int rc = -1;
+    sb_puts(&url, g_searx); sb_puts(&url, "/search?format=json&q="); sb_puts(&url, q ? q : "");
+    if (q) {
+        curl_easy_setopt(c, CURLOPT_URL, url.p);
+        curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, curl_sink);
+        curl_easy_setopt(c, CURLOPT_WRITEDATA, &body);
+        curl_easy_setopt(c, CURLOPT_TIMEOUT, 20L);
+        curl_easy_setopt(c, CURLOPT_USERAGENT, "qwen4_server");
+        CURLcode e = curl_easy_perform(c);
+        curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+        if (e != CURLE_OK) sb_printf(text, "Search failed: %s.", curl_easy_strerror(e));
+        else if (code != 200) sb_printf(text, "Search failed: SearXNG answered HTTP %ld (is the json format enabled?).", code);
+    }
+    jv r = {0}, *list;
+    if (code == 200 && !jparse_all(body.p ? body.p : "", body.n, &r) && (list = jget(&r, "results")) && list->t == J_ARR) {
+        sb_printf(text, "Web search results for \"%s\":\n", query);
+        sb_puts(results, "[");
+        int k = 0;
+        for (int i = 0; i < list->n && k < 8; i++) {
+            const char *u = jgets(&list->a[i], "url"), *title = jgets(&list->a[i], "title"), *snip = jgets(&list->a[i], "content"),
+                       *age = jgets(&list->a[i], "publishedDate");
+            if (!u || (jget(tool, "allowed_domains") && !domain_listed(u, jget(tool, "allowed_domains"))) ||
+                domain_listed(u, jget(tool, "blocked_domains"))) continue;
+            if (!title) title = u;
+            sb_printf(text, "\n[%d] ", ++k); sb_puts(text, title); sb_puts(text, "\nURL: "); sb_puts(text, u);
+            if (snip && *snip) { sb_puts(text, "\n"); sb_puts(text, snip); }
+            sb_puts(text, "\n");
+            if (k > 1) sb_puts(results, ", ");
+            sb_puts(results, "{\"type\": \"web_search_result\", \"title\": "); jw_str(results, title, strlen(title));
+            sb_puts(results, ", \"url\": "); jw_str(results, u, strlen(u));
+            sb_puts(results, ", \"encrypted_content\": \"\", \"page_age\": ");
+            if (age) jw_str(results, age, strlen(age)); else sb_puts(results, "null");
+            sb_puts(results, "}");
+        }
+        sb_puts(results, "]");
+        if (!k) sb_puts(text, "\nNo results.\n");
+        rc = 0;
+    } else if (code == 200) sb_puts(text, "Search failed: SearXNG returned no results list.");
+    jfree(&r);
+    curl_free(q);
+    if (c) curl_easy_cleanup(c);
+    free(body.p); free(url.p);
+    return rc;
 }
 
 // Generated text, streamed as it comes: thinking up to </think> (when effort is not off), then text up to the first
@@ -625,43 +733,83 @@ static void messages(int fd, const jv *req) {
     hist_push(r.tok + n - 1, 1);
     double t1 = now();
 
-    // decode: speculative with the MTP layer, else one token per step; the same samples either way
+    // decode: speculative with the MTP layer, else one token per step; the same samples either way. A reply that
+    // calls the web search goes on after the results, in a new round, until it answers or max_uses is passed.
+    const jv *ws = web_tool(tools), *mu = jget(ws, "max_uses");
+    int max_uses = mu && mu->t == J_NUM ? atoi(mu->s) : 8, nsearch = 0, over = 0, nclient = 0, nout = 0;
     uint64_t seed = (uint64_t)arc4random() << 32 | arc4random();
     qwen4_set_sampling(M, g_temp, g_minp, seed);
-    int32_t pend[2] = { qwen4_sample(lg, V, g_temp, g_minp, seed, qwen4_n_past(M)) };
-    int np = 1, nout = 0;
     const char *stop = "end_turn";
     for (;;) {
-        for (int i = 0; i < np; i++) {
-            if (tok_is_eog(t, pend[i])) goto done;
-            char piece[256]; int k = tok_piece(t, pend[i], piece, sizeof piece);
-            if (k > 0) sb_put(&g.all, piece, k);
-            if (++nout >= max) { stop = "max_tokens"; goto done; }
+        int32_t pend[2] = { qwen4_sample(lg, V, g_temp, g_minp, seed, qwen4_n_past(M)) };
+        int np = 1, eog = 0;   // the end token: 1 met, 2 met and already evaluated (an accepted draft)
+        for (;;) {
+            for (int i = 0; i < np; i++) {
+                if (tok_is_eog(t, pend[i])) { eog = i < np - 1 ? 2 : 1; goto round_end; }
+                char piece[256]; int k = tok_piece(t, pend[i], piece, sizeof piece);
+                if (k > 0) sb_put(&g.all, piece, k);
+                if (++nout >= max) { stop = "max_tokens"; goto round_end; }
+            }
+            advance(&g, &o, 0);
+            if (o.err) goto round_end;
+            if (qwen4_n_past(M) + 3 > g_ctx) { stop = "max_tokens"; goto round_end; }
+            int32_t last = pend[np - 1], nx[2];
+            hist_push(&last, 1);
+            if (g_mtp) {
+                int k = qwen4_spec_next(M, last, nx);
+                if (k < 0) goto fail;
+                if (k == 2) hist_push(nx, 1);
+                pend[0] = nx[0]; pend[1] = nx[1]; np = k;
+            } else {
+                if (!(lg = qwen4_step_gpu(M, last))) goto fail;
+                pend[0] = qwen4_sample(lg, V, g_temp, g_minp, seed, qwen4_n_past(M)); np = 1;
+            }
         }
-        advance(&g, &o, 0);
-        if (o.err) goto done;
-        if (qwen4_n_past(M) + 3 > g_ctx) { stop = "max_tokens"; goto done; }
-        int32_t last = pend[np - 1], nx[2];
-        hist_push(&last, 1);
-        if (g_mtp) {
-            int k = qwen4_spec_next(M, last, nx);
-            if (k < 0) goto fail;
-            if (k == 2) hist_push(nx, 1);
-            pend[0] = nx[0]; pend[1] = nx[1]; np = k;
-        } else {
-            if (!(lg = qwen4_step_gpu(M, last))) goto fail;
-            pend[0] = qwen4_sample(lg, V, g_temp, g_minp, seed, qwen4_n_past(M)); np = 1;
+    round_end:
+        advance(&g, &o, 1);
+        call calls[16];
+        int nc = g.phase == 2 ? parse_calls(g.all.p + g.calls, tools, calls, 16) : 0, searched = 0;
+        rnd c = { .t = t, .special = -1 };   // the next round's prompt: the results as tool turns
+        ctl(&c, eog == 2 ? "\n" : "<|im_end|>\n");
+        for (int i = 0; i < nc; i++) {
+            char id[32];
+            int srv = ws && !strcmp(calls[i].name, jgets(ws, "name"));
+            blk_tool(&o, &calls[i], srv, id);
+            if (srv) {
+                sb text = {0}, res = {0}, blk = {0};
+                jv in = {0};
+                const char *q = jparse_all(calls[i].input.p, calls[i].input.n, &in) ? NULL : jgets(&in, "query");
+                sb_printf(&blk, "{\"type\": \"web_search_tool_result\", \"tool_use_id\": \"%s\", \"content\": ", id);
+                const char *err = nsearch >= max_uses ? "max_uses_exceeded" : !q || !*q ? "invalid_tool_input" : NULL;
+                if (err) sb_puts(&text, nsearch >= max_uses ? "Search limit reached: answer with what you found." : "Search failed: no query.");
+                else if (nsearch++, web_search(ws, q, &text, &res)) err = "unavailable";
+                if (err) sb_printf(&blk, "{\"type\": \"web_search_tool_result_error\", \"error_code\": \"%s\"}}", err);
+                else { sb_put(&blk, res.p, res.n); sb_puts(&blk, "}"); }
+                over += nsearch >= max_uses && err && !strcmp(err, "max_uses_exceeded");
+                blk_whole(&o, &blk);
+                ctl(&c, "<|im_start|>tool\n"); dat(&c, text.p, text.n); ctl(&c, "\n<|im_end|>\n");
+                fprintf(stderr, "web search \"%s\": %s\n", q ? q : "", err ? err : "ok");
+                searched++;
+                jfree(&in); free(text.p); free(res.p); free(blk.p);
+            } else nclient++;
+            free(calls[i].input.p);
         }
+        ctl(&c, "<|im_start|>assistant\n<think>");
+        if (!strcmp(effort, "off")) ctl(&c, "</think>");
+        flush(&c);
+        int go = searched && !nclient && eog && !o.err && over < 2;
+        if (go && qwen4_n_past(M) + c.n + 3 > g_ctx) { stop = "max_tokens"; go = 0; }
+        if (go && (lg = qwen4_eval_gpu(M, c.tok, c.n))) hist_push(c.tok, c.n);
+        free(c.text.p); free(c.pend.p); free(c.tok);
+        if (!go) break;
+        if (!lg) goto fail;
+        free(g.all.p);
+        g = (gen_t){ .phase = strcmp(effort, "off") ? 0 : 1 };
     }
-done:
-    advance(&g, &o, 1);
-    call calls[16];
-    int nc = g.phase == 2 ? parse_calls(g.all.p + g.calls, tools, calls, 16) : 0;
-    for (int i = 0; i < nc; i++) { blk_tool(&o, &calls[i]); free(calls[i].input.p); }
     blk_close(&o);
-    if (nc) stop = "tool_use";
+    if (nclient) stop = "tool_use";
     if (o.stream) {
-        sb_printf(&d, "{\"type\": \"message_delta\", \"delta\": {\"stop_reason\": \"%s\", \"stop_sequence\": null}, \"usage\": {\"output_tokens\": %d}}", stop, nout);
+        sb_printf(&d, "{\"type\": \"message_delta\", \"delta\": {\"stop_reason\": \"%s\", \"stop_sequence\": null}, \"usage\": {\"output_tokens\": %d, \"server_tool_use\": {\"web_search_requests\": %d}}}", stop, nout, nsearch);
         event(&o, "message_delta", &d); d.n = 0;
         sb_puts(&d, "{\"type\": \"message_stop\"}");
         event(&o, "message_stop", &d);
@@ -670,7 +818,7 @@ done:
         jw_str(&d, model ? model : "qwen4", model ? strlen(model) : 5);
         sb_puts(&d, ", \"content\": ["); sb_put(&d, o.body.p ? o.body.p : "", o.body.n);
         sb_printf(&d, "], \"stop_reason\": \"%s\", \"stop_sequence\": null, \"usage\": {\"input_tokens\": %d, \"cache_read_input_tokens\": %d, "
-                      "\"cache_creation_input_tokens\": 0, \"output_tokens\": %d}}", stop, n - reuse, reuse, nout);
+                      "\"cache_creation_input_tokens\": 0, \"output_tokens\": %d, \"server_tool_use\": {\"web_search_requests\": %d}}}", stop, n - reuse, reuse, nout, nsearch);
         reply(fd, 200, "application/json", &d);
     }
     double t2 = now();
@@ -803,6 +951,10 @@ static int selftest(void) {
     printf("thinking split: %s\n", ok ? "ok" : "WRONG");
     if (!ok) printf("  %s\n", o2.body.p ? o2.body.p : "(none)");
     bad |= !ok;
+    ok = in_domain("https://docs.searxng.org/dev", "searxng.org") && in_domain("http://a.b:80/", "a.b") &&
+         !in_domain("https://notsearxng.org/", "searxng.org") && !in_domain("https://searxng.org.evil.com/", "searxng.org");
+    printf("domain filter: %s\n", ok ? "ok" : "WRONG");
+    bad |= !ok;
     printf(bad ? "FAILED\n" : "OK\n");
     return bad;
 }
@@ -816,11 +968,12 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-c") && i + 1 < argc) g_ctx = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-t") && i + 1 < argc) g_temp = atof(argv[++i]);
         else if (!strcmp(argv[i], "-e") && i + 1 < argc) g_effort = argv[++i];
+        else if (!strcmp(argv[i], "-w") && i + 1 < argc) g_searx = argv[++i];
         else if (!path) path = argv[i];
         else mtp = argv[i], g_mtp = 1;
     }
     if (!path || (strcmp(g_effort, "off") && strcmp(g_effort, "low") && strcmp(g_effort, "high") && strcmp(g_effort, "xhigh"))) {
-        fprintf(stderr, "usage: qwen4_server model-00001.gguf [mtp.gguf] [-p port] [-c n_ctx] [-t temp] [-e off|low|high|xhigh]\n"
+        fprintf(stderr, "usage: qwen4_server model-00001.gguf [mtp.gguf] [-p port] [-c n_ctx] [-t temp] [-e off|low|high|xhigh] [-w searxng_url]\n"
                         "       qwen4_server --selftest\n");
         return 1;
     }
