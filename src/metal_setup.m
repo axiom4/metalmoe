@@ -222,3 +222,68 @@ void qwen4_gpu_reset(qwen4 *m) {
     memset(g->hist.contents, 0, g->hist.length);
     m->n_past = 0; g->mtp_pending = 0;
 }
+
+struct qwen4_snap { id<MTLBuffer> buf; int32_t *tokens; int n, kv; };
+#define SNAP_REGIONS (4 * MAX_LAYERS + 8)
+
+// The buffers a snapshot of n positions copies, in order, and the bytes of each: recurrent states and PLE history
+// whole; with kv the K/V and raw indexer rows before n and the pools they complete.
+static int snap_regions(qwen4 *m, int n, int kv, id<MTLBuffer> *b, size_t *len) {
+    gpu *g = m->gpu; int r = 0;
+    size_t KD = (size_t)m->n_head_kv * m->head_dim, ID = (size_t)m->idx_dim * 4;
+    for (int il = 0; il < m->n_layer + m->has_mtp; il++) {
+        layer *l = &m->L[il];
+        if (l->recurrent) {
+            b[r] = g->conv_state[il]; len[r++] = g->conv_state[il].length;
+            b[r] = g->ssm_state[il]; len[r++] = g->ssm_state[il].length;
+        } else if (kv) {
+            b[r] = g->kc[il]; len[r++] = n * KD * 2;
+            b[r] = g->vc[il]; len[r++] = n * KD * 2;
+            if (l->compress > 0) { b[r] = g->ikr[il]; len[r++] = n * ID; b[r] = g->ikp[il]; len[r++] = n / l->compress * ID; }
+        }
+    }
+    b[r] = g->hist; len[r++] = g->hist.length;
+    return r;
+}
+
+static int snap_copy(qwen4 *m, const qwen4_snap *s, int save) {
+    gpu *g = m->gpu;
+    id<MTLBuffer> b[SNAP_REGIONS]; size_t len[SNAP_REGIONS], off = 0;
+    int r = snap_regions(m, s->n, s->kv, b, len);
+    id<MTLCommandBuffer> cb = [g->cq commandBuffer];
+    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+    for (int i = 0; i < r; off += len[i++]) if (len[i]) {
+        if (save) [bl copyFromBuffer:b[i] sourceOffset:0 toBuffer:s->buf destinationOffset:off size:len[i]];
+        else [bl copyFromBuffer:s->buf sourceOffset:off toBuffer:b[i] destinationOffset:0 size:len[i]];
+    }
+    [bl endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    return cb.status == MTLCommandBufferStatusCompleted ? 0 : -1;
+}
+
+qwen4_snap *qwen4_gpu_snap(qwen4 *m, int kv) {
+    id<MTLBuffer> b[SNAP_REGIONS]; size_t len[SNAP_REGIONS], total = 0;
+    int r = snap_regions(m, m->n_past, kv, b, len);
+    for (int i = 0; i < r; i++) total += len[i];
+    qwen4_snap *s = calloc(1, sizeof *s);
+    if (!s) return NULL;
+    s->n = m->n_past; s->kv = kv;
+    s->buf = [((gpu *)m->gpu)->dev newBufferWithLength:total options:MTLResourceStorageModeShared];
+    s->tokens = malloc((s->n + 1) * sizeof *s->tokens);
+    if (!s->buf || !s->tokens || snap_copy(m, s, 1)) { qwen4_snap_free(s); return NULL; }
+    memcpy(s->tokens, m->tokens, s->n * sizeof *s->tokens);
+    return s;
+}
+
+// The MTP entry of the snapshot's last position waits for a token that is not known: it stays unwritten, which can
+// only lower the acceptance of drafts there (the target checks every draft).
+int qwen4_gpu_restore(qwen4 *m, const qwen4_snap *s) {
+    if (snap_copy(m, s, 0)) { qwen4_gpu_reset(m); return -1; }
+    memcpy(m->tokens, s->tokens, s->n * sizeof *s->tokens);
+    m->n_past = s->n; ((gpu *)m->gpu)->mtp_pending = 0;
+    return 0;
+}
+
+void qwen4_snap_free(qwen4_snap *s) {
+    if (!s) return;
+    [s->buf release]; free(s->tokens); free(s);
+}

@@ -537,7 +537,7 @@ float *qwen4_eval_gpu(qwen4 *m, const int32_t *toks, int n) {
 
 float *qwen4_step_gpu(qwen4 *m, int32_t token) { return qwen4_eval_gpu(m, &token, 1); }
 
-void qwen4_set_sampling(qwen4 *m, float temp, uint64_t seed) { gpu *g = m->gpu; if (g) g->temp = temp, g->seed = seed; }
+void qwen4_set_sampling(qwen4 *m, float temp, float min_p, uint64_t seed) { gpu *g = m->gpu; if (g) g->temp = temp, g->min_p = min_p, g->seed = seed; }
 
 // MTP over the last n positions of the previous block (its residual rows are still in res): entry i takes token next[i].
 // Returns the logits of the last entry (its draft for the position after it).
@@ -559,6 +559,7 @@ float *qwen4_mtp_eval(qwen4 *m, const int32_t *next, int n) {
 static void argmax_gpu(pass *b, uint32_t x_off, uint32_t out_off, int pos) {
     gpu *g = b->g;
     AMX p = { .x_off = x_off, .n = (uint32_t)b->m->n_vocab, .out_off = out_off, .inv_temp = g->temp > 0 ? 1.0f / g->temp : 0,
+              .cut = g->min_p > 0 ? logf(g->min_p) : -INFINITY,
               .s0 = (uint32_t)g->seed, .s1 = (uint32_t)(g->seed >> 32), .pos = (uint32_t)pos };
     bind(b, 0, b->g->act); bind(b, 1, b->g->I); ARGS(b, 2, p);
     run(b, b->g->argmax_row, 1, 1024);
@@ -578,7 +579,7 @@ static int spec_once(qwen4 *m, int32_t tok, int32_t out[2]) {
     if (g->mtp_pending) {   // the entry of the last evaluated position, with tok
         float *lg = qwen4_mtp_eval(m, &tok, 1);
         if (!lg) return -1;
-        g->draft = qwen4_sample(lg, V, g->temp, g->seed, m->n_past + 1);
+        g->draft = qwen4_sample(lg, V, g->temp, g->min_p, g->seed, m->n_past + 1);
     }
     uint32_t so = g->i_tok + T_MAX;
     int32_t *sp = (int32_t *)g->I.contents + so, blk[2] = { tok, g->draft };

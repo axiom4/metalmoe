@@ -42,16 +42,25 @@ float *qwen4_mtp_eval(qwen4 *m, const int32_t *next, int n);
 // with qwen4_set_sampling the same samples qwen4_sample gives plain decoding (exact speculative sampling).
 int qwen4_spec_next(qwen4 *m, int32_t tok, int32_t out[2]);
 // The token at position pos (qwen4_n_past after evaluating the tokens before it) from its logits: greedy when
-// temp <= 0, else a sample of softmax(logits / temp) fixed by (seed, pos). n: the vocabulary size.
-int32_t qwen4_sample(const float *logits, int n, float temp, uint64_t seed, int pos);
+// temp <= 0, else a sample of softmax(logits / temp) fixed by (seed, pos), among the tokens whose probability is at
+// least min_p times the largest (min_p <= 0: all). n: the vocabulary size.
+int32_t qwen4_sample(const float *logits, int n, float temp, float min_p, uint64_t seed, int pos);
 // Sampling for qwen4_spec_next, after qwen4_gpu_init; temp 0 (the default): greedy.
-void qwen4_set_sampling(qwen4 *m, float temp, uint64_t seed);
+void qwen4_set_sampling(qwen4 *m, float temp, float min_p, uint64_t seed);
 // Expert usage on the GPU path: [layer * n_expert + e] = tokens routed to expert e of layer, since qwen4_gpu_init.
 // Writable: zero it to start a new count.
 uint32_t *qwen4_gpu_expert_counts(qwen4 *m);
 // Expert cache (QWEN4_EXPERT_CACHE_GB): routings served, experts loaded on a miss, pool slots, experts prefetched and
 // how many of those were then picked (pre and pre_used may be NULL). All zero when off.
 void qwen4_gpu_expert_cache_stats(const qwen4 *m, uint64_t *hits, uint64_t *loads, int *slots, uint64_t *pre, uint64_t *pre_used);
+// Snapshot of the GPU path at n_past: recurrent states, PLE history and, with kv, the K/V and indexer rows before it.
+// qwen4_gpu_restore returns to it (n_past and token history included; rows after it are rewritten as they are evaluated
+// again). Without kv the rows are not saved: restore only while the history still starts with the snapshot's tokens
+// and was not reset or restored elsewhere since. NULL / -1 on failure (a failed restore resets the state).
+typedef struct qwen4_snap qwen4_snap;
+qwen4_snap *qwen4_gpu_snap(qwen4 *m, int kv);
+int qwen4_gpu_restore(qwen4 *m, const qwen4_snap *s);
+void qwen4_snap_free(qwen4_snap *s);
 // Test hook: install GPU engine g (NULL: none) and return the previous one; engines are independent, the token
 // history and n_past are the model's.
 void *qwen4_gpu_swap(qwen4 *m, void *g);

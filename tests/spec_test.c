@@ -21,8 +21,8 @@ int main(int argc, char **argv) {
     int32_t toks[4096], ref[4096], spec[4096];
     int n = tok_encode(qwen4_tok(m), prompt, (int)strlen(prompt), toks, 2048, 1), nv = qwen4_n_vocab(m);
     float temp = getenv("SPEC_TEMP") ? (float)atof(getenv("SPEC_TEMP")) : 0;
-    qwen4_set_sampling(m, temp, 1);
-    #define PICK(lg) qwen4_sample(lg, nv, temp, 1, qwen4_n_past(m))   // the plain path's token, as the spec path picks
+    qwen4_set_sampling(m, temp, 0.05f, 1);
+    #define PICK(lg) qwen4_sample(lg, nv, temp, 0.05f, 1, qwen4_n_past(m))   // the plain path's token, as the spec path picks
 
     // warm-up, untimed: page in the weights and both paths' MTP / expert rows (a cold mmap costs more than decoding)
     for (int pass = 0; pass < 2; pass++) {

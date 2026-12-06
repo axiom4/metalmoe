@@ -58,10 +58,15 @@ for (;;) t = argmax(qwen4_step_gpu(m, t), qwen4_n_vocab(m));
 int32_t out[2];
 for (;;) { int k = qwen4_spec_next(m, t, out); /* emit out[0..k) */ t = out[k - 1]; }
 
-// sampling: temperature 0.7, seed 1. Plain decode samples with qwen4_sample at position qwen4_n_past(m);
-// qwen4_spec_next then returns exactly the same tokens
-qwen4_set_sampling(m, 0.7f, 1);
-t = qwen4_sample(qwen4_step_gpu(m, t), qwen4_n_vocab(m), 0.7f, 1, qwen4_n_past(m));
+// sampling: temperature 0.7, min-p 0.05, seed 1. Plain decode samples with qwen4_sample at position
+// qwen4_n_past(m); qwen4_spec_next then returns exactly the same tokens
+qwen4_set_sampling(m, 0.7f, 0.05f, 1);
+t = qwen4_sample(qwen4_step_gpu(m, t), qwen4_n_vocab(m), 0.7f, 0.05f, 1, qwen4_n_past(m));
+
+// snapshots: back to an earlier position (kv 0: same history only; kv 1: also after a reset or another history)
+qwen4_snap *s = qwen4_gpu_snap(m, 1);
+qwen4_gpu_restore(m, s);
+qwen4_snap_free(s);
 ```
 
 `qwen4_step` is the CPU reference with the same contract as `qwen4_step_gpu`. CPU and GPU keep separate state.
@@ -69,6 +74,40 @@ t = qwen4_sample(qwen4_step_gpu(m, t), qwen4_n_vocab(m), 0.7f, 1, qwen4_n_past(m
 Diagnostics: `qwen4_router_margin` / `qwen4_gpu_router_margin` give, per position, the smallest router margin and a
 signature of the experts chosen (see Known limits). `qwen4_gpu_fail_next` makes the next command buffer count as
 failed, to test recovery.
+
+## Claude Code
+
+`build/qwen4_server` serves the Anthropic Messages API (`POST /v1/messages`, streaming or not, and
+`/v1/messages/count_tokens`) on 127.0.0.1, so Claude Code can run on the local model:
+
+```sh
+./build/qwen4_server models/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf models/mtp-Qwen4-35B-A3B-Q8_0.gguf -c 65536
+
+ANTHROPIC_BASE_URL=http://127.0.0.1:8090 ANTHROPIC_AUTH_TOKEN=local ANTHROPIC_MODEL=qwen4 \
+ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen4 CLAUDE_CODE_MAX_CONTEXT_TOKENS=65536 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 claude
+```
+
+| option | default | |
+|---|---|---|
+| `-p port` | 8090 | |
+| `-c n_ctx` | 65536 | context; give Claude Code the same value in `CLAUDE_CODE_MAX_CONTEXT_TOKENS` so it compacts in time (K/V and indexer: about 27 KB per position) |
+| `-t temp` | 0.6 | sampling temperature, with min-p 0.05 (0: greedy); the request's temperature is ignored |
+| `-e effort` | off | `low`, `high` or `xhigh`: the model reasons first when the request enables thinking, streamed as thinking blocks |
+
+- **Prompt**: the GGUF's chat template, written in C (`qwen4_server --selftest` checks it byte for byte against
+  a Jinja rendering, and the tool-call parser). Tools become the template's function list; `tool_use` blocks its
+  `<tool_call><function=…><parameter=…>` XML, `tool_result` blocks tool turns. Message text is tokenized without
+  control tokens, so a file that contains `<|im_end|>` stays text. Images and documents become a placeholder.
+- **Output**: text streams as it is generated; tool calls are parsed at the end of the reply into `tool_use`
+  blocks, each parameter typed by the tool's schema.
+- **Prompt cache**: a request that extends the last conversation evaluates only the new tokens. A snapshot without
+  K/V at the end of each prompt rewinds the reply when its re-rendering tokenizes differently (and serves retries).
+  Three snapshots with K/V rows (about 0.45 GB each at 16k tokens) keep the system prompt with the tools (a new
+  session starts after its 16k tokens) and conversations left for another one (side requests).
+- One request at a time; the others wait. Server tools without an input schema (web search) are not offered.
+
+Measured with Claude Code 2.1 (16.2k-token system prompt and tools): first prompt 22-45 s, each later turn 0.2-0.3 s
+of prefill when the machine is not paging, decode 65-80 tok/s.
 
 ## Source map
 
@@ -111,6 +150,7 @@ flowchart LR
 | [src/expert_cache.m](src/expert_cache.m) | optional expert cache: slot pool, per-layer handshake, loader thread |
 | [tools/gguf_dump.c](tools/gguf_dump.c) | prints a GGUF's keys and tensors |
 | [tools/expert_stats.c](tools/expert_stats.c) | expert usage over a text: concentration per layer, resident expert bytes |
+| [tools/qwen4_server.c](tools/qwen4_server.c) | Anthropic Messages API for Claude Code: chat template, tool calls, SSE, prompt cache |
 
 The kernels are concatenated into `build/kernels_src.h` at build time and compiled by Metal when the program starts.
 
@@ -291,7 +331,9 @@ Most tests take the first model shard; the ones marked llama.cpp need it install
 | `ctx_test model file` | the same logits at n_ctx 8192 and 140000 |
 | `ecache_test model file [mtp]` | expert cache (0.6 GB, constant eviction) vs every expert wired: bit-identical logits and speculative tokens |
 | `gguf_test` | GGUF parser on a synthetic file: truncations and corruptions are rejected, no model |
-| `sample_test` | `qwen4_sample`: frequencies follow softmax(logits / t) (chi-square), determinism, no model |
+| `sample_test` | `qwen4_sample`: frequencies follow softmax(logits / t) (chi-square), determinism, min-p cut, no model |
+| `snap_test model [mtp]` | snapshot restore without and with K/V rows: bit-identical logits |
+| `qwen4_server --selftest` | chat template rendering vs Jinja, tool-call and stream parsing, no model |
 | `gpu_bench model [n]` | decode speed and GPU time per token |
 | `split_bench model file` | decode attention split-K settings at long context |
 | `tok_test model [files]` | tokenizer vs llama.cpp (llama.cpp) |
@@ -326,6 +368,10 @@ Environment variables:
 - **GPU errors**: after a failed command buffer, `qwen4_eval_gpu` and `qwen4_spec_next` rebuild the state by
   replaying the token history (one prefill of everything so far) and retry once. A second failure returns NULL (or
   -1) with the state reset to empty.
+- **Memory**: with the 18.1 GB of experts wired, Claude Code and an editor open, a 36 GB machine pages: prefill
+  of a few tokens can then take seconds. `QWEN4_EXPERT_CACHE_GB` lowers the footprint.
+- **Claude Code**: its quality as a coding agent is the 35B-A3B model's, well below Claude. Each new session pays the
+  16k-token prefill once per server run (the system prompt changes with the working directory and date).
 - **GGUF input**: the parser checks every size, offset, type and shape against the file and the hyperparameters
   against the kernels' limits. Weights themselves are not checked: NaNs in a tensor give NaN logits.
 - **Expert cache**: a miss stalls the GPU for one disk read per layer that has one. The prefetch guesses the next

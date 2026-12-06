@@ -588,10 +588,16 @@ float qwen4_router_margin(const qwen4 *m, int pos, uint32_t *route) {
     return in ? m->rmargin[pos] : INFINITY;
 }
 
-int32_t qwen4_sample(const float *x, int n, float temp, uint64_t seed, int pos) {
-    float it = temp > 0 ? 1.0f / temp : 0, bv = -INFINITY; int b = 0;
+int32_t qwen4_sample(const float *x, int n, float temp, float min_p, uint64_t seed, int pos) {
+    float it = temp > 0 ? 1.0f / temp : 0, bv = -INFINITY, lo = -INFINITY; int b = 0;
+    if (it > 0 && min_p > 0) {   // as argmax_row: the largest logit, then the cut
+        float mx = -INFINITY;
+        for (int i = 0; i < n; i++) mx = fmaxf(mx, x[i]);
+        lo = mx * it + logf(min_p);
+    }
     for (int i = 0; i < n; i++) {   // as argmax_row: the first of the largest
-        float v = it > 0 ? x[i] * it + gumbel_noise((uint32_t)seed, (uint32_t)(seed >> 32), (uint32_t)pos, (uint32_t)i) : x[i];
+        float v = x[i];
+        if (it > 0) { v *= it; if (v < lo) continue; v += gumbel_noise((uint32_t)seed, (uint32_t)(seed >> 32), (uint32_t)pos, (uint32_t)i); }
         if (v > bv) bv = v, b = i;
     }
     return b;

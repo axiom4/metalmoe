@@ -21,11 +21,20 @@ kernel void mtp_concat(device float *A [[buffer(0)]], constant MTPP &p [[buffer(
 kernel void argmax_row(device const float *A [[buffer(0)]], device int *I [[buffer(1)]], constant AMX &p [[buffer(2)]],
                        uint tid [[thread_index_in_threadgroup]], uint ntid [[threads_per_threadgroup]],
                        uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float bv[32]; threadgroup uint bi[32];
-    float v = -INFINITY; uint k = 0;
+    threadgroup float bv[32], mx; threadgroup uint bi[32];
+    float v = -INFINITY, lo = -INFINITY; uint k = 0;
+    if (p.inv_temp > 0 && p.cut > -INFINITY) {   // min-p: the largest logit first
+        for (uint i = tid; i < p.n; i += ntid) v = max(v, A[p.x_off + i]);
+        v = simd_max(v);
+        if (lane == 0) bv[sg] = v;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) { for (uint s = 1; s < ntid / 32; s++) v = max(v, bv[s]); mx = v; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        lo = mx * p.inv_temp + p.cut; v = -INFINITY;
+    }
     for (uint i = tid; i < p.n; i += ntid) {
         float x = A[p.x_off + i];
-        if (p.inv_temp > 0) x = x * p.inv_temp + gumbel_noise(p.s0, p.s1, p.pos, i);
+        if (p.inv_temp > 0) { x *= p.inv_temp; if (x < lo) continue; x += gumbel_noise(p.s0, p.s1, p.pos, i); }
         if (x > v) { v = x; k = i; }
     }
     for (uint o = 16; o > 0; o >>= 1) {

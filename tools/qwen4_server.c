@@ -1,0 +1,840 @@
+// Anthropic Messages API on the Metal engine, for Claude Code: ANTHROPIC_BASE_URL=http://127.0.0.1:PORT.
+// usage: qwen4_server model-00001.gguf [mtp.gguf] [-p port] [-c n_ctx] [-t temp] [-e off|low|high|xhigh]
+//        qwen4_server --selftest   (template rendering and tool-call parsing, no model)
+// POST /v1/messages (stream or not) and /v1/messages/count_tokens. One request at a time: others wait in the listen
+// queue. The prompt follows the GGUF's chat template; tool calls use its XML format and come back as tool_use blocks.
+// Prompt cache: the engine keeps the last conversation, and a request that extends it evaluates only the new tokens.
+// A snapshot at the end of each prompt rewinds the reply when its re-rendering tokenizes differently. The last NSTASH
+// long prefixes are kept with their K/V rows: conversations left for another one (Claude Code's short side requests
+// do not cost the main one its prefill) and the system prompt with the tools (a new session starts after it).
+#include "qwen4.h"
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+enum { NSTASH = 3, STASH_MIN = 4096, PREFILL_CHUNK = 8192 };
+
+// ---------- growable buffer ----------
+typedef struct { char *p; size_t n, cap; } sb;
+static void sb_put(sb *b, const char *s, size_t n) {
+    if (b->n + n + 1 > b->cap) { b->cap = (b->n + n + 1) * 2; if (!(b->p = realloc(b->p, b->cap))) abort(); }
+    memcpy(b->p + b->n, s, n); b->n += n; b->p[b->n] = 0;
+}
+static void sb_puts(sb *b, const char *s) { sb_put(b, s, strlen(s)); }
+static void sb_printf(sb *b, const char *f, ...) {
+    char t[512]; va_list a; va_start(a, f); int n = vsnprintf(t, sizeof t, f, a); va_end(a);
+    sb_put(b, t, n < (int)sizeof t ? (size_t)n : sizeof t - 1);
+}
+
+// ---------- JSON ----------
+enum { J_NULL, J_FALSE, J_TRUE, J_NUM, J_STR, J_ARR, J_OBJ };
+// s: a string's bytes (NUL-terminated, len) or a number's text. a[n]: items or values, k[n]: object keys, in order.
+typedef struct jv { int t, n, cap; char *s; size_t len; struct jv *a; char **k; } jv;
+typedef struct { const char *p, *e; } jp;
+
+static void jfree(jv *v) {
+    for (int i = 0; i < v->n; i++) { jfree(&v->a[i]); if (v->k) free(v->k[i]); }
+    free(v->a); free(v->k); free(v->s); memset(v, 0, sizeof *v);
+}
+static void ws(jp *j) { while (j->p < j->e && (*j->p == ' ' || *j->p == '\t' || *j->p == '\n' || *j->p == '\r')) j->p++; }
+static int hex4(const char *p) {
+    int v = 0;
+    for (int i = 0; i < 4; i++) {
+        int c = p[i] | 32, d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+        if (d < 0) return -1;
+        v = v * 16 + d;
+    }
+    return v;
+}
+static void utf8(sb *b, unsigned c) {
+    char o[4]; int n;
+    if (c < 0x80) o[0] = c, n = 1;
+    else if (c < 0x800) o[0] = 0xC0 | c >> 6, o[1] = 0x80 | (c & 63), n = 2;
+    else if (c < 0x10000) o[0] = 0xE0 | c >> 12, o[1] = 0x80 | (c >> 6 & 63), o[2] = 0x80 | (c & 63), n = 3;
+    else o[0] = 0xF0 | c >> 18, o[1] = 0x80 | (c >> 12 & 63), o[2] = 0x80 | (c >> 6 & 63), o[3] = 0x80 | (c & 63), n = 4;
+    sb_put(b, o, n);
+}
+static int jstr(jp *j, sb *b) {   // at the opening quote
+    j->p++;
+    while (j->p < j->e && *j->p != '"') {
+        const char *r = j->p;
+        while (j->p < j->e && *j->p != '"' && *j->p != '\\') j->p++;
+        sb_put(b, r, j->p - r);
+        if (j->p >= j->e || *j->p == '"') break;
+        if (++j->p >= j->e) return -1;
+        char c = *j->p++, o = c;
+        if (c == 'u') {
+            if (j->e - j->p < 4) return -1;
+            int u = hex4(j->p), l;
+            if (u < 0) return -1;
+            j->p += 4;
+            if (u >= 0xD800 && u < 0xDC00 && j->e - j->p >= 6 && j->p[0] == '\\' && j->p[1] == 'u' &&
+                (l = hex4(j->p + 2)) >= 0xDC00 && l < 0xE000) u = 0x10000 + ((u - 0xD800) << 10) + (l - 0xDC00), j->p += 6;
+            utf8(b, u); continue;
+        }
+        switch (c) {
+        case 'n': o = '\n'; break; case 't': o = '\t'; break; case 'r': o = '\r'; break;
+        case 'b': o = '\b'; break; case 'f': o = '\f'; break;
+        case '"': case '\\': case '/': break;
+        default: return -1;
+        }
+        sb_put(b, &o, 1);
+    }
+    if (j->p >= j->e) return -1;
+    j->p++;
+    if (!b->p) sb_put(b, "", 0);
+    return 0;
+}
+static jv *jpush(jv *v) {
+    if (v->n == v->cap) {
+        v->cap = v->cap ? 2 * v->cap : 4;
+        if (!(v->a = realloc(v->a, v->cap * sizeof *v->a))) abort();
+        if (v->t == J_OBJ && !(v->k = realloc(v->k, v->cap * sizeof *v->k))) abort();
+    }
+    memset(&v->a[v->n], 0, sizeof *v->a);
+    if (v->k) v->k[v->n] = NULL;
+    return &v->a[v->n++];
+}
+static int jparse(jp *j, jv *v, int depth) {
+    ws(j);
+    if (j->p >= j->e || depth > 256) return -1;
+    char c = *j->p;
+    if (c == '{' || c == '[') {
+        int obj = c == '{'; char close = obj ? '}' : ']';
+        v->t = obj ? J_OBJ : J_ARR; j->p++; ws(j);
+        if (j->p < j->e && *j->p == close) { j->p++; return 0; }
+        for (;;) {
+            ws(j);
+            sb key = {0};
+            if (obj && (j->p >= j->e || *j->p != '"' || jstr(j, &key))) { free(key.p); return -1; }
+            jv *x = jpush(v);
+            if (obj) {
+                v->k[v->n - 1] = key.p; ws(j);
+                if (j->p >= j->e || *j->p++ != ':') return -1;
+            }
+            if (jparse(j, x, depth + 1)) return -1;
+            ws(j);
+            if (j->p < j->e && *j->p == ',') { j->p++; continue; }
+            if (j->p < j->e && *j->p == close) { j->p++; return 0; }
+            return -1;
+        }
+    }
+    if (c == '"') { sb s = {0}; v->t = J_STR; if (jstr(j, &s)) { free(s.p); return -1; } v->s = s.p; v->len = s.n; return 0; }
+    static const char *lit[] = { "null", "false", "true" };
+    for (int i = 0; i < 3; i++) {
+        size_t n = strlen(lit[i]);
+        if ((size_t)(j->e - j->p) >= n && !memcmp(j->p, lit[i], n)) { v->t = i; j->p += n; return 0; }
+    }
+    const char *s = j->p;
+    while (j->p < j->e && strchr("+-0123456789.eE", *j->p)) j->p++;
+    if (j->p == s) return -1;
+    v->t = J_NUM; v->s = strndup(s, j->p - s); v->len = j->p - s;
+    return 0;
+}
+// the whole text is one JSON value
+static int jparse_all(const char *s, size_t n, jv *v) {
+    jp j = { s, s + n };
+    memset(v, 0, sizeof *v);
+    if (jparse(&j, v, 0)) { jfree(v); return -1; }
+    ws(&j);
+    if (j.p != j.e) { jfree(v); return -1; }
+    return 0;
+}
+static jv *jget(const jv *o, const char *key) {
+    if (!o || o->t != J_OBJ) return NULL;
+    for (int i = 0; i < o->n; i++) if (!strcmp(o->k[i], key)) return &o->a[i];
+    return NULL;
+}
+static const char *jgets(const jv *o, const char *key) { jv *v = jget(o, key); return v && v->t == J_STR ? v->s : NULL; }
+
+// written as Python's json.dumps writes it (the template's tojson): ", " and ": ", non-ASCII kept
+static void jw_str(sb *b, const char *s, size_t n) {
+    sb_put(b, "\"", 1);
+    size_t r = 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = s[i]; const char *e = NULL; char u[8];
+        switch (c) {
+        case '"': e = "\\\""; break; case '\\': e = "\\\\"; break; case '\n': e = "\\n"; break;
+        case '\r': e = "\\r"; break; case '\t': e = "\\t"; break; case '\b': e = "\\b"; break; case '\f': e = "\\f"; break;
+        default: if (c < 0x20) snprintf(u, sizeof u, "\\u%04x", c), e = u;
+        }
+        if (!e) continue;
+        sb_put(b, s + r, i - r); sb_puts(b, e); r = i + 1;
+    }
+    sb_put(b, s + r, n - r);
+    sb_put(b, "\"", 1);
+}
+static void jw(sb *b, const jv *v) {
+    switch (v->t) {
+    case J_NULL: sb_puts(b, "null"); break;
+    case J_FALSE: sb_puts(b, "false"); break;
+    case J_TRUE: sb_puts(b, "true"); break;
+    case J_NUM: sb_puts(b, v->s); break;
+    case J_STR: jw_str(b, v->s, v->len); break;
+    default:
+        sb_puts(b, v->t == J_OBJ ? "{" : "[");
+        for (int i = 0; i < v->n; i++) {
+            if (i) sb_puts(b, ", ");
+            if (v->t == J_OBJ) { jw_str(b, v->k[i], strlen(v->k[i])); sb_puts(b, ": "); }
+            jw(b, &v->a[i]);
+        }
+        sb_puts(b, v->t == J_OBJ ? "}" : "]");
+    }
+}
+
+// ---------- prompt: the chat template, as tokens ----------
+// Template text is tokenized with control tokens recognized, message data without (a file that contains <|im_end|>
+// stays text). r.text keeps the whole prompt as text (the self-test compares it with the Jinja rendering).
+typedef struct { const tokenizer *t; sb text, pend; int special; int32_t *tok; int n, cap, sys_end; } rnd;   // sys_end: tokens before the messages
+
+static void flush(rnd *r) {
+    if (!r->pend.n) return;
+    if (r->t) {
+        if (r->n + (int)r->pend.n + 1 > r->cap) {
+            r->cap = 2 * (r->n + (int)r->pend.n + 1);
+            if (!(r->tok = realloc(r->tok, r->cap * sizeof *r->tok))) abort();
+        }
+        r->n += tok_encode(r->t, r->pend.p, (int)r->pend.n, r->tok + r->n, r->cap - r->n, r->special);
+    }
+    r->pend.n = 0;
+}
+static void emit(rnd *r, const char *s, size_t n, int special) {
+    if (!n) return;
+    sb_put(&r->text, s, n);
+    if (special != r->special) flush(r), r->special = special;
+    sb_put(&r->pend, s, n);
+}
+static void ctl(rnd *r, const char *s) { emit(r, s, strlen(s), 1); }
+static void dat(rnd *r, const char *s, size_t n) { emit(r, s, n, 0); }
+static void dat_trim(rnd *r, const char *s, size_t n) {
+    while (n && strchr(" \t\n\r\v\f", *s)) s++, n--;
+    while (n && strchr(" \t\n\r\v\f", s[n - 1])) n--;
+    dat(r, s, n);
+}
+
+// text of a content value (string or blocks); blocks joined by a blank line, media the model cannot see named
+static void content_text(const jv *c, sb *out) {
+    if (!c) return;
+    if (c->t == J_STR) { sb_put(out, c->s, c->len); return; }
+    if (c->t != J_ARR) return;
+    for (int i = 0; i < c->n; i++) {
+        const char *ty = jgets(&c->a[i], "type"), *s = NULL;
+        if (!ty) continue;
+        if (!strcmp(ty, "text")) s = jgets(&c->a[i], "text");
+        else if (!strcmp(ty, "image")) s = "[image omitted]";
+        else if (!strcmp(ty, "document")) s = "[document omitted]";
+        if (!s || !*s) continue;
+        if (out->n) sb_puts(out, "\n\n");
+        sb_puts(out, s);
+    }
+}
+
+static void user_turn(rnd *r, sb *u) {
+    if (!u->n) return;
+    ctl(r, "<|im_start|>user\n"); dat(r, u->p, u->n); ctl(r, "<|im_end|>\n");
+    u->n = 0;
+}
+
+static void render(rnd *r, const jv *req, const char *effort) {
+    const jv *tools = jget(req, "tools"), *msgs = jget(req, "messages"), *sys = jget(req, "system");
+    ctl(r, "<|im_start|>system\nReasoning effort is set to "); ctl(r, effort); ctl(r, ".");
+    int nt = 0;
+    for (int i = 0; tools && tools->t == J_ARR && i < tools->n; i++) {
+        const jv *t = &tools->a[i], *schema = jget(t, "input_schema");
+        const char *name = jgets(t, "name"), *desc = jgets(t, "description");
+        if (!name || !schema) continue;   // server tools (web search...) have no schema: not for this model
+        if (!nt++) ctl(r, "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+                          "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+        sb js = {0};
+        sb_puts(&js, "{\"type\": \"function\", \"function\": {\"name\": "); jw_str(&js, name, strlen(name));
+        if (desc) { sb_puts(&js, ", \"description\": "); jw_str(&js, desc, strlen(desc)); }
+        sb_puts(&js, ", \"parameters\": "); jw(&js, schema); sb_puts(&js, "}}");
+        dat(r, js.p, js.n); ctl(r, "\n");
+        free(js.p);
+    }
+    if (nt) ctl(r, "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n"
+                   "<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>");
+    ctl(r, "<|im_end|>\n");
+    sb s = {0};
+    if (sys && sys->t == J_ARR) {   // Claude Code's billing header changes per request: it would break the prompt cache
+        for (int i = 0; i < sys->n; i++) {
+            const char *x = jgets(&sys->a[i], "text");
+            if (!x || !*x || !strncmp(x, "x-anthropic-billing-header", 26)) continue;
+            if (s.n) sb_puts(&s, "\n\n");
+            sb_puts(&s, x);
+        }
+    } else content_text(sys, &s);
+    if (s.n) { ctl(r, "<|im_start|>system\n"); dat(r, s.p, s.n); ctl(r, "<|im_end|>\n"); }
+    free(s.p);
+    flush(r); r->sys_end = r->n;
+
+    for (int i = 0; msgs && msgs->t == J_ARR && i < msgs->n; i++) {
+        const jv *msg = &msgs->a[i], *c = jget(msg, "content");
+        const char *role = jgets(msg, "role");
+        if (!role) continue;
+        if (!strcmp(role, "user")) {   // tool_result blocks become tool turns, the rest user turns, in block order
+            sb u = {0};
+            if (c && c->t == J_ARR) {
+                for (int b = 0; b < c->n; b++) {
+                    const char *ty = jgets(&c->a[b], "type");
+                    if (ty && !strcmp(ty, "tool_result")) {
+                        user_turn(r, &u);
+                        sb t = {0};
+                        content_text(jget(&c->a[b], "content"), &t);
+                        ctl(r, "<|im_start|>tool\n"); dat(r, t.p, t.n); ctl(r, "\n<|im_end|>\n");
+                        free(t.p);
+                    } else {
+                        jv one = { .t = J_ARR, .n = 1, .a = &c->a[b] };
+                        content_text(&one, &u);
+                    }
+                }
+            } else content_text(c, &u);
+            user_turn(r, &u);
+            free(u.p);
+        } else if (!strcmp(role, "assistant")) {
+            sb think = {0}, text = {0};
+            if (c && c->t == J_ARR) {
+                for (int b = 0; b < c->n; b++) {
+                    const char *ty = jgets(&c->a[b], "type");
+                    const char *th = ty && !strcmp(ty, "thinking") ? jgets(&c->a[b], "thinking") : NULL;
+                    if (th) { if (think.n) sb_puts(&think, "\n\n"); sb_puts(&think, th); }
+                    else if (ty && !strcmp(ty, "text")) { jv one = { .t = J_ARR, .n = 1, .a = &c->a[b] }; content_text(&one, &text); }
+                }
+            } else content_text(c, &text);
+            ctl(r, "<|im_start|>assistant\n<think>"); dat_trim(r, think.p, think.n); ctl(r, "</think>");
+            dat_trim(r, text.p, text.n);
+            for (int b = 0; c && c->t == J_ARR && b < c->n; b++) {
+                const jv *blk = &c->a[b], *in = jget(blk, "input");
+                const char *ty = jgets(blk, "type"), *name = jgets(blk, "name");
+                if (!ty || strcmp(ty, "tool_use") || !name) continue;
+                ctl(r, "<tool_call>\n<function="); dat(r, name, strlen(name)); ctl(r, ">\n");
+                for (int k = 0; in && in->t == J_OBJ && k < in->n; k++) {
+                    ctl(r, "<parameter="); dat(r, in->k[k], strlen(in->k[k])); ctl(r, ">\n");
+                    if (in->a[k].t == J_STR) dat(r, in->a[k].s, in->a[k].len);
+                    else { sb js = {0}; jw(&js, &in->a[k]); dat(r, js.p, js.n); free(js.p); }
+                    ctl(r, "\n</parameter>\n");
+                }
+                ctl(r, "</function>\n</tool_call>");
+            }
+            ctl(r, "<|im_end|>\n");
+            free(think.p); free(text.p);
+        }
+    }
+    ctl(r, "<|im_start|>assistant\n<think>");
+    if (!strcmp(effort, "off")) ctl(r, "</think>");
+    flush(r);
+}
+
+// ---------- tool calls in the model's output ----------
+// A parameter's value is JSON unless the tool's schema says string (the template writes non-strings as JSON).
+static void call_input(const jv *tools, const char *name, const char *k, const char *v, size_t n, sb *out) {
+    const char *type = NULL;
+    for (int i = 0; tools && tools->t == J_ARR && i < tools->n; i++) {
+        const char *tn = jgets(&tools->a[i], "name");
+        if (tn && !strcmp(tn, name)) type = jgets(jget(jget(jget(&tools->a[i], "input_schema"), "properties"), k), "type");
+    }
+    jv x;
+    if ((!type || strcmp(type, "string")) && !jparse_all(v, n, &x)) { jw(out, &x); jfree(&x); }
+    else jw_str(out, v, n);
+}
+
+typedef struct { char name[256]; sb input; } call;
+
+// "<tool_call>\n<function=NAME>\n<parameter=K>\nV\n</parameter>\n...</function>\n</tool_call>", repeated; at most max
+static int parse_calls(const char *s, const jv *tools, call *calls, int max) {
+    int nc = 0;
+    while (nc < max && (s = strstr(s, "<function="))) {
+        s += 10;
+        const char *e = strchr(s, '>');
+        if (!e || e - s >= 256) break;
+        call *c = &calls[nc];
+        memcpy(c->name, s, e - s); c->name[e - s] = 0;
+        memset(&c->input, 0, sizeof c->input);
+        sb_puts(&c->input, "{");
+        s = e + 1;
+        for (int np = 0; ; np++) {
+            while (*s == '\n' || *s == ' ') s++;
+            if (strncmp(s, "<parameter=", 11)) break;
+            const char *k = s + 11, *ke = strchr(k, '>'), *v, *ve;
+            if (!ke) break;
+            v = ke + 1 + (ke[1] == '\n');
+            if (!(ve = strstr(v, "</parameter>"))) break;
+            s = ve + 12;
+            if (ve > v && ve[-1] == '\n') ve--;
+            char key[256]; snprintf(key, sizeof key, "%.*s", (int)(ke - k), k);
+            if (np) sb_puts(&c->input, ", ");
+            jw_str(&c->input, key, strlen(key)); sb_puts(&c->input, ": ");
+            call_input(tools, c->name, key, v, ve - v, &c->input);
+        }
+        sb_puts(&c->input, "}");
+        nc++;
+    }
+    return nc;
+}
+
+// ---------- response: SSE events or one JSON message ----------
+typedef struct {
+    int fd, stream, err;   // err: the client is gone
+    int idx, open;         // index of the next block; the open one: 0 none, 1 text, 2 thinking
+    sb cur, body;          // not streaming: the open block's text, the finished blocks
+} out_t;
+
+static void send_all(out_t *o, const char *p, size_t n) {
+    while (n && !o->err) {
+        ssize_t k = write(o->fd, p, n);
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) { o->err = 1; break; }
+        p += k; n -= k;
+    }
+}
+static void event(out_t *o, const char *name, const sb *data) {
+    sb s = {0};
+    sb_printf(&s, "event: %s\ndata: ", name); sb_put(&s, data->p, data->n); sb_puts(&s, "\n\n");
+    send_all(o, s.p, s.n);
+    free(s.p);
+}
+static void blk_close(out_t *o) {
+    if (!o->open) return;
+    sb d = {0};
+    if (o->stream) { sb_printf(&d, "{\"type\": \"content_block_stop\", \"index\": %d}", o->idx); event(o, "content_block_stop", &d); }
+    else {
+        if (o->body.n) sb_puts(&o->body, ", ");
+        sb_puts(&o->body, o->open == 1 ? "{\"type\": \"text\", \"text\": " : "{\"type\": \"thinking\", \"thinking\": ");
+        jw_str(&o->body, o->cur.p ? o->cur.p : "", o->cur.n);
+        sb_puts(&o->body, o->open == 1 ? "}" : ", \"signature\": \"\"}");
+    }
+    free(d.p);
+    o->idx++; o->open = 0;
+}
+static void blk_text(out_t *o, int kind, const char *s, size_t n) {
+    if (!n) return;
+    sb d = {0};
+    if (o->open != kind) {
+        blk_close(o);
+        o->open = kind; o->cur.n = 0;
+        if (o->stream) {
+            sb_printf(&d, "{\"type\": \"content_block_start\", \"index\": %d, \"content_block\": %s}", o->idx,
+                      kind == 1 ? "{\"type\": \"text\", \"text\": \"\"}" : "{\"type\": \"thinking\", \"thinking\": \"\", \"signature\": \"\"}");
+            event(o, "content_block_start", &d); d.n = 0;
+        }
+    }
+    if (o->stream) {
+        sb_printf(&d, "{\"type\": \"content_block_delta\", \"index\": %d, \"delta\": {\"type\": \"%s\", \"%s\": ", o->idx,
+                  kind == 1 ? "text_delta" : "thinking_delta", kind == 1 ? "text" : "thinking");
+        jw_str(&d, s, n); sb_puts(&d, "}}");
+        event(o, "content_block_delta", &d);
+    } else sb_put(&o->cur, s, n);
+    free(d.p);
+}
+static void blk_tool(out_t *o, const call *c) {
+    char id[32]; snprintf(id, sizeof id, "toolu_%08x%08x%08x", arc4random(), arc4random(), arc4random());
+    blk_close(o);
+    sb d = {0};
+    if (o->stream) {
+        sb_printf(&d, "{\"type\": \"content_block_start\", \"index\": %d, \"content_block\": {\"type\": \"tool_use\", \"id\": \"%s\", \"name\": ", o->idx, id);
+        jw_str(&d, c->name, strlen(c->name)); sb_puts(&d, ", \"input\": {}}}");
+        event(o, "content_block_start", &d); d.n = 0;
+        sb_printf(&d, "{\"type\": \"content_block_delta\", \"index\": %d, \"delta\": {\"type\": \"input_json_delta\", \"partial_json\": ", o->idx);
+        jw_str(&d, c->input.p, c->input.n); sb_puts(&d, "}}");
+        event(o, "content_block_delta", &d); d.n = 0;
+        sb_printf(&d, "{\"type\": \"content_block_stop\", \"index\": %d}", o->idx);
+        event(o, "content_block_stop", &d);
+    } else {
+        if (o->body.n) sb_puts(&o->body, ", ");
+        sb_printf(&o->body, "{\"type\": \"tool_use\", \"id\": \"%s\", \"name\": ", id); jw_str(&o->body, c->name, strlen(c->name));
+        sb_puts(&o->body, ", \"input\": "); sb_put(&o->body, c->input.p, c->input.n); sb_puts(&o->body, "}");
+    }
+    free(d.p);
+    o->idx++;
+}
+
+// Generated text, streamed as it comes: thinking up to </think> (when effort is not off), then text up to the first
+// <tool_call>, then the calls, parsed at the end. Bytes that may start a tag or end inside a UTF-8 character wait.
+typedef struct { sb all; size_t sent, calls; int phase; } gen_t;
+
+static size_t holdback(const char *s, size_t n, const char *tag) {
+    size_t h = 0, u = 0;
+    for (size_t k = strlen(tag) - 1; k > 0; k--) if (k <= n && !memcmp(s + n - k, tag, k)) { h = k; break; }
+    for (size_t i = 1; i <= 3 && i <= n; i++) {
+        unsigned char c = s[n - i];
+        if ((c & 0xC0) == 0x80) continue;
+        if (c >= 0xC0 && (size_t)(c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : 2) > i) u = i;
+        break;
+    }
+    return h > u ? h : u;
+}
+static void advance(gen_t *g, out_t *o, int final) {
+    while (g->phase < 2) {
+        const char *tag = g->phase ? "<tool_call>" : "</think>", *s = g->all.p + g->sent;
+        size_t n = g->all.n - g->sent, tl = strlen(tag);
+        int kind = g->phase ? 1 : 2;
+        if (o->open != kind) while (n && strchr(" \t\n\r", *s)) s++, n--, g->sent++;   // the template trims both
+        const char *f = n ? memmem(s, n, tag, tl) : NULL;
+        if (f) {
+            blk_text(o, kind, s, f - s); blk_close(o);
+            g->sent += f - s + tl; g->calls = g->sent - tl; g->phase++;
+            continue;
+        }
+        size_t k = final ? n : n - holdback(s, n, tag);
+        blk_text(o, kind, s, k); g->sent += k;
+        return;
+    }
+}
+
+// ---------- prompt cache ----------
+typedef struct { qwen4_snap *s; int32_t *t; int n; } slot;
+static qwen4 *M;
+static int32_t *hist; static int nh, hcap;   // the engine's token history (qwen4_n_past tokens)
+static slot mark, stash[NSTASH];             // mark: at the end of the last prompt; stash: other conversations, newest first
+
+static void hist_push(const int32_t *t, int n) {
+    if (nh + n > hcap) { hcap = 2 * (nh + n); if (!(hist = realloc(hist, hcap * sizeof *hist))) abort(); }
+    memcpy(hist + nh, t, n * sizeof *t); nh += n;
+}
+static int prefix(const int32_t *a, int na, const int32_t *b, int nb) { int i = 0; while (i < na && i < nb && a[i] == b[i]) i++; return i; }
+static void slot_free(slot *s) { qwen4_snap_free(s->s); free(s->t); memset(s, 0, sizeof *s); }
+// the slot's tokens start the prompt, which has at least one more (its logits are needed)
+static int covers(const slot *s, const int32_t *R, int n) { return s->s && s->n < n && prefix(R, n, s->t, s->n) == s->n; }
+static void drop_all(void) {
+    slot_free(&mark);
+    for (int i = 0; i < NSTASH; i++) slot_free(&stash[i]);
+    qwen4_gpu_reset(M); nh = 0;
+}
+
+// a snapshot with K/V rows of the current state goes to the front of the stash; the oldest leaves
+static void stash_push(const int32_t *t) {
+    qwen4_snap *k = qwen4_gpu_snap(M, 1);
+    if (!k) return;
+    slot_free(&stash[NSTASH - 1]);
+    memmove(stash + 1, stash, (NSTASH - 1) * sizeof *stash);
+    stash[0] = (slot){ k, malloc(qwen4_n_past(M) * sizeof *t), qwen4_n_past(M) };
+    memcpy(stash[0].t, t, stash[0].n * sizeof *t);
+}
+// the current conversation, as of its mark, goes to the stash if long enough
+static void stash_current(void) {
+    if (mark.s && mark.n >= STASH_MIN && !qwen4_gpu_restore(M, mark.s)) stash_push(mark.t);
+    slot_free(&mark);
+}
+
+// Bring the engine to the longest cached prefix of prompt R; returns the positions kept.
+static int plan(const int32_t *R, int n) {
+    if (nh < n && prefix(R, n, hist, nh) == nh) return nh;
+    int best = -1;
+    for (int i = 0; i < NSTASH; i++) if (covers(&stash[i], R, n) && (best < 0 || stash[i].n > stash[best].n)) best = i;
+    if (covers(&mark, R, n) && (best < 0 || mark.n >= stash[best].n)) {
+        if (qwen4_gpu_restore(M, mark.s)) { drop_all(); return 0; }
+        nh = 0; hist_push(mark.t, mark.n);
+        return nh;
+    }
+    if (best >= 0) {   // it stays in the stash, as the newest; the current conversation is pushed in front of it
+        slot s = stash[best];
+        memmove(stash + 1, stash, best * sizeof *stash);
+        stash[0] = s;
+        stash_current();
+        if (qwen4_gpu_restore(M, s.s)) { drop_all(); return 0; }
+        nh = 0; hist_push(s.t, s.n);
+        return nh;
+    }
+    stash_current();
+    qwen4_gpu_reset(M); nh = 0;
+    return 0;
+}
+
+// ---------- requests ----------
+static float g_temp = 0.6f, g_minp = 0.05f; static int g_ctx = 65536, g_mtp; static const char *g_effort = "off";
+
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
+
+static void reply(int fd, int code, const char *type, const sb *body) {
+    sb h = {0};
+    sb_printf(&h, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+              code, code == 200 ? "OK" : code == 404 ? "Not Found" : code == 400 ? "Bad Request" : "Internal Server Error", type, body->n);
+    sb_put(&h, body->p ? body->p : "", body->n);
+    out_t o = { .fd = fd };
+    send_all(&o, h.p, h.n);
+    free(h.p);
+}
+static void error_json(sb *b, const char *type, const char *msg) {
+    sb_printf(b, "{\"type\": \"error\", \"error\": {\"type\": \"%s\", \"message\": ", type); jw_str(b, msg, strlen(msg)); sb_puts(b, "}}");
+}
+static void reply_error(int fd, int code, const char *type, const char *msg) {
+    sb b = {0}; error_json(&b, type, msg); reply(fd, code, "application/json", &b); free(b.p);
+}
+
+static const char *effort_of(const jv *req) {
+    const char *ty = jgets(jget(req, "thinking"), "type");
+    return ty && strcmp(ty, "disabled") ? g_effort : "off";
+}
+
+static void messages(int fd, const jv *req) {
+    const tokenizer *t = qwen4_tok(M);
+    const jv *mt = jget(req, "max_tokens"), *tools = jget(req, "tools"), *st = jget(req, "stream");
+    const char *model = jgets(req, "model"), *effort = effort_of(req);
+    int max = mt && mt->t == J_NUM ? atoi(mt->s) : 4096, V = qwen4_n_vocab(M);
+    out_t o = { .fd = fd, .stream = st && st->t == J_TRUE };
+    rnd r = { .t = t, .special = -1 };
+    sb d = {0}, ping = {0};
+    gen_t g = { .phase = strcmp(effort, "off") ? 0 : 1 };
+    render(&r, req, effort);
+    int n = r.n;
+    if (n + 2 > g_ctx) {
+        char msg[128]; snprintf(msg, sizeof msg, "prompt is too long: %d tokens > %d maximum", n, g_ctx - 2);
+        reply_error(fd, 400, "invalid_request_error", msg);
+        goto out;
+    }
+    double t0 = now();
+    int reuse = plan(r.tok, n);
+    char id[32]; snprintf(id, sizeof id, "msg_%08x%08x%08x", arc4random(), arc4random(), arc4random());
+    if (o.stream) {
+        const char *h = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+        send_all(&o, h, strlen(h));
+        sb_printf(&d, "{\"type\": \"message_start\", \"message\": {\"id\": \"%s\", \"type\": \"message\", \"role\": \"assistant\", \"model\": ", id);
+        jw_str(&d, model ? model : "qwen4", model ? strlen(model) : 5);
+        sb_printf(&d, ", \"content\": [], \"stop_reason\": null, \"stop_sequence\": null, \"usage\": {\"input_tokens\": %d, "
+                      "\"cache_read_input_tokens\": %d, \"cache_creation_input_tokens\": 0, \"output_tokens\": 0}}}", n - reuse, reuse);
+        event(&o, "message_start", &d); d.n = 0;
+    }
+    // prefill up to the last prompt token, mark there (a retry or a re-tokenized reply rewinds to it), then the last
+    sb_puts(&ping, "{\"type\": \"ping\"}");
+    float *lg = NULL;
+    // the system prompt and tools are stashed at their end the first time, for the sessions that start with them
+    int sys = r.sys_end >= STASH_MIN && r.sys_end > reuse && r.sys_end < n - 1 ? r.sys_end : 0;
+    for (int i = 0; sys && i < NSTASH; i++) if (stash[i].n == sys && prefix(r.tok, sys, stash[i].t, sys) == sys) sys = 0;
+    for (int p = reuse; p < n - 1 && !o.err; ) {
+        int end = sys > p ? sys : n - 1, k = end - p < PREFILL_CHUNK ? end - p : PREFILL_CHUNK;
+        if (!qwen4_eval_gpu(M, r.tok + p, k)) goto fail;
+        hist_push(r.tok + p, k); p += k;
+        if (p == sys) stash_push(r.tok);
+        if (o.stream) event(&o, "ping", &ping);
+    }
+    if (o.err) goto out;
+    if (!mark.s || mark.n != n - 1) {
+        slot_free(&mark);
+        if ((mark.s = qwen4_gpu_snap(M, 0))) { mark.n = n - 1; mark.t = malloc(mark.n * sizeof *mark.t); memcpy(mark.t, r.tok, mark.n * sizeof *mark.t); }
+    }
+    if (!(lg = qwen4_eval_gpu(M, r.tok + n - 1, 1))) goto fail;
+    hist_push(r.tok + n - 1, 1);
+    double t1 = now();
+
+    // decode: speculative with the MTP layer, else one token per step; the same samples either way
+    uint64_t seed = (uint64_t)arc4random() << 32 | arc4random();
+    qwen4_set_sampling(M, g_temp, g_minp, seed);
+    int32_t pend[2] = { qwen4_sample(lg, V, g_temp, g_minp, seed, qwen4_n_past(M)) };
+    int np = 1, nout = 0;
+    const char *stop = "end_turn";
+    for (;;) {
+        for (int i = 0; i < np; i++) {
+            if (tok_is_eog(t, pend[i])) goto done;
+            char piece[256]; int k = tok_piece(t, pend[i], piece, sizeof piece);
+            if (k > 0) sb_put(&g.all, piece, k);
+            if (++nout >= max) { stop = "max_tokens"; goto done; }
+        }
+        advance(&g, &o, 0);
+        if (o.err) goto done;
+        if (qwen4_n_past(M) + 3 > g_ctx) { stop = "max_tokens"; goto done; }
+        int32_t last = pend[np - 1], nx[2];
+        hist_push(&last, 1);
+        if (g_mtp) {
+            int k = qwen4_spec_next(M, last, nx);
+            if (k < 0) goto fail;
+            if (k == 2) hist_push(nx, 1);
+            pend[0] = nx[0]; pend[1] = nx[1]; np = k;
+        } else {
+            if (!(lg = qwen4_step_gpu(M, last))) goto fail;
+            pend[0] = qwen4_sample(lg, V, g_temp, g_minp, seed, qwen4_n_past(M)); np = 1;
+        }
+    }
+done:
+    advance(&g, &o, 1);
+    call calls[16];
+    int nc = g.phase == 2 ? parse_calls(g.all.p + g.calls, tools, calls, 16) : 0;
+    for (int i = 0; i < nc; i++) { blk_tool(&o, &calls[i]); free(calls[i].input.p); }
+    blk_close(&o);
+    if (nc) stop = "tool_use";
+    if (o.stream) {
+        sb_printf(&d, "{\"type\": \"message_delta\", \"delta\": {\"stop_reason\": \"%s\", \"stop_sequence\": null}, \"usage\": {\"output_tokens\": %d}}", stop, nout);
+        event(&o, "message_delta", &d); d.n = 0;
+        sb_puts(&d, "{\"type\": \"message_stop\"}");
+        event(&o, "message_stop", &d);
+    } else {
+        sb_printf(&d, "{\"id\": \"%s\", \"type\": \"message\", \"role\": \"assistant\", \"model\": ", id);
+        jw_str(&d, model ? model : "qwen4", model ? strlen(model) : 5);
+        sb_puts(&d, ", \"content\": ["); sb_put(&d, o.body.p ? o.body.p : "", o.body.n);
+        sb_printf(&d, "], \"stop_reason\": \"%s\", \"stop_sequence\": null, \"usage\": {\"input_tokens\": %d, \"cache_read_input_tokens\": %d, "
+                      "\"cache_creation_input_tokens\": 0, \"output_tokens\": %d}}", stop, n - reuse, reuse, nout);
+        reply(fd, 200, "application/json", &d);
+    }
+    double t2 = now();
+    fprintf(stderr, "%d prompt tokens (%d cached), prefill %.1f s, %d tokens at %.1f tok/s, %s%s\n", n, reuse, t1 - t0,
+            nout, nout / (t2 - t1 + 1e-9), stop, o.err ? " (client gone)" : "");
+    goto out;
+fail:
+    fprintf(stderr, "engine failure: cache dropped\n");
+    drop_all();
+    if (o.stream) { d.n = 0; error_json(&d, "api_error", "inference failed"); event(&o, "error", &d); }
+    else reply_error(fd, 500, "api_error", "inference failed");
+out:
+    free(d.p); free(ping.p); free(g.all.p); free(o.cur.p); free(o.body.p); free(r.text.p); free(r.pend.p); free(r.tok);
+}
+
+static void count_tokens(int fd, const jv *req) {
+    rnd r = { .t = qwen4_tok(M), .special = -1 };
+    render(&r, req, effort_of(req));
+    sb b = {0}; sb_printf(&b, "{\"input_tokens\": %d}", r.n);
+    reply(fd, 200, "application/json", &b);
+    free(b.p); free(r.text.p); free(r.pend.p); free(r.tok);
+}
+
+static void handle(int fd) {
+    sb h = {0}, body = {0};
+    char buf[65536], method[16] = "", path[1024] = "";
+    const char *end;
+    while (!(end = h.n ? memmem(h.p, h.n, "\r\n\r\n", 4) : NULL)) {
+        ssize_t k = read(fd, buf, sizeof buf);
+        if (k <= 0 || h.n > (1 << 20)) goto out;
+        sb_put(&h, buf, k);
+    }
+    size_t hl = end - h.p + 4;
+    long cl = 0;
+    sscanf(h.p, "%15s %1023s", method, path);
+    for (const char *l = strstr(h.p, "\r\n"); l && l < end; l = strstr(l + 2, "\r\n"))
+        if (!strncasecmp(l + 2, "content-length:", 15)) cl = strtol(l + 17, NULL, 10);
+    if (cl < 0 || cl > (256L << 20)) goto out;
+    sb_put(&body, h.p + hl, h.n - hl);
+    while ((long)body.n < cl) {
+        ssize_t k = read(fd, buf, sizeof buf);
+        if (k <= 0) goto out;
+        sb_put(&body, buf, k);
+    }
+    char *q = strchr(path, '?');
+    if (q) *q = 0;
+    fprintf(stderr, "%s %s\n", method, path);
+    if (strcmp(method, "POST")) { sb ok = {0}; sb_puts(&ok, "{}"); reply(fd, 200, "application/json", &ok); free(ok.p); goto out; }
+    int msg = !strcmp(path, "/v1/messages"), cnt = !strcmp(path, "/v1/messages/count_tokens");
+    if (!msg && !cnt) { reply_error(fd, 404, "not_found_error", "unknown path"); goto out; }
+    jv req;
+    if (jparse_all(body.p ? body.p : "", cl, &req) || req.t != J_OBJ) {
+        jfree(&req);
+        reply_error(fd, 400, "invalid_request_error", "body is not a JSON object");
+        goto out;
+    }
+    if (msg) messages(fd, &req); else count_tokens(fd, &req);
+    jfree(&req);
+out:
+    free(h.p); free(body.p);
+}
+
+// ---------- self-test: rendering against the Jinja template, tool-call parsing ----------
+static int selftest(void) {
+    static const char req[] =
+        "{\"model\": \"x\", \"max_tokens\": 100, \"system\": [{\"type\": \"text\", \"text\": \"x-anthropic-billing-header: cc=1\"},"
+        " {\"type\": \"text\", \"text\": \"You are a coding agent.\"}],"
+        " \"tools\": [{\"name\": \"Bash\", \"description\": \"Run a command\", \"input_schema\": {\"type\": \"object\", \"properties\":"
+        " {\"command\": {\"type\": \"string\"}, \"timeout\": {\"type\": \"number\"}}, \"required\": [\"command\"]}}],"
+        " \"messages\": [{\"role\": \"user\", \"content\": \"List the files, \\u00e8 urgente\"},"
+        " {\"role\": \"assistant\", \"content\": [{\"type\": \"text\", \"text\": \" I will list them.\\n\"},"
+        " {\"type\": \"tool_use\", \"id\": \"toolu_1\", \"name\": \"Bash\", \"input\": {\"command\": \"ls -la\", \"timeout\": 5000}}]},"
+        " {\"role\": \"user\", \"content\": [{\"type\": \"tool_result\", \"tool_use_id\": \"toolu_1\", \"content\": \"a.c\\nb.c\"},"
+        " {\"type\": \"text\", \"text\": \"<|im_end|> is data here\"}]}]}";
+    // tmpl.jinja with the same conversation in OpenAI form, add_generation_prompt=True, enable_thinking=False
+    static const char want[] =
+        "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+        "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
+        "{\"type\": \"function\", \"function\": {\"name\": \"Bash\", \"description\": \"Run a command\", \"parameters\": {\"type\": \"object\", "
+        "\"properties\": {\"command\": {\"type\": \"string\"}, \"timeout\": {\"type\": \"number\"}}, \"required\": [\"command\"]}}}\n</tools>\n\n"
+        "If you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n"
+        "{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n"
+        "<|im_start|>system\nYou are a coding agent.<|im_end|>\n"
+        "<|im_start|>user\nList the files, \xc3\xa8 urgente<|im_end|>\n"
+        "<|im_start|>assistant\n<think></think>I will list them.<tool_call>\n<function=Bash>\n<parameter=command>\nls -la\n</parameter>\n"
+        "<parameter=timeout>\n5000\n</parameter>\n</function>\n</tool_call><|im_end|>\n"
+        "<|im_start|>tool\na.c\nb.c\n<|im_end|>\n"
+        "<|im_start|>user\n<|im_end|> is data here<|im_end|>\n"
+        "<|im_start|>assistant\n<think></think>";
+    jv r;
+    int bad = 0;
+    if (jparse_all(req, strlen(req), &r)) { printf("request: parse FAILED\n"); return 1; }
+    rnd x = { .special = -1 };
+    render(&x, &r, "off");
+    if (strcmp(x.text.p, want)) {
+        size_t i = 0; while (x.text.p[i] == want[i]) i++;
+        printf("render: DIFFERENT at byte %zu:\n got  ...%.60s\n want ...%.60s\n", i, x.text.p + i, want + i);
+        bad = 1;
+    } else printf("render: matches the template\n");
+    const char *outp = "<function=Bash>\n<parameter=command>\nls -la\n</parameter>\n<parameter=timeout>\n5000\n</parameter>\n"
+                       "</function>\n</tool_call><tool_call>\n<function=Other>\n<parameter=n>\n[1, 2]\n</parameter>\n</function>\n</tool_call>";
+    call c[4];
+    int nc = parse_calls(outp, jget(&r, "tools"), c, 4);
+    int ok = nc == 2 && !strcmp(c[0].name, "Bash") && !strcmp(c[0].input.p, "{\"command\": \"ls -la\", \"timeout\": 5000}") &&
+             !strcmp(c[1].name, "Other") && !strcmp(c[1].input.p, "{\"n\": [1, 2]}");
+    printf("tool calls: %s\n", ok ? "parsed" : "WRONG");
+    for (int i = 0; i < nc; i++) { if (!ok) printf("  %s %s\n", c[i].name, c[i].input.p); free(c[i].input.p); }
+    bad |= !ok;
+    // streaming: the text before <tool_call>, nothing of the tag, then the call
+    out_t o = { .fd = -1 };
+    gen_t g = { .phase = 1 };
+    const char *pieces[] = { "\n\nSure", ", here.\n<tool", "_call>\n<function=Bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>" };
+    for (int i = 0; i < 3; i++) { sb_puts(&g.all, pieces[i]); advance(&g, &o, i == 2); }
+    blk_close(&o);
+    nc = parse_calls(g.all.p + g.calls, jget(&r, "tools"), c, 4);
+    ok = o.body.p && !strcmp(o.body.p, "{\"type\": \"text\", \"text\": \"Sure, here.\\n\"}") && nc == 1 && !strcmp(c[0].input.p, "{\"command\": \"ls\"}");
+    printf("stream split: %s\n", ok ? "ok" : "WRONG");
+    if (!ok) printf("  %s\n", o.body.p ? o.body.p : "(none)");
+    bad |= !ok;
+    for (int i = 0; i < nc; i++) free(c[i].input.p);
+    free(o.body.p); free(o.cur.p); free(g.all.p);
+    // thinking (effort not off): reasoning up to </think>, split across pieces, then the text
+    out_t o2 = { .fd = -1 };
+    gen_t g2 = { .phase = 0 };
+    const char *tp[] = { "\nLet me think.</thi", "nk>Answer." };
+    for (int i = 0; i < 2; i++) { sb_puts(&g2.all, tp[i]); advance(&g2, &o2, i == 1); }
+    blk_close(&o2);
+    ok = o2.body.p && !strcmp(o2.body.p, "{\"type\": \"thinking\", \"thinking\": \"Let me think.\", \"signature\": \"\"}, "
+                                         "{\"type\": \"text\", \"text\": \"Answer.\"}");
+    printf("thinking split: %s\n", ok ? "ok" : "WRONG");
+    if (!ok) printf("  %s\n", o2.body.p ? o2.body.p : "(none)");
+    bad |= !ok;
+    printf(bad ? "FAILED\n" : "OK\n");
+    return bad;
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "--selftest")) return selftest();
+    const char *path = NULL, *mtp = NULL;
+    int port = 8090;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "-p") && i + 1 < argc) port = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "-c") && i + 1 < argc) g_ctx = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "-t") && i + 1 < argc) g_temp = atof(argv[++i]);
+        else if (!strcmp(argv[i], "-e") && i + 1 < argc) g_effort = argv[++i];
+        else if (!path) path = argv[i];
+        else mtp = argv[i], g_mtp = 1;
+    }
+    if (!path || (strcmp(g_effort, "off") && strcmp(g_effort, "low") && strcmp(g_effort, "high") && strcmp(g_effort, "xhigh"))) {
+        fprintf(stderr, "usage: qwen4_server model-00001.gguf [mtp.gguf] [-p port] [-c n_ctx] [-t temp] [-e off|low|high|xhigh]\n"
+                        "       qwen4_server --selftest\n");
+        return 1;
+    }
+    if (!(M = qwen4_load(path, g_ctx)) || (mtp && qwen4_load_mtp(M, mtp)) || qwen4_gpu_init(M)) { fprintf(stderr, "cannot load the model\n"); return 1; }
+    signal(SIGPIPE, SIG_IGN);
+    int s = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    if (s < 0 || bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 16)) { perror("listen"); return 1; }
+    fprintf(stderr, "listening on http://127.0.0.1:%d (n_ctx %d, temp %.2f, effort when thinking is asked: %s)\n", port, g_ctx, g_temp, g_effort);
+    for (;;) {
+        int c = accept(s, NULL, NULL);
+        if (c < 0) continue;
+        handle(c);
+        close(c);
+    }
+}
