@@ -19,7 +19,7 @@ ENGINE_TESTS := gpu_test gpu_bench prefill_test block_test decode_long sparse_cm
 # tests against llama.cpp
 REF_TESTS := tok_test logits_test ref_prefill_test vision_test
 
-all: $(B)/gguf_dump $(B)/expert_stats $(B)/qwen4_server $(B)/gguf_test $(B)/attn_kernel_test $(B)/quant_test $(addprefix $(B)/,$(ENGINE_TESTS) $(REF_TESTS))
+all: $(B)/gguf_dump $(B)/expert_stats $(B)/ppl $(B)/qwen4_server $(B)/gguf_test $(B)/attn_kernel_test $(B)/quant_test $(addprefix $(B)/,$(ENGINE_TESTS) $(REF_TESTS))
 
 $(B)/kernels_src.h: $(KERNELS) | $(B)
 	for f in $(KERNELS); do echo "#line 1 \"$$f\""; cat $$f; done | xxd -i -n kernels_metal > $@
@@ -42,6 +42,8 @@ $(B)/qwen4_server: tools/qwen4_server.c $(ENGINE) $(HEADERS)
 	cc $(CFLAGS) $(ENGINE) $< $(METAL) -o $@ -lcurl
 
 $(B)/expert_stats: tools/expert_stats.c $(ENGINE) $(HEADERS)
+	cc $(CFLAGS) $(ENGINE) $< $(METAL) -o $@
+$(B)/ppl: tools/ppl.c $(ENGINE) $(HEADERS)
 	cc $(CFLAGS) $(ENGINE) $< $(METAL) -o $@
 
 # attention kernels vs a CPU reference on synthetic data (no model)

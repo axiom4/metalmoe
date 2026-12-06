@@ -4,10 +4,12 @@
 // slot table and releases the GPU. The expert matmuls read weights through the table: output is unchanged.
 // Prefetch: the GPU also runs the next layer's router on this layer's input; after releasing the GPU the thread
 // starts loading those guesses in the background; a later handshake waits only for the guesses it picked.
-// Shadow experts (QWEN4_SHADOW): the GPU never waits for a load. A pick without a slot runs from the low-bit copy
-// while its load goes on in the background (decode-sized handshakes only: a prefill block would read most experts).
-// The GPU's table is written only at its layer's handshake, from the slots whose load has ended, so the two passes
-// of one layer always see the same table.
+// Shadow experts (QWEN4_SHADOW): prefill blocks work as above (exact). A decode-sized handshake does not wait: a
+// pick without a usable slot runs from the low-bit copy while its load goes on in the background. Determinism: that
+// load becomes usable exactly 2 tokens of handshakes later (waited for if late), victims are chosen by use alone
+// (waiting for a load in flight rather than skipping its slot) and decode does not prefetch, so which pick runs on
+// which copy depends on the picks, not on timing. The GPU's table is written only at its layer's handshake, so the
+// two passes of one layer always see the same table.
 #include "metal_gpu.h"
 #include "quant.h"
 #include <dispatch/dispatch.h>
@@ -20,7 +22,6 @@
 
 #define RING 256   // outstanding handshakes: two prefill blocks of n_layer each fit
 enum { PF_LOADING = 1, PF_READY = 2, PF_MISS = 3 };   // PF_MISS: a shadow-mode load of a pick in flight
-#define SHADOW_LOAD_MAX 64   // picks per handshake up to which shadow-mode misses are loaded
 
 struct ecache {
     id<MTLSharedEvent> ev;
@@ -31,6 +32,8 @@ struct ecache {
     int shadow;                         // misses run from the shadow experts
     const int32_t *ids, *pred;          // router picks, I + i_ids; next layer's guessed picks, I + i_pred
     _Atomic uint8_t *pref;              // per slot: 0, PF_LOADING (prefetch in flight), PF_READY (prefetched, unused)
+    uint64_t *ready;                    // shadow mode, per slot: the tick from which the GPU may use it
+    int lag;                            // shadow mode: ticks from a background load to its use (2 tokens)
     dispatch_queue_t pf_queue;
     int32_t *owner; uint64_t *used, tick;
     uint8_t *pool;
@@ -80,15 +83,16 @@ static int place(ecache *c, int il, const int32_t *ids, int n, int *miss, int *s
     }
     for (int k = 0; k < nm; k++) {
         int v = -1;
-        for (int s = 0; s < c->n_slot; s++)   // a slot still being prefetched into is not free
-            if (c->used[s] < c->tick && c->pref[s] != PF_LOADING && c->pref[s] != PF_MISS && (v < 0 || c->used[s] < c->used[v])) v = s;
+        for (int s = 0; s < c->n_slot; s++)   // a slot still being prefetched into is not free (shadow: waited for)
+            if (c->used[s] < c->tick && (c->shadow || c->pref[s] != PF_LOADING) && (v < 0 || c->used[s] < c->used[v])) v = s;
         if (v < 0 && must) { __builtin_arm_yield(); k--; continue; }   // the rest are prefetch loads in flight: one ends
         if (v < 0) {   // a prefetch keeps what fits
             for (int j = k; j < nm; j++) t[miss[j]] = -1;
             return k;
         }
+        while (c->pref[v] == PF_MISS || c->pref[v] == PF_LOADING) __builtin_arm_yield();
         if (c->owner[v] >= 0) c->map[c->owner[v]] = c->tbl[c->owner[v]] = -1;
-        c->owner[v] = il * NE + miss[k]; c->used[v] = c->tick; c->pref[v] = 0; slot[k] = v;
+        c->owner[v] = il * NE + miss[k]; c->used[v] = c->tick; c->pref[v] = 0; c->ready[v] = c->tick; slot[k] = v;
         t[miss[k]] = v;
     }
     return nm;
@@ -97,33 +101,34 @@ static int place(ecache *c, int il, const int32_t *ids, int n, int *miss, int *s
 // handshake r: load the experts its layer picked and release the GPU; then prefetch the next layer's guesses
 static void serve(ecache *c, uint64_t r) {
     int il = c->req[r % RING].il, n = c->req[r % RING].n, miss[256], slot[256], NE = c->NE;
-    int load_misses = !c->shadow || n <= SHADOW_LOAD_MAX;
     c->tick++;
     int32_t *t = c->map + (size_t)il * NE;
-    for (int i = 0; i < n; i++) {   // picks a prefetch got right: wait for that load only (shadow: if it has ended)
+    for (int i = 0; i < n; i++) {   // picks a prefetch got right: wait for that load only
         int s = t[c->ids[i]];
         if (s < 0 || (c->pref[s] != PF_LOADING && c->pref[s] != PF_READY)) continue;
-        if (c->shadow && c->pref[s] == PF_LOADING) continue;
         while (c->pref[s] == PF_LOADING) __builtin_arm_yield();
         c->pref[s] = 0; c->pre_used++;
     }
-    int nm = 0;
-    if (load_misses) nm = place(c, il, c->ids, n, miss, slot, !c->shadow);
-    else for (int i = 0; i < n; i++) if (t[c->ids[i]] >= 0) c->used[t[c->ids[i]]] = c->tick;   // hits stay
+    int bg = c->shadow && n <= SHADOW_LOAD_MAX;   // load in the background, usable c->lag ticks later
+    int nm = place(c, il, c->ids, n, miss, slot, 1);
     c->hits += n; c->loads += nm;
     const int *ms = miss, *sl = slot;   // blocks capture pointers
-    if (!c->shadow) dispatch_apply((size_t)nm, DISPATCH_APPLY_AUTO, ^(size_t k) { load(c, il, ms[k], sl[k]); });
+    if (!bg) dispatch_apply((size_t)nm, DISPATCH_APPLY_AUTO, ^(size_t k) { load(c, il, ms[k], sl[k]); });
     else for (int k = 0; k < nm; k++) {
         int e = miss[k], s = slot[k];
-        c->pref[s] = PF_MISS;
+        c->pref[s] = PF_MISS; c->ready[s] = c->tick + c->lag;
         dispatch_async(c->pf_queue, ^{ load(c, il, e, s); c->pref[s] = 0; });
     }
-    int32_t *gt = c->tbl + (size_t)il * NE;   // the GPU's table of this layer: slots whose load has ended
-    for (int e = 0; e < NE; e++) { int s = t[e]; gt[e] = s >= 0 && c->pref[s] != PF_LOADING && c->pref[s] != PF_MISS ? s : -1; }
-    for (int i = 0; i < n; i++) c->shadowed += gt[c->ids[i]] < 0;
+    int32_t *gt = c->tbl + (size_t)il * NE;   // the GPU's table of this layer: the usable slots
+    for (int e = 0; e < NE; e++) {
+        int s = t[e];
+        gt[e] = s >= 0 && c->ready[s] <= c->tick ? s : -1;
+        if (gt[e] >= 0) while (c->pref[s] == PF_MISS) __builtin_arm_yield();   // due now: wait for a late load
+    }
+    if (c->shadow) for (int i = 0; i < n; i++) c->shadowed += gt[c->ids[i]] < 0;
     c->served = r + 1;
     c->ev.signaledValue = 2 * r + 2;
-    if (!c->req[r % RING].pf || !load_misses) return;
+    if (!c->req[r % RING].pf || bg) return;   // a decode prefetch's timing would pick the copy
     // guesses: slots of this tick are protected, the GPU is now reading this layer's experts
     int pm[256], ps[256], np = place(c, il + 1, c->pred, n, pm, ps, 0);
     c->pre += np;
@@ -180,6 +185,7 @@ void ecache_init(gpu *g, qwen4 *m) {
     c->pred = (const int32_t *)g->I.contents + g->i_pred; c->pref = calloc(c->n_slot, 1);
     c->pf_queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
     c->map = malloc(sizeof *c->map * all); c->shadow = g->shadow;
+    c->ready = calloc(c->n_slot, sizeof *c->ready); c->lag = 2 * m->n_layer;
     for (int i = 0; i < all; i++) c->tbl[i] = c->map[i] = -1;
     c->owner = malloc(sizeof *c->owner * c->n_slot); c->used = calloc(c->n_slot, sizeof *c->used);
     for (int s = 0; s < c->n_slot; s++) c->owner[s] = -1;

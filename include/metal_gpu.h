@@ -75,6 +75,7 @@ typedef struct {
 } gpu;
 
 typedef struct ecache ecache;
+#define SHADOW_LOAD_MAX 64   // picks per handshake up to which shadow mode runs misses on the shadow (decode)
 size_t ecache_bytes(void);                         // QWEN4_EXPERT_CACHE_GB, 0: off
 int ecache_is_expert(const qwen4 *m, const void *d);   // a routed-expert tensor of a main layer
 void ecache_init(gpu *g, qwen4 *m);                // after the I buffer exists

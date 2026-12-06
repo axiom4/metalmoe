@@ -349,7 +349,7 @@ static void encode_moe(pass *b, int il) {
     stage(b, 7, "router");
     uint32_t tbl = g->i_tbl + il * NE;   // cached experts: wait until the loader thread has this layer's picks
     if (c) b->e = ecache_handshake(g, b->cb, b->e, il, T * K, pf);
-    const W *sw = c && g->shadow ? g->sw[il] : NULL;
+    const W *sw = c && g->shadow && T * K <= SHADOW_LOAD_MAX ? g->sw[il] : NULL;   // prefill: every pick gets a slot
     matmul_exp(b, &l->gate_exps, g->cur, g->ea, E, K, FF, c ? 0 : -1, tbl, sw ? &sw[0] : NULL);
     concurrent(b); matmul_exp(b, &l->up_exps, g->cur, g->eb, E, K, FF, c ? 1 : -1, tbl, sw ? &sw[1] : NULL);
     concurrent(b); matmul(b, &l->down_shexp, g->sa, g->sh, T, 0, 0, 0);
