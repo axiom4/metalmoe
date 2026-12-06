@@ -85,12 +85,25 @@ failed, to test recovery.
 `/v1/messages/count_tokens`) on 127.0.0.1, so Claude Code can run on the local model:
 
 ```sh
-./build/qwen4_server models/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf models/mtp-Qwen4-35B-A3B-Q8_0.gguf -c 65536 \
-    -s ~/.cache/qwen4 -k "$QWEN4_KEY"
+QWEN4_EXPERT_CACHE_GB=8 ./build/qwen4_server models/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf \
+    models/mtp-Qwen4-35B-A3B-Q8_0.gguf -c 131072 -s ~/.cache/qwen4 -k "$QWEN4_KEY"
 
 ANTHROPIC_BASE_URL=http://127.0.0.1:8090 ANTHROPIC_AUTH_TOKEN="$QWEN4_KEY" ANTHROPIC_MODEL=qwen4 \
-ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen4 CLAUDE_CODE_MAX_CONTEXT_TOKENS=65536 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 claude
+ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen4 CLAUDE_CODE_MAX_CONTEXT_TOKENS=131072 CLAUDE_CODE_MAX_OUTPUT_TOKENS=16000 \
+API_TIMEOUT_MS=1800000 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 claude
 ```
+
+Recommended settings, on a 36 GB machine:
+
+- `QWEN4_EXPERT_CACHE_GB=8`: the experts live in an 8 GB pool (see [Expert cache](#expert-cache)) instead of the
+  whole mapped file. Measured: swap in use fell from 15.1 GB to 2.5 GB. With a full swap a turn takes minutes and
+  Claude Code reports `API Error: The operation timed out`.
+- `-c 131072` with `CLAUDE_CODE_MAX_CONTEXT_TOKENS=131072`: Claude Code compacts at about the window minus its
+  output reserve minus 13k, and its system prompt and tools take about 21k. At 65536 it compacts near 33k, so
+  after a few files. The K/V for 131072 positions is about 3.5 GB.
+- `CLAUDE_CODE_MAX_OUTPUT_TOKENS=16000`: a smaller output reserve, so compaction starts later. A large `Write`
+  still fits; a tool call cut short by `max_tokens` or the context is dropped, not sent without its parameters.
+- `API_TIMEOUT_MS=1800000`: a first prompt or a long prefill can take minutes when the machine pages.
 
 | option | default | |
 |---|---|---|
