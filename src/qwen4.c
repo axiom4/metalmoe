@@ -115,6 +115,68 @@ static void check_hparams(qwen4 *m) {
     need(m->ple_head_dim > 0 && m->ple_head_dim % 32 == 0, "ple head dim");
 }
 
+// QWEN4_ABLATE=edit.safetensors: a directional-ablation edit, W' = W - s B Bᵀ W on the hidden (output) dimension of a
+// layer's residual writers (attention output, routed and shared expert down projections), as OpenUncensored publishes
+// it. Applied to the block outputs instead, y -= s B (Bᵀ y): the same result, since the writers of a layer must share
+// B and s and their outputs are summed linearly. Keys: model.language_model.layers.<il>.<writer>.B (F32 [E, k]) and .s.
+static const uint8_t *st_find(const char *h, const uint8_t *d, uint64_t dn, int il, const char *w, const char *suf,
+                              uint64_t *nb) {
+    char key[192]; snprintf(key, sizeof key, "\"model.language_model.layers.%d.%s.%s\"", il, w, suf);
+    const char *k = strstr(h, key), *end, *o, *t;
+    if (!k) return NULL;
+    end = strchr(k, '}'); o = strstr(k, "\"data_offsets\""); t = strstr(k, "\"dtype\"");
+    char dt[8] = ""; unsigned long long a = 0, b = 0;
+    need(end && o && t && o < end && t < end && sscanf(t + 7, " : \"%7[^\"]\"", dt) == 1 && !strcmp(dt, "F32") &&
+         sscanf(o + 14, " : [ %llu , %llu ]", &a, &b) == 2 && a <= b && b <= dn, "QWEN4_ABLATE: tensor entry");
+    *nb = b - a;
+    return d + a;
+}
+static void load_ablate(qwen4 *m) {
+    const char *path = getenv("QWEN4_ABLATE");
+    if (!path || !*path) return;
+    FILE *f = fopen(path, "rb");
+    if (!f) { perror(path); exit(1); }
+    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+    uint8_t *buf = malloc(n > 0 ? n : 1);
+    need(n >= 8 && buf && fread(buf, 1, n, f) == (size_t)n, "QWEN4_ABLATE: read");
+    fclose(f);
+    uint64_t hn; memcpy(&hn, buf, 8);
+    need(hn <= (uint64_t)n - 8, "QWEN4_ABLATE: header size");
+    char *h = strndup((const char *)buf + 8, hn);
+    const uint8_t *d = buf + 8 + hn; uint64_t dn = n - 8 - hn, E = m->n_embd;
+    static const char *wr[] = { "linear_attn.out_proj.weight", "self_attn.o_proj.weight", "mlp.experts.down_proj",
+                                "mlp.shared_expert.down_proj.weight" };
+    int found = 0, total = 0;
+    for (const char *p = h; (p = strstr(p, "\"data_offsets\"")); p++) total++;
+    for (int il = 0; il < m->n_layer; il++)
+        for (int w = 0; w < 4; w++) {
+            uint64_t nb, ns; float s;
+            const uint8_t *B = st_find(h, d, dn, il, wr[w], "B", &nb), *sp = st_find(h, d, dn, il, wr[w], "s", &ns);
+            if (!B && !sp) continue;
+            need(B && sp && ns == 4 && nb % (4 * E) == 0 && nb / (4 * E) >= 1 && nb / (4 * E) <= 8, "QWEN4_ABLATE: B [E, k<=8], s [1]");
+            memcpy(&s, sp, 4);
+            found += 2;
+            if (!m->abl[il]) {
+                need(!m->abl_k || (uint64_t)m->abl_k == nb / (4 * E), "QWEN4_ABLATE: one rank k for every layer");
+                m->abl_k = nb / (4 * E); m->abl_s[il] = s;
+                m->abl[il] = falloc(nb / 4); memcpy(m->abl[il], B, nb);
+            } else need(nb == 4 * E * m->abl_k && !memcmp(m->abl[il], B, nb) && s == m->abl_s[il],
+                        "QWEN4_ABLATE: the writers of a layer have different edits");
+        }
+    // a layer with only some of its writers edited, or an edit of another tensor, is not this transform
+    for (int il = 0; il < m->n_layer; il++) if (m->abl[il]) {
+        int c = 0; uint64_t nb;
+        for (int w = 0; w < 4; w++) c += st_find(h, d, dn, il, wr[w], "B", &nb) != NULL;
+        need(c == 3, "QWEN4_ABLATE: a layer must edit its attention output and both expert down projections");
+    }
+    need(found > 0 && found == total, "QWEN4_ABLATE: edits of tensors other than the residual writers");
+    m->abl_key = 1469598103934665603ull;
+    for (long i = 0; i < n; i++) m->abl_key = (m->abl_key ^ buf[i]) * 1099511628211ull;
+    fprintf(stderr, "QWEN4_ABLATE: %d tensors edited, rank %d\n", found / 2, m->abl_k);
+    free(h); free(buf);
+}
+uint64_t qwen4_weights_key(const qwen4 *m) { return m->abl_key; }
+
 qwen4 *qwen4_load(const char *path, int n_ctx) {
     qwen4 *m = calloc(1, sizeof *m);
     if (gguf_open(&m->shard[0], path)) { fprintf(stderr, "cannot open %s\n", path); return NULL; }
@@ -189,6 +251,7 @@ qwen4 *qwen4_load(const char *path, int n_ctx) {
              m->ple_vsz[h] <= (uint64_t)m->ple_table.ne1 - m->ple_off[h], "ple head offsets / vocab sizes");
 
     for (int il = 0; il < m->n_layer; il++) load_layer(m, il);
+    load_ablate(m);
 
     m->n_ctx = n_ctx;
     m->tokens = calloc(n_ctx, sizeof(int32_t));
@@ -557,6 +620,15 @@ static void moe(qwen4 *m, int il, const float *x, float *out) {
     free(lg); free(eo);
 }
 
+// QWEN4_ABLATE: y -= s B (Bᵀ y)
+static void ablate(const qwen4 *m, int il, float *y) {
+    const float *B = m->abl[il]; int E = m->n_embd, k = m->abl_k;
+    if (!B) return;
+    float c[8] = {0};
+    for (int i = 0; i < E; i++) for (int j = 0; j < k; j++) c[j] += B[i * k + j] * y[i];
+    for (int i = 0; i < E; i++) for (int j = 0; j < k; j++) y[i] -= m->abl_s[il] * c[j] * B[i * k + j];
+}
+
 // ---------------------------------------------------------------- forward
 float *qwen4_step(qwen4 *m, int32_t token) {
     if (m->n_past >= m->n_ctx || token < 0 || token >= m->n_vocab) return NULL;
@@ -572,9 +644,11 @@ float *qwen4_step(qwen4 *m, int32_t token) {
         if (l->ple) ple(m, l, res);
         hc_mix(m, res, &l->hc_attn_norm, &l->hc_attn_down_inject, &l->hc_attn_up, cur, inject);
         if (l->recurrent) linear_attn(m, il, cur, blk); else full_attn(m, il, cur, blk);
+        ablate(m, il, blk);
         hc_combine(m, res, blk, inject);
         hc_mix(m, res, &l->hc_ffn_norm, &l->hc_ffn_down_inject, &l->hc_ffn_up, cur, inject);
         moe(m, il, cur, blk);
+        ablate(m, il, blk);
         hc_combine(m, res, blk, inject);
     }
     hc_mix(m, res, &m->out_hc_norm, &m->out_hc_down, &m->out_hc_up, cur, NULL);

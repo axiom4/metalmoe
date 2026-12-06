@@ -10,7 +10,7 @@ extern int att_split_keys, att_split_max;   // about this many keys per split, a
 
 // Kernels with a single pipeline. The matmul kernels come in one pipeline per weight type (arrays in gpu).
 #define PIPELINES(X) \
-    X(pack_half) X(hc_norm) X(hc_lo) X(hc_out) X(hc_combine) \
+    X(pack_half) X(hc_norm) X(hc_lo) X(hc_out) X(hc_combine) X(ablate) \
     X(ssm_conv) X(l2_heads) X(delta_rule) X(gdn_prep) X(gdn_chunk) X(gdn_norm) \
     X(attn_prep) X(attn) X(attn_merge) X(fa) X(fa_sparse) X(idx_prep) X(idx_pool) X(idx_select) \
     X(router_topk) X(moe_lists) X(moe_offs) X(swiglu) X(moe_sum) X(ple_gate) X(ple_conv) \
@@ -21,7 +21,7 @@ enum { WT_Q8_0, WT_Q4_K, WT_BF16, WT_F32, WT_Q3_K, WT_Q5_K, WT_Q6_K, WT_Q2_K, WT
 typedef id<MTLComputePipelineState> kpipe;
 typedef struct { id<MTLBuffer> buf; const uint8_t *base; size_t len; } wchunk;   // no-copy window of the GGUF mmap
 // offsets (floats) of one layer's small f32 weights in S
-typedef struct { uint32_t hc_attn_norm, hc_ffn_norm, conv, dtb, a, ssm_norm, qn, kn, iqn, ikn, ple_wk, ple_wq, ple_wc, ple_conv; } soffs;
+typedef struct { uint32_t hc_attn_norm, hc_ffn_norm, conv, dtb, a, ssm_norm, qn, kn, iqn, ikn, ple_wk, ple_wq, ple_wc, ple_conv, abl; } soffs;
 
 typedef struct {
     id<MTLDevice> dev; id<MTLCommandQueue> cq;

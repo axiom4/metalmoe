@@ -144,6 +144,7 @@ static void load_small_weights(gpu *g, qwen4 *m) {
             so->ple_wk = region(&top, HD); so->ple_wq = region(&top, HD); so->ple_wc = region(&top, HD);
             so->ple_conv = region(&top, m->ple_conv_k * HD);
         }
+        if (m->abl[il]) so->abl = region(&top, (size_t)m->n_embd * m->abl_k);
     }
     g->s_out_norm = region(&top, HD);
     if (m->has_mtp) { g->s_enorm = region(&top, m->n_embd); g->s_hnorm = region(&top, HD); g->s_head_norm = region(&top, HD); }
@@ -162,6 +163,7 @@ static void load_small_weights(gpu *g, qwen4 *m) {
             FILL(so->ple_wk, l->ple_norm_key, HD); FILL(so->ple_wq, l->ple_norm_query, HD);
             FILL(so->ple_wc, l->ple_norm_conv, HD); FILL(so->ple_conv, l->ple_conv1d, m->ple_conv_k * HD);
         }
+        if (m->abl[il]) memcpy(S + so->abl, m->abl[il], (size_t)m->n_embd * m->abl_k * sizeof(float));
     }
     FILL(g->s_out_norm, m->out_hc_norm, HD);
     if (m->has_mtp) { FILL(g->s_enorm, m->mtp_enorm, m->n_embd); FILL(g->s_hnorm, m->mtp_hnorm, HD); FILL(g->s_head_norm, m->mtp_head_norm, HD); }

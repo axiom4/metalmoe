@@ -1432,7 +1432,7 @@ int main(int argc, char **argv) {
     if (g_mmproj && !g_nw && !(g_vis = vision_load(g_mmproj))) { fprintf(stderr, "cannot load %s\n", g_mmproj); return 1; }
     struct stat st;   // disk snapshots belong to this model file
     if (g_snapdir && (stat(path, &st) || (mkdir(g_snapdir, 0700) && errno != EEXIST))) { perror(g_snapdir); return 1; }
-    if (g_snapdir) { uint64_t k[3] = { (uint64_t)st.st_size, (uint64_t)st.st_mtime, (uint64_t)!!mtp }; g_model_key = fnv(k, sizeof k); }
+    if (g_snapdir) { uint64_t k[4] = { (uint64_t)st.st_size, (uint64_t)st.st_mtime, (uint64_t)!!mtp, qwen4_weights_key(M) }; g_model_key = fnv(k, sizeof k); }
     signal(SIGPIPE, SIG_IGN);
     int s = socket(AF_INET, SOCK_STREAM, 0), one = 1;
     struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };

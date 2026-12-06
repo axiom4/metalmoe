@@ -198,6 +198,15 @@ static void hc_combine(pass *b) {
     grid(b, b->g->hc_combine, b->T * h.E * h.H);
 }
 
+// QWEN4_ABLATE: blk[t] -= s B (Bᵀ blk[t]) after the layer's attention and MoE blocks
+static void ablate(pass *b, int il) {
+    gpu *g = b->g; qwen4 *m = b->m;
+    if (!m->abl[il]) return;
+    HC h = hc_params(b); h.abl_off = g->so[il].abl; h.abl_k = m->abl_k; h.abl_s = m->abl_s[il];
+    bind(b, 0, g->act); bind(b, 1, g->S); ARGS(b, 2, h);
+    run(b, g->ablate, b->T, 256);
+}
+
 // ---------------------------------------------------------------- layer parts
 // per-layer embeddings: project the block's PLE rows, gate them against each residual stream, dilated conv into res
 static void encode_ple(pass *b, int il) {
@@ -504,9 +513,11 @@ static id<MTLCommandBuffer> encode_block_open(qwen4 *m, pass *bp, int slot, int 
         hc_mix(&b, so->hc_attn_norm, &l->hc_attn_down_inject, &l->hc_attn_up, il > 0 && !l->ple);
         stage(&b, 1, "hc");
         if (l->recurrent) encode_deltanet(&b, il); else encode_attention(&b, il);
+        ablate(&b, il);
         hc_mix(&b, so->hc_ffn_norm, &l->hc_ffn_down_inject, &l->hc_ffn_up, 1);
         stage(&b, 1, "hc");
         encode_moe(&b, il);
+        ablate(&b, il);
         stage(&b, 9, "shexp_sum");
     }
     hc_mix(&b, g->s_out_norm, &m->out_hc_down, &m->out_hc_up, 1);

@@ -38,6 +38,8 @@ struct qwen4 {
     layer L[MAX_LAYERS];
     int has_mtp;   // qwen4_load_mtp: the nextn layer is L[n_layer]
     W mtp_eh, mtp_enorm, mtp_hnorm, mtp_head_norm, mtp_head_down, mtp_head_up;
+    // QWEN4_ABLATE: per layer the basis B [n_embd][abl_k] and strength of a directional-ablation edit (NULL: none)
+    float *abl[MAX_LAYERS], abl_s[MAX_LAYERS]; int abl_k; uint64_t abl_key;
     // state
     int n_past;
     int32_t *tokens;                  // history, for the PLE n-gram hash

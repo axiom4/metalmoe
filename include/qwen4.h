@@ -14,6 +14,7 @@ int qwen4_n_vocab(const qwen4 *m);
 // Run one token at position m->n_past (appended), return pointer to logits [n_vocab] (valid until next call).
 float *qwen4_step(qwen4 *m, int32_t token);
 int qwen4_n_past(const qwen4 *m);
+uint64_t qwen4_weights_key(const qwen4 *m);   // 0, or a hash of the QWEN4_ABLATE edit: changes the outputs
 void qwen4_reset(qwen4 *m);
 
 // Optional multi-token prediction layer (the MTP GGUF), before qwen4_gpu_init. 0 on success.

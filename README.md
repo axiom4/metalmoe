@@ -359,6 +359,27 @@ not make decode faster: the extra 10.6 GB compete for RAM and decode loses the p
 with free memory. `QWEN4_SHADOW=self` uses the model's own experts as the shadow; `ecache_test` then requires
 identical logits. The first decode reads the touched parts of the shadow file from disk.
 
+## Uncensored edit
+
+[OpenUncensored/Qwen4-35B-A3B-Uncensored](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored) removes
+refusals by directional ablation: on layers 8 to 33, each residual writer (DeltaNet `ssm_out` or attention
+`attn_output`, routed and shared expert `down`) becomes `W' = W - s B Bᵀ W`, with one rank-2 basis `B` and `s = 1.5`
+per layer. Its `edit.safetensors` (1.3 MB) holds `B` and `s`. `QWEN4_ABLATE=edit.safetensors` applies the edit to
+the block outputs, `y -= s B (Bᵀ y)` after the attention and the MoE of those layers. That equals the edited weights,
+because a layer's writers share `B` and `s` and their outputs are summed linearly. The Q4_K_M model, the shadow
+experts and the MTP file stay as they are; no 70 GB conversion.
+
+```sh
+curl -L -o models/uncensored-edit.safetensors \
+  https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored/resolve/main/edit.safetensors
+QWEN4_ABLATE=models/uncensored-edit.safetensors QWEN4_EXPERT_CACHE_GB=8 ./build/qwen4_server …
+```
+
+The loader refuses a file that edits other tensors, only some writers of a layer, or a layer's writers differently.
+Measured: `gpu_test` with the edit matches the CPU path (corr 1.000000); `ppl` 1.8447 against 1.8385 without it.
+Disk snapshots (`-s`) are keyed by the edit too. The GGUF builds of the same model mix q6_K and q4_K experts (no
+expert cache) and use q5_0, which this engine does not read.
+
 ## Speculative decoding with MTP
 
 The MTP layer is one extra transformer layer (attention + MoE) with its own caches. From the target's residual streams
@@ -448,6 +469,7 @@ Environment variables:
 | `SPEC_TEMP=t` | `spec_test` samples at temperature t (seed 1, min-p 0.05) on both paths; `SPEC_TOPK` (20) and `SPEC_TOPP` (0.95) set top-k and top-p |
 | `QWEN4_EXPERT_CACHE_GB=n` | keep the routed experts in an n GB cache instead of wiring all 18.1 GB (see Expert cache); needs gate, up and down of the same size (not Q5_K_M's q6_K down) |
 | `QWEN4_SHADOW=file` | with the cache: run cache misses on a low-bit copy of the experts instead of waiting for the disk (see Shadow experts); `self` for the test |
+| `QWEN4_ABLATE=file` | apply a directional-ablation edit (`edit.safetensors`) to the block outputs (see Uncensored edit) |
 | `QWEN4_KV=q8` | K/V cache in q8_0 instead of half (disk snapshots of the other format are refused) |
 | `QWEN4_NO_NGRAM=1` | speculative steps use only the MTP draft |
 

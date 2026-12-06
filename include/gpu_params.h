@@ -36,7 +36,8 @@ typedef struct { uint32_t n_in, rows, x_off, x_stride, use_list, prow_off, x_div
 
 // hyper-connections: E embedding, H streams, LR low-rank width, n_lo rows of the down projection
 // g_off: stream norm weights; comb: hc_norm first applies the previous block's hc_combine
-typedef struct { uint32_t E, H, LR, n_lo, T, xn_off, lo_off, gate_off, inj_off, out_off, res_off, blk_off, g_off, comb; float eps; } HC;
+// abl_off / abl_k / abl_s: QWEN4_ABLATE basis B [E][abl_k] in S and its strength (ablate)
+typedef struct { uint32_t E, H, LR, n_lo, T, xn_off, lo_off, gate_off, inj_off, out_off, res_off, blk_off, g_off, comb, abl_off, abl_k; float eps, abl_s; } HC;
 
 // Gated DeltaNet. C conv channels, K conv width, QZ qkvz row width, Dk head dim, HK key heads, HV value heads.
 // w_s, u_s, aq_s, g_s: chunked-path scratch W, U [HV][T][Dk], Aqk [HV][T][64], log-decay prefix [HV][T].
