@@ -31,6 +31,9 @@ void qwen4_gpu_reset(qwen4 *m);
 // (t, t + y, t + x); the text after it continues from t + max(nx, ny). Bound in order, one per run of image_pad.
 // 0, or -1 if this model has no <|image_pad|> token.
 int qwen4_add_image(qwen4 *m, float *embd, int nx, int ny);
+// Drop the images added but not evaluated yet: a request that stopped before its image cells must not hand them to
+// the next one.
+void qwen4_clear_images(qwen4 *m);
 // Test hook: the next GPU command buffer counts as failed (eval and spec_next recover by replaying the history).
 void qwen4_gpu_fail_next(void);
 // Router record of the last evaluation of position pos, CPU or GPU path: the smallest margin p_K - p_{K+1} over the

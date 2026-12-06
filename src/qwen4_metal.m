@@ -407,6 +407,12 @@ int qwen4_add_image(qwen4 *m, float *embd, int nx, int ny) {
     m->img[m->n_img++] = (struct qimage){ .embd = embd, .n = nx * ny, .nx = nx, .pos = -1 };
     return 0;
 }
+void qwen4_clear_images(qwen4 *m) {
+    int k = 0;
+    for (int i = 0; i < m->n_img; i++)
+        if (m->img[i].pos < 0) free(m->img[i].embd); else m->img[k++] = m->img[i];
+    m->n_img = k;
+}
 // images evaluated at cells >= n: the caller is about to overwrite them
 static void drop_images(qwen4 *m, int n) {
     int k = 0;

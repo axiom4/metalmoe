@@ -1,6 +1,7 @@
 // Image input against llama.cpp mtmd: the image embeddings (vision_encode vs mtmd_encode_chunk on the same decoded
 // pixels) and the language model's logits after a prompt holding the image (M-RoPE positions, image rows in place of
-// token embeddings). llama.cpp runs first and is freed: both models at once exhaust 36 GB.
+// token embeddings). llama.cpp runs first and is freed: both models at once exhaust 36 GB. Then an image left queued by
+// an interrupted request, cleared with qwen4_clear_images: the run after it must give the same logits.
 // usage: vision_test model-00001.gguf mmproj.gguf image ["prompt with <__media__>"]
 #include "qwen4.h"
 #include "vision.h"
@@ -105,15 +106,26 @@ int main(int argc, char **argv) {
     qwen4 *m = qwen4_load(argv[1], 4096);
     // REF_EMB: the language model on llama.cpp's image rows, to separate the encoder from the M-RoPE path
     if (getenv("REF_EMB")) { memcpy(emb, ref_e, (size_t)n_img * E * sizeof(float)); printf("language model on llama.cpp's image rows\n"); }
+    size_t eb = (size_t)n_img * E * sizeof(float);
+    float *emb2 = malloc(eb), *junk = calloc(1, eb);
+    memcpy(emb2, emb, eb);
     if (!m || qwen4_gpu_init(m) || qwen4_add_image(m, emb, nx, ny)) return 1;
     float *a = qwen4_eval_gpu(m, toks, n);
     if (!a) return 1;
+    float *first = malloc(nv * sizeof(float));
+    memcpy(first, a, nv * sizeof(float));
+    qwen4_gpu_reset(m);
+    if (qwen4_add_image(m, junk, nx, ny)) return 1;   // queued, never evaluated: the request stopped
+    qwen4_clear_images(m);
+    if (qwen4_add_image(m, emb2, nx, ny) || !(a = qwen4_eval_gpu(m, toks, n))) return 1;
+    int same = !memcmp(a, first, nv * sizeof(float));
+    printf("after a cleared stale image: logits %s\n", same ? "identical" : "DIFFER");
     double cl = corr(a, ref, nv, &dmax);
     int ia = argmax(a, nv), ib = argmax(ref, nv);
     printf("%d tokens (%d image) | logits corr %.6f maxdiff %.3f | top ours %d llama %d\n", n, n_img, cl, dmax, ia, ib);
     // tolerances: the encoder runs f32 here, bf16-ish on llama's Metal; the last logits of a text-only prompt of 405
     // tokens already correlate only 0.96 between the two engines (prefill blocks, router near ties of the Q4 model)
-    int ok = ce > 0.999 && worst > 0.97 && cl > 0.95 && (ia == ib || fabs(ref[ia] - ref[ib]) < 0.5);
+    int ok = same && ce > 0.999 && worst > 0.97 && cl > 0.95 && (ia == ib || fabs(ref[ia] - ref[ib]) < 0.5);
     printf("%s\n", ok ? "OK" : "FAIL");
     return !ok;
 }

@@ -924,6 +924,7 @@ static void messages(int fd, const jv *req) {
     t_snap = 0;
     int reuse = plan(r.tok, n);
     et = eng_tokens(&r);
+    qwen4_clear_images(M);   // left by a request that ended before its image cells
     for (int i = 0; i < r.nim; i++) {   // the images not in the reused prefix, encoded in order (qwen4_add_image binds them so)
         rimg *im = &r.im[i];
         if (im->at < reuse) continue;

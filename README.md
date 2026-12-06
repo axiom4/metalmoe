@@ -3,7 +3,7 @@
 A from-scratch inference engine for **Qwen4-35B-A3B** (GGUF architecture `qwen4exp`) in C and Metal, for Apple Silicon.
 It has two forward passes. A plain C one, token by token, is the reference. A Metal one does blocked prefill, decode
 and speculative decoding (greedy or sampled) with the model's multi-token-prediction (MTP) layer and n-gram drafts
-from the context. Weights in q3_K, q4_K, q5_K, q6_K, q8_0, iq4_nl, bf16 or f32; K/V cache in half or q8_0. llama.cpp is not
+from the context. Weights in q2_K, q3_K, q4_K, q5_K, q6_K, q8_0, iq4_nl, bf16 or f32; K/V cache in half or q8_0. llama.cpp is not
 used by the engine: the tests use it only as an oracle.
 
 Measured on an M5 Max (32-core GPU, 36 GB), Q4_K_M weights:
