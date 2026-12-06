@@ -100,7 +100,7 @@ ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen4 CLAUDE_CODE_MAX_CONTEXT_TOKENS=65536 CLAUDE_
 | `-e effort` | high | `off`, `low`, `high` or `xhigh`: the model reasons first, streamed as thinking blocks, when the request asks for thinking, or says nothing and offers tools with a model name other than a haiku (Claude Code's agent turns, not its titles and summaries); `off` never |
 | `-w url` | none | SearXNG instance for the web search server tool (Claude Code's WebSearch); without it the tool is not offered |
 | `-s dir` | none | keeps the system-prompt prefixes on disk (about 0.54 GB each, the 4 most recently used), so a new session after a restart starts after them |
-| `-k key` | none | requests must carry it in `x-api-key` or `Authorization: Bearer` (else 401) |
+| `-k key` | none | requests must carry it in `x-api-key` or `Authorization: Bearer` (else 401), on the workers' ports too. Without a key or with one, requests from web pages (an `Origin` header, or a `Host` other than `127.0.0.1` / `localhost` / `[::1]`) get 403 |
 | `-v mmproj` | none | the image encoder GGUF (`mmproj-Qwen4-35B-A3B-BF16.gguf`, 0.9 GB, from the same repository as the model): `image` blocks with a base64 source, in user messages and tool results (Claude Code's Read of a picture), go to the model; without it they become a placeholder |
 | `-n workers` | 1 | up to 8 engine processes on ports `port + 1 ..`, so subagents and side requests run beside the main conversation; each conversation (system prompt and first message) goes back to the worker holding its prompt cache. Weights are shared (one mmap); each worker adds its own K/V, scratch and cache (lower `-c`) |
 

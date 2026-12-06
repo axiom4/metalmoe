@@ -878,7 +878,7 @@ static const char *g_effort = "high";
 static void reply(int fd, int code, const char *type, const sb *body) {
     sb h = {0};
     sb_printf(&h, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
-              code, code == 200 ? "OK" : code == 404 ? "Not Found" : code == 400 ? "Bad Request" : code == 401 ? "Unauthorized" : "Internal Server Error", type, body->n);
+              code, code == 200 ? "OK" : code == 404 ? "Not Found" : code == 400 ? "Bad Request" : code == 401 ? "Unauthorized" : code == 403 ? "Forbidden" : "Internal Server Error", type, body->n);
     sb_put(&h, body->p ? body->p : "", body->n);
     out_t o = { .fd = fd };
     send_all(&o, h.p, h.n);
@@ -1100,7 +1100,8 @@ static pthread_cond_t g_wcv = PTHREAD_COND_INITIALIZER;
 
 static uint64_t conv_key(const jv *req) {
     sb s = {0}; const jv *ms = jget(req, "messages");
-    jw(&s, jget(req, "system"));
+    const jv *sys = jget(req, "system");
+    if (sys) jw(&s, sys);
     if (ms && ms->t == J_ARR && ms->n) jw(&s, &ms->a[0]);
     uint64_t k = fnv(s.p, s.n); free(s.p);
     return k;
@@ -1145,6 +1146,18 @@ static void proxy(int fd, const sb *h, size_t hl, const sb *body, uint64_t key) 
     pthread_mutex_unlock(&g_wmu);
 }
 
+// a Host header value naming this machine (port not checked: workers get the front's headers). Anything else is
+// a page whose own domain resolves to 127.0.0.1 (DNS rebinding).
+static int local_host(const char *v) {
+    while (*v == ' ') v++;
+    static const char *ok[] = { "127.0.0.1", "localhost", "[::1]" };
+    for (int i = 0; i < 3; i++) {
+        size_t n = strlen(ok[i]);
+        if (!strncasecmp(v, ok[i], n) && (v[n] == ':' || v[n] == '\r' || v[n] == ' ' || !v[n])) return 1;
+    }
+    return 0;
+}
+
 static void handle(int fd) {
     sb h = {0}, body = {0};
     char buf[65536], method[16] = "", path[1024] = "";
@@ -1157,10 +1170,13 @@ static void handle(int fd) {
     size_t hl = end - h.p + 4;
     long cl = 0;
     int authed = !g_key;   // x-api-key (ANTHROPIC_API_KEY) or Authorization: Bearer (ANTHROPIC_AUTH_TOKEN)
+    int foreign = 0;       // a browser page (it sends Origin, even with no-cors) or a non-local Host
     sscanf(h.p, "%15s %1023s", method, path);
     for (const char *l = strstr(h.p, "\r\n"); l && l < end; l = strstr(l + 2, "\r\n")) {
         const char *v = NULL, *e = strstr(l + 2, "\r\n");
         if (!strncasecmp(l + 2, "content-length:", 15)) cl = strtol(l + 17, NULL, 10);
+        else if (!strncasecmp(l + 2, "origin:", 7)) foreign = 1;
+        else if (!strncasecmp(l + 2, "host:", 5)) foreign |= !local_host(l + 7);
         else if (!strncasecmp(l + 2, "x-api-key:", 10)) v = l + 12;
         else if (!strncasecmp(l + 2, "authorization:", 14)) { v = l + 16; while (*v == ' ') v++; if (!strncasecmp(v, "bearer ", 7)) v += 7; else v = NULL; }
         if (v && g_key) {
@@ -1181,6 +1197,7 @@ static void handle(int fd) {
     char *q = strchr(path, '?');
     if (q) *q = 0;
     fprintf(stderr, "%s %s\n", method, path);
+    if (foreign) { reply_error(fd, 403, "permission_error", "requests from web pages are refused"); goto out; }
     if (!authed) { reply_error(fd, 401, "authentication_error", "invalid x-api-key"); goto out; }
     if (strcmp(method, "POST")) { sb ok = {0}; sb_puts(&ok, "{}"); reply(fd, 200, "application/json", &ok); free(ok.p); goto out; }
     int msg = !strcmp(path, "/v1/messages"), cnt = !strcmp(path, "/v1/messages/count_tokens");
@@ -1288,6 +1305,10 @@ static int selftest(void) {
          !in_domain("https://notsearxng.org/", "searxng.org") && !in_domain("https://searxng.org.evil.com/", "searxng.org");
     printf("domain filter: %s\n", ok ? "ok" : "WRONG");
     bad |= !ok;
+    ok = local_host(" 127.0.0.1:8090\r\n") && local_host("localhost\r\n") && local_host("[::1]:8091") &&
+         !local_host("evil.com:8090") && !local_host("localhost.evil.com") && !local_host("127.0.0.10:8090");
+    printf("local host: %s\n", ok ? "ok" : "WRONG");
+    bad |= !ok;
     // effort: asked, disabled, an agent turn, a side request without tools, the small fast model
     static const char *er[5] = { "{\"thinking\": {\"type\": \"adaptive\"}, \"model\": \"claude-haiku\"}",
         "{\"thinking\": {\"type\": \"disabled\"}, \"tools\": []}", "{\"model\": \"claude-opus\", \"tools\": []}",
@@ -1326,7 +1347,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (g_nw == 1) g_nw = 0;
-    if (g_nw) {   // workers: this program again on port + 1 + i, without -n and -k; each exits when this one does (EOF on fd 0)
+    if (g_nw) {   // workers: this program again on port + 1 + i, without -n, with -k; each exits when this one does (EOF on fd 0)
         for (int i = 0; i < g_nw; i++) {
             int pp[2]; char pt[16];
             if (pipe(pp) || fcntl(pp[1], F_SETFD, FD_CLOEXEC)) { perror("pipe"); return 1; }   // later workers must not hold it
@@ -1338,7 +1359,7 @@ int main(int argc, char **argv) {
                 dup2(pp[0], 0); close(pp[0]); close(pp[1]);
                 char *av[64]; int n = 0;
                 for (int j = 0; j < argc && n < 58; j++) {
-                    if ((!strcmp(argv[j], "-n") || !strcmp(argv[j], "-k") || !strcmp(argv[j], "-p")) && j + 1 < argc) { j++; continue; }
+                    if ((!strcmp(argv[j], "-n") || !strcmp(argv[j], "-p")) && j + 1 < argc) { j++; continue; }
                     av[n++] = argv[j];
                 }
                 av[n++] = "-p"; av[n++] = pt; av[n++] = "--worker"; av[n] = NULL;
@@ -1370,6 +1391,8 @@ int main(int argc, char **argv) {
     for (;;) {
         int c = accept(s, NULL, NULL);
         if (c < 0) continue;
+        struct timeval to = { 60, 0 };   // a client that connects and sends nothing must not hold the server
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &to, sizeof to);
         if (!g_nw) { handle(c); close(c); continue; }
         pthread_t th;   // with workers, each connection on its own thread
         if (pthread_create(&th, NULL, conn_thread, (void *)(intptr_t)c)) { close(c); continue; }
