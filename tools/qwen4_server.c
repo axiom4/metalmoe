@@ -29,6 +29,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1093,8 +1094,31 @@ static void count_tokens(int fd, const jv *req) {
 // idle one used least recently; all busy, it waits. The weights are one mmap'd file, shared by the processes' page
 // cache; each worker has its own K/V, scratch and prompt cache. The GPU interleaves their command buffers.
 enum { MAX_WORKERS = 8 };
-static struct { int port, busy; uint64_t key; double last; } g_w[MAX_WORKERS];
-static int g_nw;
+static struct { int port, busy; uint64_t key; double last; pid_t pid; } g_w[MAX_WORKERS];
+static int g_nw, g_argc;
+static char **g_argv;
+
+// worker i: this program again on its port, without -n, with -k; it exits when this one does (EOF on its fd 0)
+static int spawn_worker(int i) {
+    int pp[2]; char pt[16]; char *av[64]; int n = 0;
+    if (pipe(pp) || fcntl(pp[1], F_SETFD, FD_CLOEXEC)) { perror("pipe"); return -1; }   // later workers must not hold it
+    snprintf(pt, sizeof pt, "%d", g_w[i].port);
+    for (int j = 0; j < g_argc && n < 58; j++) {
+        if ((!strcmp(g_argv[j], "-n") || !strcmp(g_argv[j], "-p")) && j + 1 < g_argc) { j++; continue; }
+        av[n++] = g_argv[j];
+    }
+    av[n++] = "-p"; av[n++] = pt; av[n++] = "--worker"; av[n] = NULL;
+    pid_t pid = fork();
+    if (pid < 0) { perror("fork"); close(pp[0]); close(pp[1]); return -1; }
+    if (pid == 0) {
+        dup2(pp[0], 0); close(pp[0]); close(pp[1]);
+        execv(g_argv[0], av);
+        perror("execv"); _exit(1);
+    }
+    close(pp[0]);   // the write end stays open, unused, until this process exits
+    g_w[i].pid = pid;
+    return 0;
+}
 static pthread_mutex_t g_wmu = PTHREAD_MUTEX_INITIALIZER, g_tmu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_wcv = PTHREAD_COND_INITIALIZER;
 
@@ -1122,13 +1146,22 @@ static int pick_worker(uint64_t key) {
     return w;
 }
 
-// the request as received to worker w, its reply back as it streams; a worker still loading is retried for 10 minutes
+// the request as received to worker w, its reply back as it streams; a worker still loading is retried for 10 minutes,
+// one that has exited is started again first (once per request: one that dies while loading is not retried forever)
 static void proxy(int fd, const sb *h, size_t hl, const sb *body, uint64_t key) {
-    int w = pick_worker(key), s = -1;
+    int w = pick_worker(key), s = -1, restarted = 0;
     struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(g_w[w].port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
     for (int t = 0; t < 600 && s < 0; t++) {
         s = socket(AF_INET, SOCK_STREAM, 0);
-        if (s >= 0 && connect(s, (struct sockaddr *)&a, sizeof a)) { close(s); s = -1; sleep(1); }
+        if (s >= 0 && !connect(s, (struct sockaddr *)&a, sizeof a)) break;
+        if (s >= 0) close(s);
+        s = -1;
+        if (!restarted && waitpid(g_w[w].pid, NULL, WNOHANG) == g_w[w].pid) {
+            fprintf(stderr, "worker %d exited: starting it again\n", w);
+            restarted = 1; t = 0;
+            if (spawn_worker(w)) break;
+        }
+        sleep(1);
     }
     if (s < 0) reply_error(fd, 500, "api_error", "worker not reachable");
     else {
@@ -1158,6 +1191,28 @@ static int local_host(const char *v) {
     return 0;
 }
 
+// The header lines after the request line, up to end (the blank line): Content-Length; authed: no key is set, or
+// x-api-key (ANTHROPIC_API_KEY) / Authorization: Bearer (ANTHROPIC_AUTH_TOKEN) carries it; foreign: a browser page
+// (it sends Origin, even with no-cors) or a non-local Host.
+static void parse_headers(const char *h, const char *end, long *cl, int *authed, int *foreign) {
+    *authed = !g_key; *foreign = 0;
+    for (const char *l = strstr(h, "\r\n"); l && l < end; l = strstr(l + 2, "\r\n")) {
+        const char *v = NULL, *e = strstr(l + 2, "\r\n");
+        if (!strncasecmp(l + 2, "content-length:", 15)) *cl = strtol(l + 17, NULL, 10);
+        else if (!strncasecmp(l + 2, "origin:", 7)) *foreign = 1;
+        else if (!strncasecmp(l + 2, "host:", 5)) *foreign |= !local_host(l + 7);
+        else if (!strncasecmp(l + 2, "x-api-key:", 10)) v = l + 12;
+        else if (!strncasecmp(l + 2, "authorization:", 14)) { v = l + 16; while (*v == ' ') v++; if (!strncasecmp(v, "bearer ", 7)) v += 7; else v = NULL; }
+        if (v && g_key) {
+            while (*v == ' ') v++;
+            size_t n = e - v, kn = strlen(g_key);
+            unsigned diff = n != kn;
+            for (size_t i = 0; i < n && i < kn; i++) diff |= (unsigned char)v[i] ^ (unsigned char)g_key[i];
+            *authed |= !diff;
+        }
+    }
+}
+
 static void handle(int fd) {
     sb h = {0}, body = {0};
     char buf[65536], method[16] = "", path[1024] = "";
@@ -1169,24 +1224,9 @@ static void handle(int fd) {
     }
     size_t hl = end - h.p + 4;
     long cl = 0;
-    int authed = !g_key;   // x-api-key (ANTHROPIC_API_KEY) or Authorization: Bearer (ANTHROPIC_AUTH_TOKEN)
-    int foreign = 0;       // a browser page (it sends Origin, even with no-cors) or a non-local Host
+    int authed, foreign;
     sscanf(h.p, "%15s %1023s", method, path);
-    for (const char *l = strstr(h.p, "\r\n"); l && l < end; l = strstr(l + 2, "\r\n")) {
-        const char *v = NULL, *e = strstr(l + 2, "\r\n");
-        if (!strncasecmp(l + 2, "content-length:", 15)) cl = strtol(l + 17, NULL, 10);
-        else if (!strncasecmp(l + 2, "origin:", 7)) foreign = 1;
-        else if (!strncasecmp(l + 2, "host:", 5)) foreign |= !local_host(l + 7);
-        else if (!strncasecmp(l + 2, "x-api-key:", 10)) v = l + 12;
-        else if (!strncasecmp(l + 2, "authorization:", 14)) { v = l + 16; while (*v == ' ') v++; if (!strncasecmp(v, "bearer ", 7)) v += 7; else v = NULL; }
-        if (v && g_key) {
-            while (*v == ' ') v++;
-            size_t n = e - v, kn = strlen(g_key);
-            unsigned diff = n != kn;
-            for (size_t i = 0; i < n && i < kn; i++) diff |= (unsigned char)v[i] ^ (unsigned char)g_key[i];
-            authed |= !diff;
-        }
-    }
+    parse_headers(h.p, end, &cl, &authed, &foreign);
     if (cl < 0 || cl > (256L << 20)) goto out;
     sb_put(&body, h.p + hl, h.n - hl);
     while ((long)body.n < cl) {
@@ -1309,6 +1349,26 @@ static int selftest(void) {
          !local_host("evil.com:8090") && !local_host("localhost.evil.com") && !local_host("127.0.0.10:8090");
     printf("local host: %s\n", ok ? "ok" : "WRONG");
     bad |= !ok;
+    // headers: the key in either header, nothing shorter, longer or unprefixed; browser pages flagged
+    static const char *hv[] = { "x-api-key: sek", "X-Api-Key:sek", "Authorization: Bearer sek", "authorization: bearer  sek",
+        "x-api-key: se", "x-api-key: sekk", "x-api-key: ", "Authorization: sek", "Authorization: Basic sek", "User-Agent: sek",
+        "Origin: https://a.b", "Host: evil.com:8090" };
+    static const int ha[] = { 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0 }, hf[] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1 };
+    const char *key0 = g_key;
+    ok = 1;
+    for (int i = 0; i < 12; i++) {
+        char hb[256]; long cl = -1; int au, fo;
+        snprintf(hb, sizeof hb, "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nContent-Length: 12\r\n%s\r\n\r\n", hv[i]);
+        g_key = "sek";
+        parse_headers(hb, strstr(hb, "\r\n\r\n"), &cl, &au, &fo);
+        if (au != ha[i] || fo != hf[i] || cl != 12) { printf("  headers \"%s\": authed %d foreign %d length %ld\n", hv[i], au, fo, cl); ok = 0; }
+        g_key = NULL;
+        parse_headers(hb, strstr(hb, "\r\n\r\n"), &cl, &au, &fo);
+        ok &= au == 1;   // no key set: all pass the key check
+    }
+    g_key = key0;
+    printf("headers: %s\n", ok ? "ok" : "WRONG");
+    bad |= !ok;
     // effort: asked, disabled, an agent turn, a side request without tools, the small fast model
     static const char *er[5] = { "{\"thinking\": {\"type\": \"adaptive\"}, \"model\": \"claude-haiku\"}",
         "{\"thinking\": {\"type\": \"disabled\"}, \"tools\": []}", "{\"model\": \"claude-opus\", \"tools\": []}",
@@ -1347,27 +1407,10 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (g_nw == 1) g_nw = 0;
-    if (g_nw) {   // workers: this program again on port + 1 + i, without -n, with -k; each exits when this one does (EOF on fd 0)
-        for (int i = 0; i < g_nw; i++) {
-            int pp[2]; char pt[16];
-            if (pipe(pp) || fcntl(pp[1], F_SETFD, FD_CLOEXEC)) { perror("pipe"); return 1; }   // later workers must not hold it
-            g_w[i].port = port + 1 + i;
-            snprintf(pt, sizeof pt, "%d", g_w[i].port);
-            pid_t pid = fork();
-            if (pid < 0) { perror("fork"); return 1; }
-            if (pid == 0) {
-                dup2(pp[0], 0); close(pp[0]); close(pp[1]);
-                char *av[64]; int n = 0;
-                for (int j = 0; j < argc && n < 58; j++) {
-                    if ((!strcmp(argv[j], "-n") || !strcmp(argv[j], "-p")) && j + 1 < argc) { j++; continue; }
-                    av[n++] = argv[j];
-                }
-                av[n++] = "-p"; av[n++] = pt; av[n++] = "--worker"; av[n] = NULL;
-                execv(argv[0], av);
-                perror("execv"); _exit(1);
-            }
-            close(pp[0]);   // the write end stays open, unused, until this process exits
-        }
+    g_argc = argc; g_argv = argv;
+    for (int i = 0; i < g_nw; i++) {
+        g_w[i].port = port + 1 + i;
+        if (spawn_worker(i)) return 1;
     }
     if (worker) {   // the front process is gone: so is this one
         pthread_t th;
