@@ -25,10 +25,24 @@ float *qwen4_step_gpu(qwen4 *m, int32_t token);
 float *qwen4_eval_gpu(qwen4 *m, const int32_t *toks, int n);
 void qwen4_gpu_prof_dump(void);   // per-stage GPU time when QWEN4_PROF=1
 void qwen4_gpu_reset(qwen4 *m);
+// Test hook: the next GPU command buffer counts as failed (eval and spec_next recover by replaying the history).
+void qwen4_gpu_fail_next(void);
+// Router record of the last evaluation of position pos, CPU or GPU path: the smallest margin p_K - p_{K+1} over the
+// layers and, in route if not NULL, a signature of the experts chosen at every layer. Two paths whose signatures
+// differ where the margin is below QWEN4_ROUTER_TIE (float32 order noise reaches ~1e-6) diverge legitimately from there.
+#define QWEN4_ROUTER_TIE 2e-6f
+float qwen4_router_margin(const qwen4 *m, int pos, uint32_t *route);
+float qwen4_gpu_router_margin(const qwen4 *m, int pos, uint32_t *route);
 // MTP layer over the last n positions of the previous block (n <= its size), entry i with token next[i]: the logits
 // of the last entry, a draft for the token after next[n - 1]. Entries must cover every position, in order.
 float *qwen4_mtp_eval(qwen4 *m, const int32_t *next, int n);
-// Greedy speculative decoding with the MTP layer (qwen4_load_mtp). tok: the next token, chosen from the last logits and
+// Speculative decoding with the MTP layer (qwen4_load_mtp). tok: the next token, chosen from the last logits and
 // not evaluated yet. Writes the 1 or 2 tokens that follow it to out and returns their count (-1 on error); the last one
-// is not evaluated yet: pass it as the next tok. Every token is the target's greedy choice, as in plain greedy decoding.
+// is not evaluated yet: pass it as the next tok. Every token is the target's choice, as in plain decoding: greedy, or
+// with qwen4_set_sampling the same samples qwen4_sample gives plain decoding (exact speculative sampling).
 int qwen4_spec_next(qwen4 *m, int32_t tok, int32_t out[2]);
+// The token at position pos (qwen4_n_past after evaluating the tokens before it) from its logits: greedy when
+// temp <= 0, else a sample of softmax(logits / temp) fixed by (seed, pos). n: the vocabulary size.
+int32_t qwen4_sample(const float *logits, int n, float temp, uint64_t seed, int pos);
+// Sampling for qwen4_spec_next, after qwen4_gpu_init; temp 0 (the default): greedy.
+void qwen4_set_sampling(qwen4 *m, float temp, uint64_t seed);

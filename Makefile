@@ -15,17 +15,21 @@ KERNELS := src/kernels/common.metal include/gpu_params.h src/kernels/matmul.meta
            src/kernels/ple.metal src/kernels/mtp.metal
 
 # engine tests: GPU vs CPU, blocked vs token-by-token, small blocks, long-context decode, sparse vs masked attention
-ENGINE_TESTS := gpu_test gpu_bench prefill_test block_test decode_long sparse_cmp split_bench mtp_test spec_test
+ENGINE_TESTS := gpu_test gpu_bench prefill_test block_test decode_long sparse_cmp split_bench mtp_test spec_test ctx_test recover_test qsa_test sample_test
 # tests against llama.cpp
 REF_TESTS := tok_test logits_test ref_prefill_test
 
-all: $(B)/gguf_dump $(B)/attn_kernel_test $(addprefix $(B)/,$(ENGINE_TESTS) $(REF_TESTS))
+all: $(B)/gguf_dump $(B)/gguf_test $(B)/attn_kernel_test $(addprefix $(B)/,$(ENGINE_TESTS) $(REF_TESTS))
 
 $(B)/kernels_src.h: $(KERNELS) | $(B)
 	for f in $(KERNELS); do echo "#line 1 \"$$f\""; cat $$f; done | xxd -i -n kernels_metal > $@
 
 $(B)/gguf_dump: tools/gguf_dump.c src/gguf.c include/gguf.h | $(B)
 	cc $(CFLAGS) src/gguf.c tools/gguf_dump.c -o $@
+
+# GGUF parser on truncated and corrupted files (no model)
+$(B)/gguf_test: tests/gguf_test.c src/gguf.c include/gguf.h | $(B)
+	cc $(CFLAGS) src/gguf.c tests/gguf_test.c -o $@
 
 $(B)/tok_test: tests/tok_test.c src/gguf.c src/tokenizer.c $(HEADERS)
 	cc $(CFLAGS) src/gguf.c src/tokenizer.c tests/tok_test.c $(REF) -o $@

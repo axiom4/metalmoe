@@ -79,7 +79,10 @@ static int cmp_len_desc(void *t, const void *a, const void *b) {  // BSD qsort_r
 tokenizer *tok_load(const gguf *g) {
     const gkv *kt = gguf_find(g, "tokenizer.ggml.tokens"), *km = gguf_find(g, "tokenizer.ggml.merges"),
               *ky = gguf_find(g, "tokenizer.ggml.token_type"), *ke = gguf_find(g, "tokenizer.ggml.eos_token_id");
-    if (!kt || !km || !ky) return NULL;
+    if (!kt || !km || !ky || kt->type != GT_ARR || km->type != GT_ARR || ky->type != GT_ARR || kt->v.a.et != GT_STR ||
+        km->v.a.et != GT_STR || ky->v.a.et != GT_I32 || ky->v.a.n != kt->v.a.n || kt->v.a.n == 0 || kt->v.a.n > INT32_MAX ||
+        km->v.a.n > INT32_MAX) return NULL;   // arrays already bounds-checked by gguf_open
+
     tokenizer *t = calloc(1, sizeof *t);
     int n = t->n_vocab = (int)kt->v.a.n;
     t->str = malloc(n * sizeof *t->str); t->len = malloc(n * sizeof(int)); t->type = malloc(n * sizeof(int32_t));

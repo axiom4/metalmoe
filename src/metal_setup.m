@@ -145,7 +145,8 @@ static void alloc_scratch(gpu *g, qwen4 *m) {
 
     g->i_ids = 0; g->i_list = T_MAX * K; g->i_cnt = g->i_list + m->n_expert * T_MAX;
     g->i_offs = g->i_cnt + m->n_expert; g->i_prow = g->i_offs + m->n_expert; g->i_tok = g->i_prow + T_MAX * K;
-    g->I = [g->dev newBufferWithLength:(g->i_tok + 2 * (size_t)T_MAX) * 4 options:MTLResourceStorageModeShared];
+    g->I = [g->dev newBufferWithLength:(g->i_tok + 2 * (size_t)T_MAX + 1) * 4 options:MTLResourceStorageModeShared];
+    g->rmg = [g->dev newBufferWithLength:(size_t)m->n_ctx * 8 options:MTLResourceStorageModeShared];
 
     size_t xw = K * (E > FF ? E : FF);   // widest packed row set per token: MoE entries, or a dense input
     size_t dense[] = { HD, VD, 2 * QD, QD, C + VD, (size_t)m->n_ff_shexp };
@@ -154,6 +155,13 @@ static void alloc_scratch(gpu *g, qwen4 *m) {
 
     for (int i = 0; i < 2; i++)
         g->stg[i] = [g->dev newBufferWithLength:(size_t)T_MAX * (HD + NPLE) * 4 options:MTLResourceStorageModeShared];
+}
+
+// a buffer that grows with n_ctx: fail with its size instead of crashing later on nil
+static id<MTLBuffer> ctx_buf(gpu *g, size_t len, const char *what) {
+    id<MTLBuffer> b = [g->dev newBufferWithLength:len options:MTLResourceStorageModePrivate];
+    if (!b) { fprintf(stderr, "cannot allocate %s (%zu MB): lower n_ctx\n", what, len >> 20); exit(1); }
+    return b;
 }
 
 // state carried across blocks: recurrent states, K/V and indexer caches, PLE conv history
@@ -169,19 +177,19 @@ static void alloc_state(gpu *g, qwen4 *m) {
             g->ck_ssm[il] = m->has_mtp ? [g->dev newBufferWithLength:g->ssm_state[il].length options:MTLResourceStorageModePrivate] : g->ssm_state[il];
             continue;
         }
-        g->kc[il] = [g->dev newBufferWithLength:(size_t)m->n_ctx * KD * 2 options:MTLResourceStorageModePrivate];
-        g->vc[il] = [g->dev newBufferWithLength:(size_t)m->n_ctx * KD * 2 options:MTLResourceStorageModePrivate];
+        g->kc[il] = ctx_buf(g, (size_t)m->n_ctx * KD * 2, "K cache");
+        g->vc[il] = ctx_buf(g, (size_t)m->n_ctx * KD * 2, "V cache");
         if (l->compress > 0) {
             int kp = l->compress;
-            g->ikr[il] = [g->dev newBufferWithLength:(size_t)m->n_ctx * m->idx_dim * 4 options:MTLResourceStorageModePrivate];
-            g->ikp[il] = [g->dev newBufferWithLength:(size_t)(m->n_ctx / kp + 1) * m->idx_dim * 4 options:MTLResourceStorageModePrivate];
+            g->ikr[il] = ctx_buf(g, (size_t)m->n_ctx * m->idx_dim * 4, "indexer keys");
+            g->ikp[il] = ctx_buf(g, (size_t)(m->n_ctx / kp + 1) * m->idx_dim * 4, "indexer pooled keys");
             uint32_t nw = (uint32_t)((m->n_ctx / kp + 31) / 32);
             if (nw > g->nw) g->nw = nw;
         }
     }
     if (g->nw) {
-        g->sel = [g->dev newBufferWithLength:(size_t)T_MAX * g->nw * 4 options:MTLResourceStorageModePrivate];
-        g->sc = [g->dev newBufferWithLength:(size_t)T_MAX * g->nw * 32 * 4 options:MTLResourceStorageModePrivate];
+        g->sel = ctx_buf(g, (size_t)T_MAX * g->nw * 4, "pool selection");
+        g->sc = ctx_buf(g, (size_t)T_MAX * g->nw * 32 * 4, "pool scores");
     } else g->sel = g->sc = [g->dev newBufferWithLength:4 options:MTLResourceStorageModePrivate];
     g->hist = [g->dev newBufferWithLength:(size_t)(m->ple_conv_k - 1) * m->ple_ngram * HD * 4 options:MTLResourceStorageModeShared];
     g->ck_hist = m->has_mtp ? [g->dev newBufferWithLength:g->hist.length options:MTLResourceStorageModePrivate] : g->hist;

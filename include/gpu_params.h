@@ -6,6 +6,7 @@
 #define GPU_PARAMS_H
 #ifndef __METAL_VERSION__
 #include <stdint.h>
+#include <math.h>
 #endif
 
 #define MV_MAX_T 4   // up to this many tokens the matvec kernel beats the tiled matmul
@@ -59,7 +60,12 @@ typedef struct {
 typedef struct {
     uint32_t NE, K, E, FF, T, lg_off, ids_off, w_off, a_off, b_off, n_ab, eo_off, sh_off, sg_off, out_off,
              list_off, cnt_off, list_stride;
+    uint32_t mg_pos, layer;   // token t's router record in buffer 3 at 2 * (mg_pos + t); mg_pos ~0u: none (MTP layer)
 } MOE;
+// a routing choice, xor-ed per position into a signature of the experts chosen at every layer (same in C)
+static inline uint32_t route_hash(uint32_t layer, uint32_t e) {
+    uint32_t h = (layer * 1024 + e + 1) * 0x9E3779B1u; h ^= h >> 15; h *= 0x2C1B3C6Du; return h ^ (h >> 12);
+}
 
 // per-layer embeddings: K conv width, dil dilation, hist history rows; w*_off norm and conv weights in S
 typedef struct {
@@ -70,7 +76,18 @@ typedef struct {
 // MTP input: embed_q8_0 rows e[t] = token_embd[I[tok_off + t]] (row_bytes per row at w_off of its chunk);
 // mtp_concat rows cat[t][s] = [en[t], hn[t][s]] for eh_proj
 typedef struct { uint64_t w_off; uint32_t E, H, T, row_bytes, tok_off, e_off, en_off, hn_off, cat_off; } MTPP;
-// argmax_row: I[out_off] = first index of the largest of A[x_off .. x_off + n)
-typedef struct { uint32_t x_off, n, out_off; } AMX;
+// argmax_row: I[out_off] = first index of the largest of A[x_off .. x_off + n); inv_temp > 0: of
+// A * inv_temp + gumbel_noise(s0, s1, pos, i), a sample of softmax(A / temp) (Gumbel-max)
+typedef struct { uint32_t x_off, n, out_off; float inv_temp; uint32_t s0, s1, pos; } AMX;
+static inline uint32_t mix32(uint32_t h) { h ^= h >> 16; h *= 0x7FEB352Du; h ^= h >> 15; h *= 0x846CA68Bu; return h ^ (h >> 16); }
+// Gumbel noise of token i at position pos: the same on CPU and GPU, so a sample depends only on (seed, pos, logits)
+static inline float gumbel_noise(uint32_t s0, uint32_t s1, uint32_t pos, uint32_t i) {
+    float u = ((mix32(s0 ^ mix32(s1 ^ mix32(pos ^ mix32(i)))) >> 8) + 0.5f) * (1.0f / 16777216.0f);   // (0, 1)
+#ifdef __METAL_VERSION__
+    return -precise::log(-precise::log(u));
+#else
+    return -logf(-logf(u));
+#endif
+}
 
 #endif

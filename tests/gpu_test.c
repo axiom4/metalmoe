@@ -18,7 +18,7 @@ int main(int argc, char **argv) {
     int32_t *toks = malloc(cap * sizeof *toks);
     int n = tok_encode(qwen4_tok(m), prompt, (int)strlen(prompt), toks, cap, 1);
     float *ref = malloc((size_t)nv * sizeof(float));
-    int fails = 0; double tc = 0, tg = 0, worst = 1;
+    int fails = 0, split = -1, ties = 0, bad_route = 0; double tc = 0, tg = 0, worst = 1;
     for (int i = 0; i < n; i++) {
         // the two paths keep separate state but share n_past/tokens: step CPU, rewind, step GPU
         double t0 = now();
@@ -40,9 +40,17 @@ int main(int argc, char **argv) {
         double corr = sab / sqrt(sa * sb);
         if (corr < worst) worst = corr;
         int ok = corr > 0.999 && argmax(a, nv) == argmax(ref, nv);
-        fails += !ok;
-        if (!ok || i < 3) printf("pos %4d corr %.6f maxdiff %.3g argmax %d/%d %s\n", i, corr, dmax, argmax(a, nv), argmax(ref, nv), ok ? "" : "<-- MISMATCH");
+        // once a near tie routes the two paths to different experts, diverging is legitimate; a split without one is a bug
+        uint32_t rc, rg; float mg = fminf(qwen4_router_margin(m, i, &rc), qwen4_gpu_router_margin(m, i, &rg));
+        if (split < 0 && rc != rg) {
+            split = i; bad_route = mg >= QWEN4_ROUTER_TIE;
+            printf("pos %4d routes differ, router margin %.2e %s\n", i, mg, bad_route ? "<-- NOT A NEAR TIE" : "(near tie)");
+        }
+        fails += !ok && split < 0; ties += !ok && split >= 0;
+        if (!ok || i < 3) printf("pos %4d corr %.6f maxdiff %.3g argmax %d/%d %s\n", i, corr, dmax, argmax(a, nv), argmax(ref, nv),
+                                 ok ? "" : split < 0 ? "<-- MISMATCH" : "(after the routes split)");
     }
-    printf("%d positions, %d mismatches, worst corr %.6f | cpu %.1f ms/tok, gpu %.1f ms/tok\n", n, fails, worst, tc / n * 1e3, tg / n * 1e3);
-    return fails != 0;
+    printf("%d positions, %d mismatches, %d after the routes split at a near tie (position %d), worst corr %.6f | cpu %.1f ms/tok, gpu %.1f ms/tok\n",
+           n, fails, ties, split, worst, tc / n * 1e3, tg / n * 1e3);
+    return fails != 0 || bad_route;
 }

@@ -7,81 +7,122 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-typedef struct { const uint8_t *p; } cur;
-static uint32_t r32(cur *c) { uint32_t v; memcpy(&v, c->p, 4); c->p += 4; return v; }
-static uint64_t r64(cur *c) { uint64_t v; memcpy(&v, c->p, 8); c->p += 8; return v; }
-static gstr rstr(cur *c) { gstr s; s.n = r64(c); s.s = (const char *)c->p; c->p += s.n; return s; }
+// Every read checks the end of the file: a model file is input like any other. A read past it sets bad and
+// returns zeros, so the parse finishes and gguf_open fails.
+typedef struct { const uint8_t *p, *end; int bad; } cur;
+static int take(cur *c, uint64_t n) {
+    if (c->bad || n > (uint64_t)(c->end - c->p)) { c->bad = 1; return 0; }
+    return 1;
+}
+static uint32_t r32(cur *c) { uint32_t v = 0; if (take(c, 4)) { memcpy(&v, c->p, 4); c->p += 4; } return v; }
+static uint64_t r64(cur *c) { uint64_t v = 0; if (take(c, 8)) { memcpy(&v, c->p, 8); c->p += 8; } return v; }
+static gstr rstr(cur *c) {
+    gstr s = { r64(c), (const char *)c->p };
+    if (take(c, s.n)) c->p += s.n; else s.n = 0;
+    return s;
+}
 
 static const int SCALAR_SZ[] = {1,1,2,2,4,4,4,1,0,0,8,8,8};
+static int scalar(int t) { return t >= 0 && t <= GT_F64 && t != GT_STR && t != GT_ARR; }
 
 static void skip_val(cur *c, int t) {
     if (t == GT_STR) { rstr(c); return; }
     if (t == GT_ARR) {
         int et = r32(c); uint64_t n = r64(c);
-        if (et == GT_STR) for (uint64_t i = 0; i < n; i++) rstr(c);
+        if (et == GT_STR) for (uint64_t i = 0; i < n && !c->bad; i++) rstr(c);
+        else if (!scalar(et) || n > (uint64_t)(c->end - c->p) / SCALAR_SZ[et]) c->bad = 1;   // no nested arrays
         else c->p += n * SCALAR_SZ[et];
         return;
     }
-    c->p += SCALAR_SZ[t];
+    if (!scalar(t)) { c->bad = 1; return; }
+    if (take(c, SCALAR_SZ[t])) c->p += SCALAR_SZ[t];
+}
+
+// block size (elements) and bytes per block for the types we meet
+static void type_geom(uint32_t t, int *blk, int *bytes) {
+    switch (t) {
+    case 0: *blk = 1; *bytes = 4; break;     case 1: *blk = 1; *bytes = 2; break;
+    case 30: *blk = 1; *bytes = 2; break;
+    case 2: *blk = 32; *bytes = 18; break;   case 8: *blk = 32; *bytes = 34; break;
+    case 12: *blk = 256; *bytes = 144; break; case 13: *blk = 256; *bytes = 176; break;
+    case 14: *blk = 256; *bytes = 210; break; case 10: *blk = 256; *bytes = 84; break;
+    case 20: *blk = 32; *bytes = 18; break;
+    default: *blk = 1; *bytes = 0;
+    }
 }
 
 int gguf_open(gguf *g, const char *path) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) return -1;
-    struct stat st; fstat(fd, &st);
+    struct stat st;
+    if (fstat(fd, &st) || st.st_size < 24) { close(fd); return -2; }
     g->size = st.st_size;
     g->map = mmap(NULL, g->size, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
     if (g->map == MAP_FAILED || memcmp(g->map, "GGUF", 4)) return -2;
-    cur c = { g->map + 4 };
+    cur c = { g->map + 4, g->map + g->size, 0 };
     uint32_t ver = r32(&c);
     if (ver != 3) return -3;
     g->n_tensors = r64(&c); g->n_kv = r64(&c);
-    g->kv = calloc(g->n_kv, sizeof *g->kv);
-    for (uint64_t i = 0; i < g->n_kv; i++) {
+    // every kv takes at least 12 bytes and every tensor info 24: larger counts cannot fit the file
+    if (g->n_kv > g->size / 12 || g->n_tensors > g->size / 24) return -4;
+    g->kv = calloc(g->n_kv + 1, sizeof *g->kv);
+    g->t = calloc(g->n_tensors + 1, sizeof *g->t);
+    if (!g->kv || !g->t) return -4;
+    for (uint64_t i = 0; i < g->n_kv && !c.bad; i++) {
         gkv *k = &g->kv[i];
         k->key = rstr(&c); k->type = r32(&c);
+        const uint8_t *start = c.p;
+        skip_val(&c, k->type);   // bounds and type checks first, then the value from start
+        if (c.bad) break;
+        cur d = { start, c.p, 0 };
         switch (k->type) {
-        case GT_U8: k->v.u = *c.p++; break;
-        case GT_I8: k->v.i = (int8_t)*c.p++; break;
-        case GT_BOOL: k->v.u = *c.p++; break;
-        case GT_U16: { uint16_t x; memcpy(&x, c.p, 2); c.p += 2; k->v.u = x; break; }
-        case GT_I16: { int16_t x; memcpy(&x, c.p, 2); c.p += 2; k->v.i = x; break; }
-        case GT_U32: k->v.u = r32(&c); break;
-        case GT_I32: k->v.i = (int32_t)r32(&c); break;
-        case GT_F32: { float x; memcpy(&x, c.p, 4); c.p += 4; k->v.f = x; break; }
-        case GT_U64: k->v.u = r64(&c); break;
-        case GT_I64: k->v.i = (int64_t)r64(&c); break;
-        case GT_F64: { double x; memcpy(&x, c.p, 8); c.p += 8; k->v.f = x; break; }
-        case GT_STR: k->v.s = rstr(&c); break;
-        case GT_ARR: {
-            const uint8_t *start = c.p;
-            skip_val(&c, GT_ARR);
-            cur d = { start };
-            k->v.a.et = r32(&d); k->v.a.n = r64(&d); k->v.a.p = d.p;
-            break;
-        }
-        default: return -4;
+        case GT_U8: case GT_BOOL: k->v.u = *d.p; break;
+        case GT_I8: k->v.i = (int8_t)*d.p; break;
+        case GT_U16: { uint16_t x; memcpy(&x, d.p, 2); k->v.u = x; break; }
+        case GT_I16: { int16_t x; memcpy(&x, d.p, 2); k->v.i = x; break; }
+        case GT_U32: k->v.u = r32(&d); break;
+        case GT_I32: k->v.i = (int32_t)r32(&d); break;
+        case GT_F32: { float x; memcpy(&x, d.p, 4); k->v.f = x; break; }
+        case GT_U64: k->v.u = r64(&d); break;
+        case GT_I64: k->v.i = (int64_t)r64(&d); break;
+        case GT_F64: { double x; memcpy(&x, d.p, 8); k->v.f = x; break; }
+        case GT_STR: k->v.s = rstr(&d); break;
+        case GT_ARR: k->v.a.et = r32(&d); k->v.a.n = r64(&d); k->v.a.p = d.p; break;
         }
     }
     uint64_t align = 32;
     const gkv *a = gguf_find(g, "general.alignment");
     if (a) align = a->v.u;
-    g->t = calloc(g->n_tensors, sizeof *g->t);
-    for (uint64_t i = 0; i < g->n_tensors; i++) {
+    if (c.bad || !align || (align & (align - 1)) || align > 65536) return -4;
+    for (uint64_t i = 0; i < g->n_tensors && !c.bad; i++) {
         gtensor *t = &g->t[i];
         gstr n = rstr(&c);
         snprintf(t->name, sizeof t->name, "%.*s", (int)n.n, n.s);
         t->ndim = r32(&c);
+        if (t->ndim > 4) return -4;
         for (int d = 0; d < 4; d++) t->ne[d] = 1;
         for (uint32_t d = 0; d < t->ndim; d++) t->ne[d] = r64(&c);
         t->type = r32(&c);
         t->off = r64(&c);
     }
+    if (c.bad) return -4;
     uint64_t base = ((uint64_t)(c.p - g->map) + align - 1) / align * align;
     for (uint64_t i = 0; i < g->n_tensors; i++) {
-        g->t[i].off += base;
-        g->t[i].data = g->map + g->t[i].off;
+        gtensor *t = &g->t[i];
+        // the element count must not overflow, and the data must lie inside the file
+        uint64_t ne = 1;
+        for (int d = 0; d < 4; d++) {
+            if (t->ne[d] == 0 || ne > UINT64_MAX / t->ne[d]) return -5;
+            ne *= t->ne[d];
+        }
+        if (ne > (uint64_t)1 << 40) return -5;
+        int blk, by; type_geom(t->type, &blk, &by);
+        if (!by || t->ne[0] % blk) return -5;   // unknown type, or rows that are not whole blocks
+        uint64_t nb = gguf_tensor_nbytes(t);
+        if (t->off > g->size || base > g->size - t->off || nb > g->size - base - t->off) return -5;
+        t->off += base;
+        t->data = g->map + t->off;
     }
     return 0;
 }
@@ -96,19 +137,6 @@ const gkv *gguf_find(const gguf *g, const char *key) {
 const gtensor *gguf_tensor(const gguf *g, const char *name) {
     for (uint64_t i = 0; i < g->n_tensors; i++) if (!strcmp(g->t[i].name, name)) return &g->t[i];
     return NULL;
-}
-
-// block size (elements) and bytes per block for the types we meet
-static void type_geom(uint32_t t, int *blk, int *bytes) {
-    switch (t) {
-    case 0: *blk = 1; *bytes = 4; break;     case 1: *blk = 1; *bytes = 2; break;
-    case 30: *blk = 1; *bytes = 2; break;
-    case 2: *blk = 32; *bytes = 18; break;   case 8: *blk = 32; *bytes = 34; break;
-    case 12: *blk = 256; *bytes = 144; break; case 13: *blk = 256; *bytes = 176; break;
-    case 14: *blk = 256; *bytes = 210; break; case 10: *blk = 256; *bytes = 84; break;
-    case 20: *blk = 32; *bytes = 18; break;
-    default: *blk = 1; *bytes = 0;
-    }
 }
 
 uint64_t gguf_tensor_nbytes(const gtensor *t) {

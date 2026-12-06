@@ -1,5 +1,5 @@
 // Speculative decoding with the MTP layer vs plain greedy decoding: same tokens expected; acceptance and speed.
-// usage: spec_test model-00001.gguf mtp.gguf [n_gen] [prompt]
+// usage: spec_test model-00001.gguf mtp.gguf [n_gen] [prompt]   (SPEC_TEMP=t: sampling at temperature t, seed 1)
 #include "qwen4.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,6 +20,9 @@ int main(int argc, char **argv) {
     if (!m || qwen4_load_mtp(m, argv[2]) || qwen4_gpu_init(m)) return 1;
     int32_t toks[4096], ref[4096], spec[4096];
     int n = tok_encode(qwen4_tok(m), prompt, (int)strlen(prompt), toks, 2048, 1), nv = qwen4_n_vocab(m);
+    float temp = getenv("SPEC_TEMP") ? (float)atof(getenv("SPEC_TEMP")) : 0;
+    qwen4_set_sampling(m, temp, 1);
+    #define PICK(lg) qwen4_sample(lg, nv, temp, 1, qwen4_n_past(m))   // the plain path's token, as the spec path picks
 
     // warm-up, untimed: page in the weights and both paths' MTP / expert rows (a cold mmap costs more than decoding)
     for (int pass = 0; pass < 2; pass++) {
@@ -29,19 +32,19 @@ int main(int argc, char **argv) {
     }
     // plain greedy; plain[i]: the logits that chose ref[i]
     float *plain = getenv("SPEC_DIFF") ? malloc(sizeof(float) * nv * n_gen) : NULL, *lg0 = qwen4_eval_gpu(m, toks, n);
-    ref[0] = argmax(lg0, nv);
+    ref[0] = PICK(lg0);
     if (plain) memcpy(plain, lg0, sizeof(float) * nv);
     double t0 = now();
     for (int i = 1; i < n_gen; i++) {
         float *lg = qwen4_step_gpu(m, ref[i - 1]);
-        ref[i] = argmax(lg, nv);
+        ref[i] = PICK(lg);
         if (plain) memcpy(plain + (size_t)nv * i, lg, sizeof(float) * nv);
     }
     double t_ref = now() - t0;
 
     // speculative
     qwen4_gpu_reset(m);
-    spec[0] = argmax(qwen4_eval_gpu(m, toks, n), nv);
+    spec[0] = PICK(qwen4_eval_gpu(m, toks, n));
     int g = 1, steps = 0;
     t0 = now();
     while (g < n_gen) {

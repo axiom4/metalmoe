@@ -32,6 +32,8 @@ int main(int argc, char **argv) {
     double t1 = now();
     if (getenv("QWEN4_PROF")) { fprintf(stderr, "blocked prefill:\n"); qwen4_gpu_prof_dump(); }
     float *blk = malloc(nv * sizeof(float)); memcpy(blk, a, nv * sizeof(float));
+    uint32_t *route = malloc(n * sizeof *route); float *margin = malloc(n * sizeof *margin);
+    for (int i = 0; i < n; i++) margin[i] = qwen4_gpu_router_margin(m, i, &route[i]);
 
     qwen4_gpu_reset(m);
     double t2 = now();
@@ -50,8 +52,17 @@ int main(int argc, char **argv) {
     double corr = sab / sqrt(sa * sb);
     // long prompts: float32 paths that only differ in summation order drift apart (MoE routing near-ties feed the
     // recurrent state); CPU, token-by-token and blocked all land ~0.997 from each other at 1.5k tokens
-    int ok = corr > (n > 512 ? 0.99 : 0.999) && argmax(blk, nv) == argmax(b, nv);
+    // the first position where the two runs chose different experts: legitimate only at a router near tie
+    int ok = corr > (n > 512 ? 0.99 : 0.999) && argmax(blk, nv) == argmax(b, nv), split = -1;
+    float mg = 0;
+    for (int i = 0; i < n && split < 0; i++) {
+        uint32_t r; float m2 = qwen4_gpu_router_margin(m, i, &r);
+        if (r != route[i]) split = i, mg = fminf(m2, margin[i]);
+    }
+    int legit = split >= 0 && mg < QWEN4_ROUTER_TIE;
     printf("%d tokens | blocked prefill %.0f tok/s (%.2f s) | token-by-token %.0f tok/s (%.2f s) | corr %.6f maxdiff %.4g %s\n",
-           n, n / (t1 - t0), t1 - t0, n / (t3 - t2), t3 - t2, corr, dmax, ok ? "OK" : "MISMATCH");
+           n, n / (t1 - t0), t1 - t0, n / (t3 - t2), t3 - t2, corr, dmax, ok ? "OK" : legit ? "differ after a router near tie: OK" : "MISMATCH");
+    if (split >= 0) printf("routes split at position %d, router margin %.2e%s\n", split, mg, legit ? "" : " <-- NOT A NEAR TIE");
+    ok = (ok || legit) && (split < 0 || legit);
     return !ok;
 }

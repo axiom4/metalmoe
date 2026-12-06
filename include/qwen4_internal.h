@@ -44,6 +44,9 @@ struct qwen4 {
     float **conv_state, **ssm_state;  // per recurrent layer
     float *ple_hist;                  // PLE conv history [(k-1)*ngram][hc_dim]
     float **kcache, **vcache;         // per attention layer [n_ctx][n_head_kv*head_dim]
+    float *rmargin;                   // per position: min router margin over the layers (CPU path)
+    uint32_t *route;                  // per position: route signature (route_hash xor over layers and chosen experts)
+    float **ikr, **ikp;               // QSA indexer: raw keys of the open pool [kpool][idx_dim], pooled keys [n_ctx/kpool][idx_dim]
     float *logits;
     void *gpu;                        // Metal state, NULL until qwen4_gpu_init
 };

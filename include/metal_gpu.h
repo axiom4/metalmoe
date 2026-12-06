@@ -45,6 +45,7 @@ typedef struct {
              lg, w, ea, eb, eo, sa, sb, sh, sg,        // MoE: router, routed experts, shared expert
              emb, pkey, pval, pgated, pnrm, logits,    // PLE, head
              mres, mtp_logits;                         // MTP: its residual streams (target rows stay in res), head
+    id<MTLBuffer> rmg;        // per position: min over layers of the router's p_K - p_{K+1} (float bits), route signature
     id<MTLBuffer> I;          // ints: router ids, per-expert entry lists and counts, list offsets, packed-row sources
     uint32_t i_ids, i_list, i_cnt, i_offs, i_prow, i_tok;   // i_tok: token ids embedded on the GPU (MTP)
     id<MTLBuffer> xh;         // half activations packed for mh
@@ -60,5 +61,6 @@ typedef struct {
     id<MTLBuffer> hist;       // PLE conv history
     id<MTLBuffer> ck_conv[MAX_LAYERS], ck_ssm[MAX_LAYERS], ck_hist;   // MTP verify: recurrent states after its first token
     int last_T;               // tokens in the last block (its residual rows feed the MTP layer)
+    float temp; uint64_t seed;   // speculative decoding: temperature (0: greedy) and seed, qwen4_set_sampling
     int mtp_pending, draft;   // MTP: the entry of the last position still to run; else the draft for the next token
 } gpu;

@@ -1,13 +1,14 @@
 // ---------------------------------------------------------------- MoE
 // per token (threadgroup t): softmax over the router logits, top-K, renormalised weights
 kernel void router_topk(device float *A [[buffer(0)]], device int *I [[buffer(1)]], constant MOE &p [[buffer(2)]],
+                        device atomic_uint *mg [[buffer(3)]],
                         uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float sh[32], shv[32];
     threadgroup int shi[32];
     float l = tid < p.NE ? A[p.lg_off + t * p.NE + tid] : -INFINITY;
     float mx = tg_max(l, sh, tid, TG);
     float e = tid < p.NE ? exp(l - mx) : 0;
-    float pr = e / tg_sum(e, sh, tid, TG), wsum = 0;
+    float pr = e / tg_sum(e, sh, tid, TG), wsum = 0, last = 0;
     bool taken = false;
     for (uint k = 0; k < p.K; k++) {
         float v = taken ? -1.0f : pr;
@@ -21,6 +22,13 @@ kernel void router_topk(device float *A [[buffer(0)]], device int *I [[buffer(1)
         if (int(tid) == bidx) taken = true;
         if (tid == k) { I[p.ids_off + t * p.K + k] = bidx; A[p.w_off + t * p.K + k] = bv; }
         wsum += bv;
+        last = bv;
+    }
+    if (p.mg_pos != ~0u) {   // margin to the best expert left out (near zero: f32 order can flip the pick), route signature
+        device atomic_uint *r = mg + 2 * (p.mg_pos + t);
+        float next = tg_max(taken ? -1.0f : pr, sh, tid, TG);
+        if (tid == 0) atomic_fetch_min_explicit(r, as_type<uint>(max(last - next, 0.0f)), memory_order_relaxed);
+        if (taken) atomic_fetch_xor_explicit(r + 1, route_hash(p.layer, tid), memory_order_relaxed);
     }
     if (tid < p.K) A[p.w_off + t * p.K + tid] /= max(wsum, 6.103515625e-5f);
 }

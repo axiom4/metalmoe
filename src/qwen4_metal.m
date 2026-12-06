@@ -305,11 +305,12 @@ static void encode_moe(pass *b, int il) {
     concurrent(b); matmul(b, &gs, g->cur, g->sg, T, 0, 1, 0);
     MOE p = { .NE = NE, .K = K, .E = E, .FF = FF, .T = T, .lg_off = g->lg, .ids_off = g->i_ids, .w_off = g->w,
               .a_off = g->ea, .b_off = g->eb, .n_ab = T * K * FF, .eo_off = g->eo, .sh_off = g->sh, .sg_off = g->sg,
-              .out_off = g->blk, .list_off = g->i_list, .cnt_off = g->i_cnt, .list_stride = T_MAX };
+              .out_off = g->blk, .list_off = g->i_list, .cnt_off = g->i_cnt, .list_stride = T_MAX,
+              .mg_pos = il < m->n_layer ? (uint32_t)b->pos0 : ~0u, .layer = il };
     MOE ps = p; ps.a_off = g->sa; ps.b_off = g->sb; ps.n_ab = T * m->n_ff_shexp;
     bind(b, 0, g->act); ARGS(b, 1, ps);
     grid(b, g->swiglu, T * m->n_ff_shexp);
-    bind(b, 0, g->act); bind(b, 1, g->I); ARGS(b, 2, p);
+    bind(b, 0, g->act); bind(b, 1, g->I); ARGS(b, 2, p); bind(b, 3, g->rmg);
     concurrent(b); run(b, g->router_topk, T, 256);
     if (T > MV_MAX_T) {   // per-expert entry lists; for mh also their packed row offsets
         bind(b, 0, g->I); ARGS(b, 1, p);
@@ -390,10 +391,20 @@ static void gather_block(qwen4 *m, const int32_t *toks, int T, int slot) {
 }
 
 // Encodes the block into b (T, pos0, ckpt set by the caller) up to its logits, leaving the encoder open.
-static id<MTLCommandBuffer> encode_block_open(qwen4 *m, pass *bp, int slot, int n_logits) {
+// pend: first the MTP entry still pending for the previous block's last position, with token I[i_tok + 2 T_MAX]
+// (before the block overwrites the residual rows it reads), so plain decode keeps the MTP cache complete.
+static id<MTLCommandBuffer> encode_block_open(qwen4 *m, pass *bp, int slot, int n_logits, int pend) {
     gpu *g = m->gpu; pass b = *bp; int T = b.T;
+    for (int t = 0; t < T; t++) {   // router record: margin +inf (min over the layers), empty route signature
+        uint32_t *r = (uint32_t *)g->rmg.contents + 2 * (b.pos0 + t); r[0] = 0x7f800000; r[1] = 0;
+    }
     size_t HD = (size_t)m->n_embd * m->hc, ne = (size_t)m->ple_n_heads * m->ple_head_dim;
     b.cb = [g->cq commandBuffer];
+    if (pend) {
+        pass pb = b; pb.e = new_encoder(b.cb);
+        encode_mtp(&pb, g->res + (uint32_t)((g->last_T - 1) * HD), 1, b.pos0 - 1, g->i_tok + 2 * T_MAX);
+        [pb.e endEncoding];
+    }
     id<MTLBlitCommandEncoder> bl = [b.cb blitCommandEncoder];
     [bl copyFromBuffer:g->stg[slot] sourceOffset:0 toBuffer:g->act destinationOffset:(size_t)g->res * 4 size:T * HD * 4];
     [bl copyFromBuffer:g->stg[slot] sourceOffset:T_MAX * HD * 4 toBuffer:g->act destinationOffset:(size_t)g->emb * 4 size:T * ne * 4];
@@ -424,10 +435,10 @@ static id<MTLCommandBuffer> encode_block_open(qwen4 *m, pass *bp, int slot, int 
 // GPU side: encode and commit the block gathered in stg[slot]; advances n_past. The caller waits on the returned buffer.
 // ckpt: see pass. n_logits: logits of the last n_logits tokens (<= MV_MAX_T), rows of logits.
 // n_mtp: then the MTP layer over entries 0..n_mtp-1 of the block, tokens I[i_tok + slot * T_MAX ..] (set by the caller).
-static id<MTLCommandBuffer> encode_block(qwen4 *m, int T, int slot, int ckpt, int n_logits, int n_mtp) {
+static id<MTLCommandBuffer> encode_block(qwen4 *m, int T, int slot, int ckpt, int n_logits, int n_mtp, int pend) {
     gpu *g = m->gpu;
     pass b = { .m = m, .g = g, .T = T, .pos0 = m->n_past, .ckpt = ckpt };
-    encode_block_open(m, &b, slot, n_logits);
+    encode_block_open(m, &b, slot, n_logits, pend);
     if (n_mtp > 0) encode_mtp(&b, g->res, n_mtp, b.pos0, g->i_tok + slot * T_MAX);
     [b.e endEncoding];
     [b.cb commit];
@@ -435,11 +446,15 @@ static id<MTLCommandBuffer> encode_block(qwen4 *m, int T, int slot, int ckpt, in
     return b.cb;
 }
 
+static int gpu_failed, fail_next;   // fail_next: test hook, the next finished command buffer counts as failed
+void qwen4_gpu_fail_next(void) { fail_next = 1; }
 static int finish(id<MTLCommandBuffer> cb) {
     [cb waitUntilCompleted];
     gpu_busy += cb.GPUEndTime - cb.GPUStartTime; n_blocks++;   // the whole block only when not profiling
-    if (cb.status != MTLCommandBufferStatusError) return 0;
-    fprintf(stderr, "GPU error: %s\n", cb.error.localizedDescription.UTF8String);
+    if (cb.status != MTLCommandBufferStatusError && !fail_next) return 0;
+    if (fail_next) fail_next = 0;
+    else fprintf(stderr, "GPU error: %s\n", cb.error.localizedDescription.UTF8String);
+    gpu_failed = 1;
     return -1;
 }
 
@@ -450,21 +465,25 @@ static void mtp_tokens(qwen4 *m, const int32_t *toks, int n, int slot) {
 
 // Evaluate n tokens in blocks of T_MAX; returns the logits after the last one.
 // Block i+1 is gathered on the CPU while the GPU runs block i; slot i % 2 is reused only after block i - 1 completed.
-float *qwen4_eval_gpu(qwen4 *m, const int32_t *toks, int n) {
+static float *eval_once(qwen4 *m, const int32_t *toks, int n) {
     if (n <= 0 || m->n_past + n > m->n_ctx) return NULL;
+    for (int i = 0; i < n; i++) if (toks[i] < 0 || toks[i] >= m->n_vocab) return NULL;   // they index token_embd
     gpu *g = m->gpu;
     // the remainder block goes first: its gather cannot overlap anything, the full blocks' gathers overlap the GPU
     int first = n - (n - 1) / T_MAX * T_MAX;
     // with MTP, entry i = (row i, token i + 1) of each block; the last position's entry waits for the next token
-    #define BLOCK(j0, T, slot) (mtp_tokens(m, toks + (j0) + 1, (j0) + (T) < n ? (T) : (T) - 1, slot), \
-        encode_block(m, T, slot, 0, 1, m->has_mtp ? ((j0) + (T) < n ? (T) : (T) - 1) : 0))
+    #define BLOCK(j0, T, slot, pend) (mtp_tokens(m, toks + (j0) + 1, (j0) + (T) < n ? (T) : (T) - 1, slot), \
+        encode_block(m, T, slot, 0, 1, m->has_mtp ? ((j0) + (T) < n ? (T) : (T) - 1) : 0, pend))
+    int pend = g->mtp_pending;   // the previous call's last position: its MTP entry takes toks[0]
+    if (pend) ((int32_t *)g->I.contents)[g->i_tok + 2 * T_MAX] = toks[0];
+    g->mtp_pending = 0;
     gather_block(m, toks, first, 0);
-    id<MTLCommandBuffer> cur = BLOCK(0, first, 0);
+    id<MTLCommandBuffer> cur = BLOCK(0, first, 0, pend);
     for (int j = first, k = 1; ; j += T_MAX, k++) {
         id<MTLCommandBuffer> next = nil;
         if (j < n) {
             gather_block(m, toks + j, T_MAX, k & 1);
-            next = BLOCK(j, T_MAX, k & 1);
+            next = BLOCK(j, T_MAX, k & 1, 0);
         }
         if (finish(cur)) { if (next) [next waitUntilCompleted]; return NULL; }
         if (!next) break;
@@ -475,15 +494,41 @@ float *qwen4_eval_gpu(qwen4 *m, const int32_t *toks, int n) {
     return (float *)g->act.contents + g->logits;
 }
 
+// A failed command buffer leaves the state half-updated (positions advanced, recurrent states partly written).
+// Rebuild it from the token history: reset, then prefill positions 0 .. p0. 0 on success; else the state is empty.
+static int recover(qwen4 *m, int p0) {
+    fprintf(stderr, "GPU recovery: replaying %d positions\n", p0);
+    int32_t *hist = malloc((p0 + 1) * sizeof *hist);
+    if (!hist) { qwen4_gpu_reset(m); return -1; }
+    memcpy(hist, m->tokens, p0 * sizeof *hist);
+    qwen4_gpu_reset(m);
+    int ok = p0 == 0 || eval_once(m, hist, p0) != NULL;
+    free(hist);
+    if (!ok) qwen4_gpu_reset(m);
+    return ok ? 0 : -1;
+}
+
+// One retry after a recovery; a second failure returns NULL with the state back at the caller's position.
+float *qwen4_eval_gpu(qwen4 *m, const int32_t *toks, int n) {
+    int p0 = m->n_past;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        gpu_failed = 0;
+        float *r = eval_once(m, toks, n);
+        if (r || !gpu_failed || recover(m, p0)) return r;
+    }
+    return NULL;
+}
+
 float *qwen4_step_gpu(qwen4 *m, int32_t token) { return qwen4_eval_gpu(m, &token, 1); }
 
-static int argmax(const float *x, int n) { int b = 0; for (int i = 1; i < n; i++) if (x[i] > x[b]) b = i; return b; }
+void qwen4_set_sampling(qwen4 *m, float temp, uint64_t seed) { gpu *g = m->gpu; if (g) g->temp = temp, g->seed = seed; }
 
 // MTP over the last n positions of the previous block (its residual rows are still in res): entry i takes token next[i].
 // Returns the logits of the last entry (its draft for the position after it).
 float *qwen4_mtp_eval(qwen4 *m, const int32_t *next, int n) {
     gpu *g = m->gpu;
     if (!m->has_mtp || n < 1 || n > g->last_T) return NULL;
+    for (int i = 0; i < n; i++) if (next[i] < 0 || next[i] >= m->n_vocab) return NULL;
     memcpy((int32_t *)g->I.contents + g->i_tok, next, n * sizeof *next);
     pass b = { .m = m, .g = g, .T = n, .pos0 = m->n_past - n };
     b.cb = [g->cq commandBuffer]; b.e = new_encoder(b.cb);
@@ -494,35 +539,41 @@ float *qwen4_mtp_eval(qwen4 *m, const int32_t *next, int n) {
     return (float *)g->act.contents + g->mtp_logits;
 }
 
-static void argmax_gpu(pass *b, uint32_t x_off, uint32_t out_off) {
-    AMX p = { .x_off = x_off, .n = (uint32_t)b->m->n_vocab, .out_off = out_off };
+// the token at position pos: greedy, or sampled as qwen4_sample does (qwen4_set_sampling)
+static void argmax_gpu(pass *b, uint32_t x_off, uint32_t out_off, int pos) {
+    gpu *g = b->g;
+    AMX p = { .x_off = x_off, .n = (uint32_t)b->m->n_vocab, .out_off = out_off, .inv_temp = g->temp > 0 ? 1.0f / g->temp : 0,
+              .s0 = (uint32_t)g->seed, .s1 = (uint32_t)(g->seed >> 32), .pos = (uint32_t)pos };
     bind(b, 0, b->g->act); bind(b, 1, b->g->I); ARGS(b, 2, p);
     run(b, b->g->argmax_row, 1, 1024);
 }
 
-// Greedy speculative step: verify [tok, draft] in one block, keep the draft if the target agrees.
+// Speculative step: verify [tok, draft] in one block, keep the draft if the target's pick agrees. With sampling the
+// picks are Gumbel-max samples keyed by position, the draft uses the same noise: the emitted token is always the
+// target's sample, so a draft d is kept with probability p(d) and a rejection yields p without d, as in
+// speculative sampling, and the tokens equal plain decoding with qwen4_sample and the same seed.
 // One command buffer when the draft holds: the verify block, its greedy picks on the GPU, then the MTP entries
 // (row 0, draft) and (row 1, pick 1) assuming acceptance, and the next draft. A rejection rolls the recurrent state
 // back to the checkpoint after tok and reruns the MTP on (row 0, pick 0). Spec slots s = I + i_tok + T_MAX:
 // s[0] the draft, s[1] pick of row 1, s[2] pick of row 0, s[3] the next draft (the MTP reads its tokens from s[0..]).
-int qwen4_spec_next(qwen4 *m, int32_t tok, int32_t out[2]) {
+static int spec_once(qwen4 *m, int32_t tok, int32_t out[2]) {
     gpu *g = m->gpu; int V = m->n_vocab;
-    if (!m->has_mtp || m->n_past + 2 > m->n_ctx) return -1;
+    if (!m->has_mtp || m->n_past + 2 > m->n_ctx || tok < 0 || tok >= m->n_vocab) return -1;
     if (g->mtp_pending) {   // the entry of the last evaluated position, with tok
         float *lg = qwen4_mtp_eval(m, &tok, 1);
         if (!lg) return -1;
-        g->draft = argmax(lg, V);
+        g->draft = qwen4_sample(lg, V, g->temp, g->seed, m->n_past + 1);
     }
     uint32_t so = g->i_tok + T_MAX;
     int32_t *sp = (int32_t *)g->I.contents + so, blk[2] = { tok, g->draft };
     sp[0] = g->draft;
     gather_block(m, blk, 2, 0);
     pass b = { .m = m, .g = g, .T = 2, .pos0 = m->n_past, .ckpt = 1 };
-    b.cb = encode_block_open(m, &b, 0, 2);
-    argmax_gpu(&b, g->logits, so + 2);
-    concurrent(&b); argmax_gpu(&b, g->logits + V, so + 1);
+    b.cb = encode_block_open(m, &b, 0, 2, 0);
+    argmax_gpu(&b, g->logits, so + 2, b.pos0 + 1);
+    concurrent(&b); argmax_gpu(&b, g->logits + V, so + 1, b.pos0 + 2);
     encode_mtp(&b, g->res, 2, b.pos0, so);
-    argmax_gpu(&b, g->mtp_logits, so + 3);
+    argmax_gpu(&b, g->mtp_logits, so + 3, b.pos0 + 3);
     [b.e endEncoding]; [b.cb commit];
     m->n_past += 2; g->last_T = 2;
     if (finish(b.cb)) return -1;
@@ -541,7 +592,7 @@ int qwen4_spec_next(qwen4 *m, int32_t tok, int32_t out[2]) {
         [bl endEncoding];
         b.e = new_encoder(b.cb); b.ckpt = 0;
         encode_mtp(&b, g->res, 1, b.pos0, so);
-        argmax_gpu(&b, g->mtp_logits, so + 3);
+        argmax_gpu(&b, g->mtp_logits, so + 3, b.pos0 + 2);
         [b.e endEncoding]; [b.cb commit];
         if (finish(b.cb)) return -1;
     }
@@ -549,3 +600,21 @@ int qwen4_spec_next(qwen4 *m, int32_t tok, int32_t out[2]) {
     return n;
 }
 
+// As qwen4_eval_gpu: after a GPU failure, rebuild the state up to tok's position and retry once.
+int qwen4_spec_next(qwen4 *m, int32_t tok, int32_t out[2]) {
+    int p0 = m->n_past;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        gpu_failed = 0;
+        int r = spec_once(m, tok, out);
+        if (r >= 0 || !gpu_failed || recover(m, p0)) return r;
+    }
+    return -1;
+}
+
+float qwen4_gpu_router_margin(const qwen4 *m, int pos, uint32_t *route) {
+    gpu *g = m->gpu;
+    if (!g || pos < 0 || pos >= m->n_ctx) { if (route) *route = 0; return INFINITY; }
+    const uint32_t *r = (const uint32_t *)g->rmg.contents + 2 * pos;
+    if (route) *route = r[1];
+    return ((const float *)r)[0];
+}

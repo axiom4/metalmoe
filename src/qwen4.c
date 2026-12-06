@@ -1,6 +1,7 @@
 // Qwen4-35B-A3B forward pass, one token at a time, float32 activations, weights read from mmap.
 // Reference: llama.cpp src/models/qwen4exp.cpp (graph), ggml-cpu ops (gated delta net, rope, ssm_conv).
 #include "qwen4_internal.h"
+#include "gpu_params.h"
 #include "quant.h"
 #include <dispatch/dispatch.h>
 #include <math.h>
@@ -27,49 +28,91 @@ static uint64_t kv_u(qwen4 *m, const char *k) {
     return v->type == GT_F32 || v->type == GT_F64 ? (uint64_t)v->v.f : v->v.u;
 }
 static float kv_f(qwen4 *m, const char *k) { const gkv *v = gguf_find(&m->shard[0], k); return v ? (float)v->v.f : 0; }
-static const gkv *kv_arr(qwen4 *m, const char *k) { return gguf_find(&m->shard[0], k); }
 static float *falloc(size_t n) { float *p = calloc(n, sizeof(float)); if (!p) { fprintf(stderr, "oom\n"); exit(1); } return p; }
+
+// The model file is input: every value that sizes an array or indexes memory is checked before use.
+static void need(int ok, const char *what) { if (!ok) { fprintf(stderr, "bad model: %s\n", what); exit(1); } }
+static const gkv *arr_of(const gguf *g, const char *k, int et, uint64_t n) {
+    const gkv *v = gguf_find(g, k);
+    need(v && v->type == GT_ARR && v->v.a.et == et && v->v.a.n >= n, k);
+    return v;
+}
+// a weight of the expected shape (ne2 = 1 for matrices, ne1 = ne2 = 1 for vectors)
+static W shaped(W w, const char *name, int64_t ne0, int64_t ne1, int64_t ne2) {
+    if (w.d && (w.ne0 != ne0 || w.ne1 != ne1 || w.ne2 != ne2)) {
+        fprintf(stderr, "bad model: %s is [%lld,%lld,%lld], expected [%lld,%lld,%lld]\n", name, (long long)w.ne0,
+                (long long)w.ne1, (long long)w.ne2, (long long)ne0, (long long)ne1, (long long)ne2);
+        exit(1);
+    }
+    return w;
+}
+#define GETL(field, suffix, a, b, c) l->field = shaped(getl(m, il, suffix, 1), suffix, a, b, c)
 
 static void load_layer(qwen4 *m, int il) {
     layer *l = &m->L[il];
-    l->hc_attn_norm = getl(m, il, "hc_attn_norm.weight", 1);
-    l->hc_attn_up = getl(m, il, "hc_attn_up.weight", 1);
-    l->hc_attn_down_inject = getl(m, il, "hc_attn_down_inject.weight", 1);
-    l->hc_ffn_norm = getl(m, il, "hc_ffn_norm.weight", 1);
-    l->hc_ffn_up = getl(m, il, "hc_ffn_up.weight", 1);
-    l->hc_ffn_down_inject = getl(m, il, "hc_ffn_down_inject.weight", 1);
+    int64_t E = m->n_embd, HD = E * m->hc, LR = m->hc_lr, Dk = m->ssm_d_state, VD = Dk * m->ssm_dt_rank;
+    int64_t C = 2 * Dk * m->ssm_n_group + VD, QD = (int64_t)m->n_head * m->head_dim, KD = (int64_t)m->n_head_kv * m->head_dim;
+    GETL(hc_attn_norm, "hc_attn_norm.weight", HD, 1, 1);
+    GETL(hc_attn_up, "hc_attn_up.weight", LR, HD, 1);
+    GETL(hc_attn_down_inject, "hc_attn_down_inject.weight", HD, LR + m->hc, 1);
+    GETL(hc_ffn_norm, "hc_ffn_norm.weight", HD, 1, 1);
+    GETL(hc_ffn_up, "hc_ffn_up.weight", LR, HD, 1);
+    GETL(hc_ffn_down_inject, "hc_ffn_down_inject.weight", HD, LR + m->hc, 1);
     if (l->recurrent) {
-        l->qkvz = getl(m, il, "attn_qkv_gate.weight", 1);
-        l->conv1d = getl(m, il, "ssm_conv1d.weight", 1);
-        l->dt_bias = getl(m, il, "ssm_dt.bias", 1);
-        l->ssm_a = getl(m, il, "ssm_a", 1);
-        l->beta_alpha = getl(m, il, "ssm_beta_alpha.weight", 1);
-        l->ssm_norm = getl(m, il, "ssm_norm.weight", 1);
-        l->ssm_out = getl(m, il, "ssm_out.weight", 1);
+        GETL(qkvz, "attn_qkv_gate.weight", E, C + VD, 1);
+        GETL(conv1d, "ssm_conv1d.weight", m->ssm_conv_k, C, 1);
+        GETL(dt_bias, "ssm_dt.bias", m->ssm_dt_rank, 1, 1);
+        GETL(ssm_a, "ssm_a", m->ssm_dt_rank, 1, 1);
+        GETL(beta_alpha, "ssm_beta_alpha.weight", E, 2 * m->ssm_dt_rank, 1);
+        GETL(ssm_norm, "ssm_norm.weight", Dk, 1, 1);
+        GETL(ssm_out, "ssm_out.weight", VD, E, 1);
     } else {
-        l->wq = getl(m, il, "attn_q.weight", 1); l->wk = getl(m, il, "attn_k.weight", 1);
-        l->wv = getl(m, il, "attn_v.weight", 1); l->wo = getl(m, il, "attn_output.weight", 1);
-        l->q_norm = getl(m, il, "attn_q_norm.weight", 1); l->k_norm = getl(m, il, "attn_k_norm.weight", 1);
+        GETL(wq, "attn_q.weight", E, 2 * QD, 1); GETL(wk, "attn_k.weight", E, KD, 1);
+        GETL(wv, "attn_v.weight", E, KD, 1); GETL(wo, "attn_output.weight", QD, E, 1);
+        GETL(q_norm, "attn_q_norm.weight", m->head_dim, 1, 1); GETL(k_norm, "attn_k_norm.weight", m->head_dim, 1, 1);
         if (l->compress > 0) {
-            l->idx_q = getl(m, il, "indexer.q_proj.weight", 1); l->idx_k = getl(m, il, "indexer.k_proj.weight", 1);
-            l->idx_qn = getl(m, il, "indexer.q_norm.weight", 1); l->idx_kn = getl(m, il, "indexer.k_norm.weight", 1);
+            GETL(idx_q, "indexer.q_proj.weight", E, (int64_t)m->idx_n_head * m->idx_dim, 1);
+            GETL(idx_k, "indexer.k_proj.weight", E, m->idx_dim, 1);
+            GETL(idx_qn, "indexer.q_norm.weight", m->idx_dim, 1, 1); GETL(idx_kn, "indexer.k_norm.weight", m->idx_dim, 1, 1);
         }
     }
     if (l->ple) {
-        l->ple_key = getl(m, il, "ple_key.weight", 1); l->ple_value = getl(m, il, "ple_value.weight", 1);
-        l->ple_norm_key = getl(m, il, "ple_norm_key.weight", 1);
-        l->ple_norm_query = getl(m, il, "ple_norm_query.weight", 1);
-        l->ple_norm_conv = getl(m, il, "ple_norm_conv.weight", 1);
-        l->ple_conv1d = getl(m, il, "ple_conv1d.weight", 1);
+        int64_t NPLE = (int64_t)m->ple_n_heads * m->ple_head_dim;
+        GETL(ple_key, "ple_key.weight", NPLE, HD, 1); GETL(ple_value, "ple_value.weight", NPLE, E, 1);
+        GETL(ple_norm_key, "ple_norm_key.weight", HD, 1, 1);
+        GETL(ple_norm_query, "ple_norm_query.weight", HD, 1, 1);
+        GETL(ple_norm_conv, "ple_norm_conv.weight", HD, 1, 1);
+        GETL(ple_conv1d, "ple_conv1d.weight", m->ple_conv_k, HD, 1);
     }
-    l->gate_inp = getl(m, il, "ffn_gate_inp.weight", 1);
-    l->gate_exps = getl(m, il, "ffn_gate_exps.weight", 1);
-    l->up_exps = getl(m, il, "ffn_up_exps.weight", 1);
-    l->down_exps = getl(m, il, "ffn_down_exps.weight", 1);
-    l->gate_inp_shexp = getl(m, il, "ffn_gate_inp_shexp.weight", 1);
-    l->gate_shexp = getl(m, il, "ffn_gate_shexp.weight", 1);
-    l->up_shexp = getl(m, il, "ffn_up_shexp.weight", 1);
-    l->down_shexp = getl(m, il, "ffn_down_shexp.weight", 1);
+    GETL(gate_inp, "ffn_gate_inp.weight", E, m->n_expert, 1);
+    GETL(gate_exps, "ffn_gate_exps.weight", E, m->n_ff_exp, m->n_expert);
+    GETL(up_exps, "ffn_up_exps.weight", E, m->n_ff_exp, m->n_expert);
+    GETL(down_exps, "ffn_down_exps.weight", m->n_ff_exp, E, m->n_expert);
+    GETL(gate_inp_shexp, "ffn_gate_inp_shexp.weight", E, 1, 1);
+    GETL(gate_shexp, "ffn_gate_shexp.weight", E, m->n_ff_shexp, 1);
+    GETL(up_shexp, "ffn_up_shexp.weight", E, m->n_ff_shexp, 1);
+    GETL(down_shexp, "ffn_down_shexp.weight", m->n_ff_shexp, E, 1);
+}
+
+// Sizes the code and the kernels hold in fixed arrays or threadgroups (see the arrays they index).
+static void check_hparams(qwen4 *m) {
+    need(m->n_layer > 0 && m->n_layer < MAX_LAYERS, "block_count (1..63: one slot stays for the MTP layer)");
+    need(m->n_embd > 0 && m->n_embd % 256 == 0, "embedding_length (a multiple of 256)");
+    need(m->hc > 0 && m->hc <= 16 && m->hc_lr > 0 && m->hc_lr % 32 == 0, "hyper_connection count (<= 16) / low_rank");
+    need(m->n_head > 0 && m->n_head_kv > 0 && m->n_head % m->n_head_kv == 0 && m->n_head / m->n_head_kv <= 32, "head counts");
+    need(m->head_dim > 0 && m->head_dim <= 256 && m->head_dim % 32 == 0, "key_length (<= 256, a multiple of 32)");
+    need(m->n_rot > 0 && m->n_rot <= m->head_dim && m->n_rot % 2 == 0 && m->n_rot <= m->idx_dim, "rope dimension_count");
+    need(m->idx_n_head > 0 && m->idx_dim > 0 && m->idx_dim <= 256 && m->idx_dim % 4 == 0 &&
+         m->idx_n_head * m->idx_dim <= 1024 && m->idx_top_k > 0, "indexer sizes");
+    need(m->n_expert > 0 && m->n_expert <= 256 && m->n_expert_used > 0 && m->n_expert_used <= m->n_expert &&
+         m->n_expert_used <= 64, "expert counts (<= 256, used <= 64)");
+    need(m->n_ff_exp > 0 && m->n_ff_exp % 256 == 0 && m->n_ff_shexp > 0 && m->n_ff_shexp % 256 == 0, "expert widths");
+    need(m->ssm_conv_k >= 2 && m->ssm_conv_k <= 9, "ssm conv_kernel (2..9)");
+    need(m->ssm_d_state > 0 && m->ssm_d_state <= 128 && m->ssm_d_state % 32 == 0, "ssm state_size (<= 128)");
+    need(m->ssm_n_group > 0 && m->ssm_dt_rank > 0 && m->ssm_dt_rank <= 64 && m->ssm_dt_rank % m->ssm_n_group == 0, "ssm heads");
+    need(m->ple_ngram >= 2 && m->ple_ngram <= 8 && m->ple_heads_per_ngram > 0 && m->ple_n_heads <= 32, "ple n-gram sizes");
+    need(m->ple_conv_k >= 2 && (m->ple_conv_k - 1) * m->ple_ngram <= 16, "ple conv history (<= 16 rows)");
+    need(m->ple_head_dim > 0 && m->ple_head_dim % 32 == 0, "ple head dim");
 }
 
 qwen4 *qwen4_load(const char *path, int n_ctx) {
@@ -77,6 +120,7 @@ qwen4 *qwen4_load(const char *path, int n_ctx) {
     if (gguf_open(&m->shard[0], path)) { fprintf(stderr, "cannot open %s\n", path); return NULL; }
     m->n_shards = 1;
     const gkv *sc = gguf_find(&m->shard[0], "split.count");
+    need(n_ctx > 0, "n_ctx");
     if (sc && sc->v.u > 1) {                       // …-00001-of-0000N.gguf -> open siblings
         const char *p = strstr(path, "-00001-of-");
         if (!p) { fprintf(stderr, "split model: pass the -00001-of- shard\n"); return NULL; }
@@ -101,34 +145,52 @@ qwen4 *qwen4_load(const char *path, int n_ctx) {
     m->ple_conv_k = kv_u(m, A "ple.conv_kernel"); m->ple_eos = kv_u(m, A "ple.eos_token_id");
     m->ple_head_dim = kv_u(m, A "embedding_length_per_layer_input");
     m->ple_n_heads = (m->ple_ngram - 1) * m->ple_heads_per_ngram;
-    memcpy(m->ple_mult, kv_arr(m, A "ple.layer_multipliers")->v.a.p, m->ple_ngram * 8);
-    memcpy(m->ple_off, kv_arr(m, A "ple.head_offsets")->v.a.p, m->ple_n_heads * 8);
-    memcpy(m->ple_vsz, kv_arr(m, A "ple.head_vocab_sizes")->v.a.p, m->ple_n_heads * 8);
-    const gkv *rl = kv_arr(m, A "attention.recurrent_layers"), *cr = kv_arr(m, A "attention.compress_ratios"),
-              *pl = kv_arr(m, A "ple.layers");
+    check_hparams(m);
+    const gguf *g0 = &m->shard[0];
+    memcpy(m->ple_mult, arr_of(g0, A "ple.layer_multipliers", GT_U64, m->ple_ngram)->v.a.p, m->ple_ngram * 8);
+    memcpy(m->ple_off, arr_of(g0, A "ple.head_offsets", GT_U64, m->ple_n_heads)->v.a.p, m->ple_n_heads * 8);
+    memcpy(m->ple_vsz, arr_of(g0, A "ple.head_vocab_sizes", GT_U64, m->ple_n_heads)->v.a.p, m->ple_n_heads * 8);
+    const gkv *rl = arr_of(g0, A "attention.recurrent_layers", GT_BOOL, m->n_layer),
+              *cr = arr_of(g0, A "attention.compress_ratios", GT_I32, m->n_layer), *pl = arr_of(g0, A "ple.layers", GT_I32, 0);
     for (int i = 0; i < m->n_layer; i++) {
-        m->L[i].recurrent = rl->v.a.p[i];
-        m->L[i].compress = ((const int32_t *)cr->v.a.p)[i];
+        m->L[i].recurrent = rl->v.a.p[i] != 0;
+        int32_t c; memcpy(&c, cr->v.a.p + 4 * i, 4);
+        need(c >= 0 && c <= 64 && (c == 0 || 4 % c == 0), "compress_ratios (0, 1, 2 or 4: pools tile the attention key chunks)");
+        m->L[i].compress = m->L[i].recurrent ? 0 : c;
     }
-    for (uint64_t i = 0; i < pl->v.a.n; i++) m->L[((const int32_t *)pl->v.a.p)[i]].ple = 1;
+    for (uint64_t i = 0; i < pl->v.a.n; i++) {
+        int32_t il; memcpy(&il, pl->v.a.p + 4 * i, 4);
+        need(il >= 0 && il < m->n_layer, "ple.layers index");
+        m->L[il].ple = 1;
+    }
     #undef A
 
     m->tok = tok_load(&m->shard[0]);
+    need(m->tok != NULL, "tokenizer");
     m->tok_embd = get(m, "token_embd.weight", 1);
     m->n_vocab = (int)m->tok_embd.ne1;
-    m->output = get(m, "output.weight", 0);
+    need(m->tok_embd.ne0 == m->n_embd && m->tok_embd.ne2 == 1 && m->n_vocab > 0 && tok_n_vocab(m->tok) <= m->n_vocab,
+         "token_embd shape / vocabulary");
+    int64_t E = m->n_embd, HD = E * m->hc;
+    m->output = shaped(get(m, "output.weight", 0), "output.weight", E, m->n_vocab, 1);
     if (!m->output.d) m->output = m->tok_embd;
-    m->out_hc_norm = get(m, "output_hc_norm.weight", 1);
-    m->out_hc_down = get(m, "output_hc_down.weight", 1);
-    m->out_hc_up = get(m, "output_hc_up.weight", 1);
+    m->out_hc_norm = shaped(get(m, "output_hc_norm.weight", 1), "output_hc_norm.weight", HD, 1, 1);
+    m->out_hc_down = shaped(get(m, "output_hc_down.weight", 1), "output_hc_down.weight", HD, m->hc_lr, 1);
+    m->out_hc_up = shaped(get(m, "output_hc_up.weight", 1), "output_hc_up.weight", m->hc_lr, HD, 1);
     m->ple_table = get(m, "per_layer_token_embd.weight", 1);
+    need(m->ple_table.ne0 == m->ple_head_dim && m->ple_table.ne2 == 1, "per_layer_token_embd shape");
+    for (int h = 0; h < m->ple_n_heads; h++)   // every hashed row (mod vsz, plus the offset) inside the table
+        need(m->ple_vsz[h] > 0 && m->ple_off[h] <= (uint64_t)m->ple_table.ne1 &&
+             m->ple_vsz[h] <= (uint64_t)m->ple_table.ne1 - m->ple_off[h], "ple head offsets / vocab sizes");
 
     for (int il = 0; il < m->n_layer; il++) load_layer(m, il);
 
     m->n_ctx = n_ctx;
     m->tokens = calloc(n_ctx, sizeof(int32_t));
+    m->rmargin = falloc(n_ctx); m->route = calloc(n_ctx, sizeof(uint32_t));
     m->conv_state = calloc(m->n_layer, sizeof(float *)); m->ssm_state = calloc(m->n_layer, sizeof(float *));
     m->kcache = calloc(m->n_layer, sizeof(float *)); m->vcache = calloc(m->n_layer, sizeof(float *));
+    m->ikr = calloc(m->n_layer, sizeof(float *)); m->ikp = calloc(m->n_layer, sizeof(float *));
     int conv_ch = m->ssm_d_state * m->ssm_n_group * 2 + m->ssm_d_state * m->ssm_dt_rank;
     for (int il = 0; il < m->n_layer; il++) {
         if (m->L[il].recurrent) {
@@ -138,6 +200,10 @@ qwen4 *qwen4_load(const char *path, int n_ctx) {
             // shortcut: f32 KV cache, ~40 KB/token over 10 layers; switch to f16 when n_ctx grows
             m->kcache[il] = falloc((size_t)n_ctx * m->n_head_kv * m->head_dim);
             m->vcache[il] = falloc((size_t)n_ctx * m->n_head_kv * m->head_dim);
+            if (m->L[il].compress > 0) {
+                m->ikr[il] = falloc((size_t)m->L[il].compress * m->idx_dim);
+                m->ikp[il] = falloc((size_t)(n_ctx / m->L[il].compress + 1) * m->idx_dim);
+            }
         }
     }
     m->ple_hist = falloc((size_t)(m->ple_conv_k - 1) * m->ple_ngram * m->hc * m->n_embd);
@@ -153,13 +219,20 @@ int qwen4_load_mtp(qwen4 *m, const char *path) {
     if (gguf_open(f, path)) { fprintf(stderr, "cannot open %s\n", path); return -1; }
     m->n_shards++;
     const gkv *cr = gguf_find(f, "qwen4exp.attention.compress_ratios");
-    if (!cr || cr->v.a.n <= (uint64_t)m->n_layer) { fprintf(stderr, "%s: no nextn layer\n", path); return -1; }
-    int il = m->n_layer;
-    m->L[il] = (layer){ .compress = ((const int32_t *)cr->v.a.p)[il] };
+    if (!cr || cr->type != GT_ARR || cr->v.a.et != GT_I32 || cr->v.a.n <= (uint64_t)m->n_layer) {
+        fprintf(stderr, "%s: no nextn layer\n", path); return -1;
+    }
+    int il = m->n_layer; int32_t c; memcpy(&c, cr->v.a.p + 4 * il, 4);
+    need(c >= 0 && c <= 64 && (c == 0 || 4 % c == 0), "nextn compress ratio");
+    m->L[il] = (layer){ .compress = c };
     load_layer(m, il);
-    m->mtp_eh = getl(m, il, "nextn.eh_proj.weight", 1); m->mtp_enorm = getl(m, il, "nextn.enorm.weight", 1);
-    m->mtp_hnorm = getl(m, il, "nextn.hnorm.weight", 1); m->mtp_head_norm = getl(m, il, "nextn.hc_head_norm.weight", 1);
-    m->mtp_head_down = getl(m, il, "nextn.hc_head_down.weight", 1); m->mtp_head_up = getl(m, il, "nextn.hc_head_up.weight", 1);
+    int64_t E = m->n_embd, HD = E * m->hc;
+    m->mtp_eh = shaped(getl(m, il, "nextn.eh_proj.weight", 1), "nextn.eh_proj.weight", 2 * E, E, 1);
+    m->mtp_enorm = shaped(getl(m, il, "nextn.enorm.weight", 1), "nextn.enorm.weight", E, 1, 1);
+    m->mtp_hnorm = shaped(getl(m, il, "nextn.hnorm.weight", 1), "nextn.hnorm.weight", HD, 1, 1);
+    m->mtp_head_norm = shaped(getl(m, il, "nextn.hc_head_norm.weight", 1), "nextn.hc_head_norm.weight", HD, 1, 1);
+    m->mtp_head_down = shaped(getl(m, il, "nextn.hc_head_down.weight", 1), "nextn.hc_head_down.weight", HD, m->hc_lr, 1);
+    m->mtp_head_up = shaped(getl(m, il, "nextn.hc_head_up.weight", 1), "nextn.hc_head_up.weight", m->hc_lr, HD, 1);
     m->has_mtp = 1;
     // fault its pages in now, in parallel: each draft picks new experts, and a cold page costs more than the layer
     // (decode steps of 3.5 ms turned into 33 ms). token_embd / output are the main model's: skip the copies.
@@ -354,7 +427,41 @@ static void linear_attn(qwen4 *m, int il, const float *x, float *out) {
     free(qkvz); free(ba); free(w); free(conv); free(o);
 }
 
-// dense causal attention. shortcut: exact QSA equivalent while n_past <= indexer_top_k (2048); add the indexer for longer contexts
+static int cmp_desc(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return (x < y) - (x > y); }
+
+// QSA indexer, as the GPU: cache the raw key; when a pool completes, its key is the mean of the raw keys, RMS-normed,
+// roped at its first cell. A token that sees more than top_pools complete pools scores them by sum_h relu(q_h . key_j) / sqrt(D)
+// and attends the top ones (ties: first in pool order) plus its incomplete tail. Returns 1 with the bitmap in sel, else dense.
+static int indexer(qwen4 *m, int il, const float *x, uint32_t **sel) {
+    layer *l = &m->L[il];
+    int D = m->idx_dim, NH = m->idx_n_head, kp = l->compress, pos = m->n_past, top = m->idx_top_k / kp, nv = (pos + 1) / kp;
+    float w[256], *kr = m->ikr[il];
+    mv(&l->idx_k, x, kr + (size_t)(pos % kp) * D);
+    if ((pos + 1) % kp == 0) {   // pool nv - 1 complete
+        float *k = m->ikp[il] + (size_t)(nv - 1) * D;
+        for (int i = 0; i < D; i++) { float s = 0; for (int t = 0; t < kp; t++) s += kr[t * D + i]; k[i] = s / kp; }
+        wvec(&l->idx_kn, w, D); rmsnorm(k, k, w, D, m->eps); rope(k, (nv - 1) * kp, m->n_rot, m->rope_base);
+    }
+    if (nv <= top) return 0;
+    float *q = falloc((size_t)NH * D), scale = 1.0f / sqrtf((float)D);
+    mv(&l->idx_q, x, q); wvec(&l->idx_qn, w, D);
+    for (int h = 0; h < NH; h++) { rmsnorm(q + h * D, q + h * D, w, D, m->eps); rope(q + h * D, pos, m->n_rot, m->rope_base); }
+    uint64_t *key = malloc(sizeof *key * nv);   // score bits (>= 0, so they order like the values), then pool order
+    if (!key) { fprintf(stderr, "oom\n"); exit(1); }
+    for (int j = 0; j < nv; j++) {
+        const float *k = m->ikp[il] + (size_t)j * D; float tot = 0;
+        for (int h = 0; h < NH; h++) { float d = 0; for (int i = 0; i < D; i++) d += q[h * D + i] * k[i]; tot += fmaxf(d, 0); }
+        float s = tot * scale; uint32_t b; memcpy(&b, &s, 4);
+        key[j] = (uint64_t)b << 32 | (uint32_t)(0xffffffffu - j);
+    }
+    qsort(key, nv, sizeof *key, cmp_desc);
+    *sel = calloc((nv + 31) / 32, 4);
+    for (int i = 0; i < top; i++) { uint32_t j = 0xffffffffu - (uint32_t)key[i]; (*sel)[j >> 5] |= 1u << (j & 31); }
+    free(q); free(key);
+    return 1;
+}
+
+// causal attention over the keys the QSA indexer keeps (all of them while the token sees <= top_pools pools)
 static void full_attn(qwen4 *m, int il, const float *x, float *out) {
     layer *l = &m->L[il];
     int D = m->head_dim, NH = m->n_head, NKV = m->n_head_kv, pos = m->n_past, kvd = NKV * D;
@@ -370,11 +477,15 @@ static void full_attn(qwen4 *m, int il, const float *x, float *out) {
     }
     for (int h = 0; h < NKV; h++) { rmsnorm(kc + h * D, kc + h * D, kn, D, m->eps); rope(kc + h * D, pos, m->n_rot, m->rope_base); }
     float scale = 1.0f / sqrtf((float)D);
-    int n = pos + 1;
+    int n = pos + 1, kp = l->compress, nv = kp ? n / kp : 0;
+    uint32_t *sel = NULL;
+    if (kp > 0) indexer(m, il, x, &sel);
+    const uint32_t *bits = sel;   // blocks capture pointers
     dispatch_apply(NH, DISPATCH_APPLY_AUTO, ^(size_t h) {
         int kh = (int)h / (NH / NKV);
         float *sc = falloc(n), mx = -INFINITY, sum = 0;
         for (int t = 0; t < n; t++) {
+            if (bits && t / kp < nv && !(bits[t / kp / 32] >> (t / kp % 32) & 1)) { sc[t] = -INFINITY; continue; }
             const float *kt = m->kcache[il] + (size_t)t * kvd + kh * D; float s = 0;
             for (int i = 0; i < D; i++) s += q[h * D + i] * kt[i];
             sc[t] = s * scale; if (sc[t] > mx) mx = sc[t];
@@ -389,7 +500,7 @@ static void full_attn(qwen4 *m, int il, const float *x, float *out) {
         free(sc);
     });
     mv(&l->wo, att, out);
-    free(qf); free(q); free(gate); free(att);
+    free(qf); free(q); free(gate); free(att); free(sel);
 }
 
 // ---------------------------------------------------------------- MoE
@@ -421,6 +532,10 @@ static void moe(qwen4 *m, int il, const float *x, float *out) {
         }
         sel[k] = best; wsel[k] = lg[best]; wsum += wsel[k];
     }
+    float next = 0;   // margin to the best expert left out
+    for (int e = 0; e < NE; e++) { int u = 0; for (int j = 0; j < K; j++) u |= sel[j] == e; if (!u && lg[e] > next) next = lg[e]; }
+    m->rmargin[m->n_past] = fminf(m->rmargin[m->n_past], wsel[K - 1] - next);
+    for (int k = 0; k < K; k++) m->route[m->n_past] ^= route_hash(il, sel[k]);
     if (wsum < 6.103515625e-5f) wsum = 6.103515625e-5f;
     memset(out, 0, E * sizeof(float));
     size_t gu_bytes = row_bytes(l->gate_exps.type, E) * FF, d_bytes = row_bytes(l->down_exps.type, FF) * E;
@@ -439,9 +554,10 @@ static void moe(qwen4 *m, int il, const float *x, float *out) {
 
 // ---------------------------------------------------------------- forward
 float *qwen4_step(qwen4 *m, int32_t token) {
-    if (m->n_past >= m->n_ctx) return NULL;
+    if (m->n_past >= m->n_ctx || token < 0 || token >= m->n_vocab) return NULL;
     int E = m->n_embd, H = m->hc;
     m->tokens[m->n_past] = token;
+    m->rmargin[m->n_past] = INFINITY; m->route[m->n_past] = 0;
     float *res = falloc((size_t)H * E), *cur = falloc(E), *blk = falloc(E), inject[16];
     dequant_row(m->tok_embd.type, (const uint8_t *)m->tok_embd.d + (size_t)token * row_bytes(m->tok_embd.type, E), cur, E);
     for (int s = 0; s < H; s++) memcpy(res + s * E, cur, E * sizeof(float));
@@ -465,3 +581,18 @@ float *qwen4_step(qwen4 *m, int32_t token) {
 
 // test hook: the CPU and GPU paths keep separate state but share the token history and n_past
 void qwen4_set_n_past(qwen4 *m, int n) { m->n_past = n; }
+
+float qwen4_router_margin(const qwen4 *m, int pos, uint32_t *route) {
+    int in = pos >= 0 && pos < m->n_ctx;
+    if (route) *route = in ? m->route[pos] : 0;
+    return in ? m->rmargin[pos] : INFINITY;
+}
+
+int32_t qwen4_sample(const float *x, int n, float temp, uint64_t seed, int pos) {
+    float it = temp > 0 ? 1.0f / temp : 0, bv = -INFINITY; int b = 0;
+    for (int i = 0; i < n; i++) {   // as argmax_row: the first of the largest
+        float v = it > 0 ? x[i] * it + gumbel_noise((uint32_t)seed, (uint32_t)(seed >> 32), (uint32_t)pos, (uint32_t)i) : x[i];
+        if (v > bv) bv = v, b = i;
+    }
+    return b;
+}

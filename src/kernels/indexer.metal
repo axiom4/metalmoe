@@ -37,20 +37,20 @@ kernel void idx_pool(device const float *S [[buffer(1)]], device const float *kr
 }
 // threadgroup t (1024 threads): when the token sees more than top_pools pools, score them and set the bits of the top ones.
 // Scores are >= 0, so their bit patterns order like the values: radix-select the top_pools-th largest, keep everything
-// above it and the first ties in pool order.
+// above it and the first ties in pool order. The bits go straight into the token's row of sel (nw words, any context).
 kernel void idx_select(device const float *A [[buffer(0)]], device const float *kp [[buffer(1)]], device float *sc [[buffer(2)]],
-                       constant IDX &p [[buffer(3)]], device uint *sel [[buffer(4)]],
+                       constant IDX &p [[buffer(3)]], device atomic_uint *sel [[buffer(4)]],
                        uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                        uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float q[1024];
     threadgroup uint cnt[32];
-    threadgroup atomic_uint bits[1024];
     uint nv = (p.pos0 + t + 1) / p.kpool;
     if (nv <= p.top_pools) return;
     uint QD = p.NH * p.D;
+    device atomic_uint *bits = sel + (ulong)t * p.nw;
     for (uint i = tid; i < QD; i += 1024) q[i] = A[p.q_off + t * QD + i];
-    for (uint i = tid; i < p.nw; i += 1024) atomic_store_explicit(&bits[i], 0, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < (nv + 31) / 32; i += 1024) atomic_store_explicit(&bits[i], 0, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     device float *s = sc + (ulong)t * p.sc_stride;
     float scale = rsqrt((float)p.D);
     for (uint j = tid; j < nv; j += 1024) {
@@ -93,6 +93,4 @@ kernel void idx_select(device const float *A [[buffer(0)]], device const float *
         taken += all;
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = tid; i < p.nw; i += 1024) sel[(ulong)t * p.nw + i] = atomic_load_explicit(&bits[i], memory_order_relaxed);
 }
