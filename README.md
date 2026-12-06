@@ -202,6 +202,10 @@ experts), least recently used out. After each layer's router the command buffer 
 A loader thread reads the picks, `pread`s the missing experts into free slots, writes the slot table and releases
 the GPU. The expert matmuls read their weights through the table, so the output is bit-identical (`ecache_test`).
 
+Prefetch (pre-gating): alongside each layer's router the GPU also runs the next layer's router on the same input.
+After releasing the GPU, the loader starts reading those guesses in the background; the next handshake waits only
+for the guesses it actually picked, and slots still being filled are never evicted.
+
 ```mermaid
 sequenceDiagram
     participant GPU
@@ -212,19 +216,24 @@ sequenceDiagram
     T->>T: table lookup, LRU victims
     T->>F: pread missing experts into slots
     T->>GPU: event 2r+2 (table written)
+    T->>F: background pread of layer l+1 guesses
     GPU->>GPU: layer l experts via the table
 ```
 
-Measured on a busy machine (plain decode 31.7 ms per token, prefill 689 tok/s without the cache). Tokens without a
-miss cost the same as without the cache, so the 40 handshakes are cheap. Misses wait for the disk:
+Measured on a busy machine, so the baselines drift between runs (plain decode 27-32 ms per token without the
+cache). Tokens without a miss cost about the same as without the cache: the 40 handshakes are cheap. Misses wait
+for the disk:
 
-| cache | resident experts | decode | misses |
+| cache | resident experts | decode | synchronous misses |
 |---|---|---|---|
-| off | 18.1 GB | 31.7 ms/tok | - |
-| 12 GB | 12 GB | 39.5 ms/tok (+25%) | 1.7% (5.5 experts per token) |
-| 5 GB | 5 GB | 40.7 ms/tok (+28%) | 8.4% (27 per token) |
+| off | 18.1 GB | 27.2 ms/tok | - |
+| 12 GB | 12 GB | 36.3 ms/tok | 0.8% (2.6 experts per token) |
+| 5 GB | 5 GB | 38.3 ms/tok | 6.3% (20 per token) |
 
-Prefill with 5 GB: 509 tok/s (-26%). Reads go through the page cache, which macOS reclaims under pressure, unlike
+Prefetch, measured A/B in one session: prefill with 5 GB goes from 509 to 594 tok/s (658 without the cache) and
+decode with a 0.6 GB cache from 94 to 82 ms per token. At 8 GB decode does not change measurably (about 40 ms
+either way): of 10 guesses per token 6.7 are picked, but one layer of lead (~0.5 ms) is shorter than a read, and
+guessing 2 or 3 layers ahead was less precise and no faster. Reads go through the page cache, which macOS reclaims under pressure, unlike
 the wired buffers. `tools/expert_stats` measures usage on your own text.
 
 ## Speculative decoding with MTP
@@ -319,7 +328,7 @@ Environment variables:
   -1) with the state reset to empty.
 - **GGUF input**: the parser checks every size, offset, type and shape against the file and the hyperparameters
   against the kernels' limits. Weights themselves are not checked: NaNs in a tensor give NaN logits.
-- **Expert cache**: a miss stalls the GPU for one disk read per layer that has one. No prefetch: the next layer's
-  experts are only known after its router. The MTP layer's experts stay wired.
+- **Expert cache**: a miss stalls the GPU for one disk read per layer that has one. The prefetch guesses the next
+  layer's experts with one layer of lead, too short to hide a read in decode. The MTP layer's experts stay wired.
 - **CPU reference** runs the QSA indexer, but with f32 KV and serial sums: about 0.4 s per token, so long-context
   checks use the GPU paths against each other (`ctx_test`, `decode_long`, `sparse_cmp`).

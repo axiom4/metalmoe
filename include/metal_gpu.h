@@ -43,6 +43,7 @@ typedef struct {
              qf, kraw, vraw, q, qh, gt, att, attp,     // attention (qh: half q for fa; attp: split-K partials)
              kri, qi,                                  // indexer
              lg, w, ea, eb, eo, sa, sb, sh, sg,        // MoE: router, routed experts, shared expert
+             lg2, w2,                                  // expert cache prefetch: next layer's router on this input
              emb, pkey, pval, pgated, pnrm, logits,    // PLE, head
              mres, mtp_logits;                         // MTP: its residual streams (target rows stay in res), head
     id<MTLBuffer> rmg;        // per position: min over layers of the router's p_K - p_{K+1} (float bits), route signature
@@ -66,12 +67,12 @@ typedef struct {
     int mtp_pending, draft;   // MTP: the entry of the last position still to run; else the draft for the next token
     struct ecache *ec;        // expert cache (expert_cache.m), NULL when off
     id<MTLBuffer> pool;       // its slots: [slot][gate, up, down]
-    uint32_t i_tbl;           // its table in I: [layer][expert] -> slot
+    uint32_t i_tbl, i_pred;   // its table in I: [layer][expert] -> slot; the next layer's guessed picks [T][K]
 } gpu;
 
 typedef struct ecache ecache;
 size_t ecache_bytes(void);                         // QWEN4_EXPERT_CACHE_GB, 0: off
 int ecache_is_expert(const qwen4 *m, const void *d);   // a routed-expert tensor of a main layer
 void ecache_init(gpu *g, qwen4 *m);                // after the I buffer exists
-id<MTLComputeCommandEncoder> ecache_handshake(gpu *g, id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> e, int il, int n);
+id<MTLComputeCommandEncoder> ecache_handshake(gpu *g, id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> e, int il, int n, int pf);
 void ecache_release(gpu *g);

@@ -306,6 +306,9 @@ static void encode_moe(pass *b, int il) {
     concurrent(b); matmul(b, &l->up_shexp, g->cur, g->sb, T, 0, 0, 0);
     W gs = l->gate_inp_shexp; gs.ne1 = 1;   // the shared-expert gate: one output
     concurrent(b); matmul(b, &gs, g->cur, g->sg, T, 0, 1, 0);
+    // expert cache prefetch: the next layer's router on this layer's input guesses its picks (pre-gating)
+    int c = g->ec && il < m->n_layer, pf = c && il + 1 < m->n_layer;
+    if (pf) { concurrent(b); matmul_f32(b, &m->L[il + 1].gate_inp, g->cur, g->lg2, T, 0, 0, 0); }
     MOE p = { .NE = NE, .K = K, .E = E, .FF = FF, .T = T, .lg_off = g->lg, .ids_off = g->i_ids, .w_off = g->w,
               .a_off = g->ea, .b_off = g->eb, .n_ab = T * K * FF, .eo_off = g->eo, .sh_off = g->sh, .sg_off = g->sg,
               .out_off = g->blk, .list_off = g->i_list, .cnt_off = g->i_cnt, .list_stride = T_MAX,
@@ -315,15 +318,19 @@ static void encode_moe(pass *b, int il) {
     grid(b, g->swiglu, T * m->n_ff_shexp);
     bind(b, 0, g->act); bind(b, 1, g->I); ARGS(b, 2, p); bind(b, 3, g->rmg); bind(b, 4, g->ecnt);
     concurrent(b); run(b, g->router_topk, T, 256);
+    if (pf) {
+        MOE pp = p; pp.lg_off = g->lg2; pp.ids_off = g->i_pred; pp.w_off = g->w2; pp.mg_pos = ~0u;
+        ARGS(b, 2, pp);
+        concurrent(b); run(b, g->router_topk, T, 256);
+    }
     if (T > MV_MAX_T) {   // per-expert entry lists; for mh also their packed row offsets
         bind(b, 0, g->I); ARGS(b, 1, p);
         run(b, g->moe_lists, NE, 1024);
         if (g->tensor_mm) { ARGS(b, 2, g->i_offs); ARGS(b, 3, g->i_prow); run(b, g->moe_offs, 1, NE); }
     }
     stage(b, 7, "router");
-    int c = g->ec && il < m->n_layer;   // cached experts: wait until the service thread loaded this layer's picks
-    uint32_t tbl = g->i_tbl + il * NE;
-    if (c) b->e = ecache_handshake(g, b->cb, b->e, il, T * K);
+    uint32_t tbl = g->i_tbl + il * NE;   // cached experts: wait until the loader thread has this layer's picks
+    if (c) b->e = ecache_handshake(g, b->cb, b->e, il, T * K, pf);
     matmul_exp(b, &l->gate_exps, g->cur, g->ea, E, K, FF, c ? 0 : -1, tbl);
     concurrent(b); matmul_exp(b, &l->up_exps, g->cur, g->eb, E, K, FF, c ? 1 : -1, tbl);
     concurrent(b); matmul(b, &l->down_shexp, g->sa, g->sh, T, 0, 0, 0);

@@ -135,7 +135,7 @@ static void alloc_scratch(gpu *g, qwen4 *m) {
     g->qf = TZ(2 * QD); g->kraw = TZ(KD); g->vraw = TZ(KD); g->q = TZ(QD); g->qh = TZ(QD / 2); g->gt = TZ(QD); g->att = TZ(QD);
     g->attp = region(&top, (size_t)MV_MAX_T * m->n_head * ATT_SPLIT_CAP * (m->head_dim + 2));
     g->kri = TZ(m->idx_dim); g->qi = TZ((size_t)m->idx_n_head * m->idx_dim);
-    g->lg = TZ(m->n_expert); g->w = TZ(K); g->ea = TZ(K * FF); g->eb = TZ(K * FF); g->eo = TZ(K * E);
+    g->lg = TZ(m->n_expert); g->w = TZ(K); g->lg2 = TZ(m->n_expert); g->w2 = TZ(K); g->ea = TZ(K * FF); g->eb = TZ(K * FF); g->eo = TZ(K * E);
     g->sa = TZ(m->n_ff_shexp); g->sb = TZ(m->n_ff_shexp); g->sh = TZ(E); g->sg = TZ(1);
     g->emb = TZ(NPLE); g->pkey = TZ(HD); g->pval = TZ(E); g->pgated = TZ(HD); g->pnrm = TZ(HD);
     g->logits = region(&top, (size_t)MV_MAX_T * m->n_vocab); g->mtp_logits = region(&top, m->n_vocab);
@@ -145,8 +145,8 @@ static void alloc_scratch(gpu *g, qwen4 *m) {
 
     g->i_ids = 0; g->i_list = T_MAX * K; g->i_cnt = g->i_list + m->n_expert * T_MAX;
     g->i_offs = g->i_cnt + m->n_expert; g->i_prow = g->i_offs + m->n_expert; g->i_tok = g->i_prow + T_MAX * K;
-    g->i_tbl = g->i_tok + 2 * T_MAX + 1;
-    g->I = [g->dev newBufferWithLength:(g->i_tbl + (size_t)m->n_layer * m->n_expert) * 4 options:MTLResourceStorageModeShared];
+    g->i_tbl = g->i_tok + 2 * T_MAX + 1; g->i_pred = g->i_tbl + m->n_layer * m->n_expert;
+    g->I = [g->dev newBufferWithLength:(g->i_pred + (size_t)T_MAX * K) * 4 options:MTLResourceStorageModeShared];
     g->rmg = [g->dev newBufferWithLength:(size_t)m->n_ctx * 8 options:MTLResourceStorageModeShared];
     g->ecnt = [g->dev newBufferWithLength:(size_t)m->n_layer * m->n_expert * 4 options:MTLResourceStorageModeShared];
 

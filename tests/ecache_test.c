@@ -55,11 +55,12 @@ int main(int argc, char **argv) {
     run(m, toks, a, ps, nv, &ta);
     qwen4_gpu_swap(m, g_cache);
     run(m, toks, b, qs, nv, &tb);
-    uint64_t hits, loads; int slots;
-    qwen4_gpu_expert_cache_stats(m, &hits, &loads, &slots);
+    uint64_t hits, loads, pre, pre_used; int slots;
+    qwen4_gpu_expert_cache_stats(m, &hits, &loads, &slots, &pre, &pre_used);
     int same = !memcmp(a, b, sizeof(float) * nv * (N_GEN + 1)), spec_same = !ps || !memcmp(sa, sb, sizeof sa);
-    printf("cache %d slots: %llu routings, %llu loads (%.1f%%) | decode %.1f vs %.1f ms/tok | logits %s | spec %s\n",
-           slots, (unsigned long long)hits, (unsigned long long)loads, 100.0 * loads / (hits ? hits : 1), ta * 1e3, tb * 1e3,
+    printf("cache %d slots: %llu routings, %llu loads (%.1f%%), %llu prefetched (%llu used) | decode %.1f vs %.1f ms/tok | logits %s | spec %s\n",
+           slots, (unsigned long long)hits, (unsigned long long)loads, 100.0 * loads / (hits ? hits : 1),
+           (unsigned long long)pre, (unsigned long long)pre_used, ta * 1e3, tb * 1e3,
            same ? "identical" : "DIFFER", ps ? (spec_same ? "identical" : "DIFFER") : "skipped");
     int ok = same && spec_same && slots > 0;
     printf(ok ? "OK\n" : "MISMATCH\n");
