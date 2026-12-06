@@ -1,7 +1,11 @@
-// GPU error recovery: a command buffer failure injected mid-decode must not change the generated tokens.
+// GPU error recovery: a command buffer failure injected mid-decode must not change the generated tokens, with an
+// image in the prompt too; a state restored from a snapshot holding image cells (their image not here) is dropped.
 // usage: recover_test model-00001.gguf [mtp.gguf]
 #include "qwen4.h"
+#include "qwen4_internal.h"
+#include "quant.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int argmax(const float *x, int n) { int b = 0; for (int i = 1; i < n; i++) if (x[i] > x[b]) b = i; return b; }
@@ -47,6 +51,28 @@ int main(int argc, char **argv) {
     int ok = qwen4_eval_gpu(m, toks, n) && argmax(qwen4_step_gpu(m, ref[0]), qwen4_n_vocab(m)) == ref[1];
     printf("prefill failure: %s\n", ok ? "recovered" : "FAILED");
     bad |= !ok;
+    // an image (2 x 2 cells: token embedding rows, so activations stay ordinary): replayed from its rows after a failure
+    const char *ip = "<|im_start|>user\n<|vision_start|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|vision_end|>"
+                     "What is this?<|im_end|>\n<|im_start|>assistant\n";
+    int32_t it[256]; int ni = tok_encode(qwen4_tok(m), ip, (int)strlen(ip), it, 256, 1);
+    size_t eb = 4 * (size_t)m->n_embd * sizeof(float);
+    float *rows = malloc(eb);
+    size_t rb = row_bytes(m->tok_embd.type, m->n_embd);
+    for (int k = 0; k < 4; k++) dequant_row(m->tok_embd.type, (const uint8_t *)m->tok_embd.d + (size_t)(1000 + 2000 * k) * rb, rows + (size_t)k * m->n_embd, m->n_embd);
+    #define IMG() ({ float *e = malloc(eb); memcpy(e, rows, eb); qwen4_add_image(m, e, 2, 2); })
+    ok = !IMG() && !run(m, it, ni, 0, 0, ref) && !IMG() && !run(m, it, ni, 1, 0, got) && !memcmp(ref, got, sizeof ref);
+    printf("image prompt: %s after injected failure\n", ok ? "identical" : "DIFFERENT");
+    bad |= !ok;
+    // restored from a snapshot, the image gone (another conversation ran in between): recovery refuses
+    qwen4_gpu_reset(m);
+    qwen4_snap *s = !IMG() && qwen4_eval_gpu(m, it, ni) ? qwen4_gpu_snap(m, 1) : NULL;
+    qwen4_gpu_reset(m);
+    ok = s && qwen4_eval_gpu(m, toks, n) && !qwen4_gpu_restore(m, s);
+    qwen4_gpu_fail_next();
+    ok = ok && !qwen4_step_gpu(m, ref[0]) && qwen4_n_past(m) == 0;
+    printf("restored image cells: %s\n", ok ? "state dropped" : "WRONG (replayed without the image)");
+    bad |= !ok;
+    qwen4_snap_free(s);
     printf(bad ? "MISMATCH\n" : "OK\n");
     return bad;
 }

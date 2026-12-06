@@ -582,7 +582,14 @@ static float *eval_once(qwen4 *m, const int32_t *toks, int n) {
 
 // A failed command buffer leaves the state half-updated (positions advanced, recurrent states partly written).
 // Rebuild it from the token history: reset, then prefill positions 0 .. p0. 0 on success; else the state is empty.
+// Image cells replay from their image: one restored from a snapshot has none here, and the state is dropped instead.
 static int recover(qwen4 *m, int p0) {
+    for (int p = 0; p < p0; p++) {
+        if (m->tokens[p] != m->img_pad) continue;
+        int i = 0;
+        while (i < m->n_img && !(m->img[i].pos >= 0 && p >= m->img[i].pos && p < m->img[i].pos + m->img[i].n)) i++;
+        if (i == m->n_img) { fprintf(stderr, "GPU recovery: image cells without their image, state dropped\n"); qwen4_gpu_reset(m); return -1; }
+    }
     fprintf(stderr, "GPU recovery: replaying %d positions\n", p0);
     int32_t *hist = malloc((p0 + 1) * sizeof *hist);
     if (!hist) { qwen4_gpu_reset(m); return -1; }

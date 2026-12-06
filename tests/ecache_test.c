@@ -1,5 +1,5 @@
 // Expert cache: logits must be bit-identical with and without it. Two GPU engines share the model: one wires every
-// expert, one keeps them in a small cache (QWEN4_EXPERT_CACHE_GB, default 0.6: ~340 of 10240 experts, constant
+// expert, one keeps them in a small cache (QWEN4_EXPERT_CACHE_GB, here 0.6 when not set: ~340 of 10240 experts, constant
 // eviction). Prefill, plain decode and (with the MTP file) speculative decoding. With QWEN4_SHADOW the misses run on the
 // shadow experts, so logits cannot match: it checks the prefill logits correlate and reports greedy tokens in common;
 // QWEN4_SHADOW=self (the model's own experts as the shadow) must still be identical.
@@ -42,10 +42,12 @@ int main(int argc, char **argv) {
     static char text[1 << 20]; size_t len = fread(text, 1, sizeof text - 1, f); fclose(f);
     qwen4 *m = qwen4_load(argv[1], 2048);
     if (!m || (argc > 3 && qwen4_load_mtp(m, argv[3]))) return 1;
+    const char *gb0 = getenv("QWEN4_EXPERT_CACHE_GB");
+    char *gb = strdup(gb0 ? gb0 : "0.6");   // the cached engine's size; the full one is built without it
     unsetenv("QWEN4_EXPERT_CACHE_GB");
     if (qwen4_gpu_init(m)) return 1;
     void *g_full = qwen4_gpu_swap(m, NULL);   // keep it aside; the next init builds the cached engine
-    if (!getenv("ECACHE_GB")) setenv("QWEN4_EXPERT_CACHE_GB", "0.6", 1); else setenv("QWEN4_EXPERT_CACHE_GB", getenv("ECACHE_GB"), 1);
+    setenv("QWEN4_EXPERT_CACHE_GB", gb, 1);
     if (qwen4_gpu_init(m)) return 1;
     void *g_cache = qwen4_gpu_swap(m, g_full);
 

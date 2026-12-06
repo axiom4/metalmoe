@@ -408,7 +408,7 @@ Most tests take the first model shard; the ones marked llama.cpp need it install
 | `qsa_test model` | CPU QSA indexer vs GPU, with top_k lowered so pool selection runs from position 11 |
 | `recover_test model [mtp]` | injected GPU failures mid-decode (plain, speculative, first prefill): identical tokens |
 | `ctx_test model file` | the same logits at n_ctx 8192 and 140000 |
-| `ecache_test model file [mtp]` | expert cache (0.6 GB, constant eviction) vs every expert wired: bit-identical logits and speculative tokens |
+| `ecache_test model file [mtp]` | expert cache (`QWEN4_EXPERT_CACHE_GB`, 0.6 GB when not set: constant eviction) vs every expert wired: bit-identical logits and speculative tokens |
 | `gguf_test` | GGUF parser on a synthetic file: truncations and corruptions are rejected, no model |
 | `sample_test` | `qwen4_sample`: frequencies follow softmax(logits / t) (chi-square), determinism, min-p, top-k and top-p cuts, no model |
 | `snap_test model [mtp]` | snapshot restore without and with K/V rows and through a file: bit-identical logits; a truncated file is refused |
