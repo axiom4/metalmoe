@@ -58,10 +58,11 @@ for (;;) t = argmax(qwen4_step_gpu(m, t), qwen4_n_vocab(m));
 int32_t out[2];
 for (;;) { int k = qwen4_spec_next(m, t, out); /* emit out[0..k) */ t = out[k - 1]; }
 
-// sampling: temperature 0.7, min-p 0.05, seed 1. Plain decode samples with qwen4_sample at position
-// qwen4_n_past(m); qwen4_spec_next then returns exactly the same tokens
-qwen4_set_sampling(m, 0.7f, 0.05f, 1);
-t = qwen4_sample(qwen4_step_gpu(m, t), qwen4_n_vocab(m), 0.7f, 0.05f, 1, qwen4_n_past(m));
+// sampling: temperature 0.6, min-p 0.05, top-k 20, top-p 0.95, seed 1. Plain decode samples with qwen4_sample at
+// position qwen4_n_past(m); qwen4_spec_next then returns the same tokens (top-p sums exp on CPU and GPU: a token whose
+// cumulative probability falls within rounding of top_p could differ)
+qwen4_set_sampling(m, 0.6f, 0.05f, 20, 0.95f, 1);
+t = qwen4_sample(qwen4_step_gpu(m, t), qwen4_n_vocab(m), 0.6f, 0.05f, 20, 0.95f, 1, qwen4_n_past(m));
 
 // snapshots: back to an earlier position (kv 0: same history only; kv 1: also after a reset or another history)
 qwen4_snap *s = qwen4_gpu_snap(m, 1);
@@ -93,8 +94,8 @@ ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen4 CLAUDE_CODE_MAX_CONTEXT_TOKENS=65536 CLAUDE_
 |---|---|---|
 | `-p port` | 8090 | |
 | `-c n_ctx` | 65536 | context; give Claude Code the same value in `CLAUDE_CODE_MAX_CONTEXT_TOKENS` so it compacts in time (K/V and indexer: about 27 KB per position) |
-| `-t temp` | 0.6 | sampling temperature when the request gives none, with min-p 0.05 (0: greedy) |
-| `-e effort` | off | `low`, `high` or `xhigh`: the model reasons first when the request enables thinking, streamed as thinking blocks |
+| `-t temp` | 0.6 | sampling temperature when the request gives none (0: greedy); with top-k 20 and top-p 0.95 (Qwen's settings for thinking, the request's `top_k` / `top_p` replace them) and min-p 0.05 |
+| `-e effort` | high | `off`, `low`, `high` or `xhigh`: the model reasons first, streamed as thinking blocks, unless the request disables thinking; `off` never |
 | `-w url` | none | SearXNG instance for the web search server tool (Claude Code's WebSearch); without it the tool is not offered |
 | `-s dir` | none | keeps the system-prompt prefixes on disk (about 0.54 GB each, the 4 most recently used), so a new session after a restart starts after them |
 | `-k key` | none | requests must carry it in `x-api-key` or `Authorization: Bearer` (else 401) |
@@ -351,7 +352,7 @@ Most tests take the first model shard; the ones marked llama.cpp need it install
 | `ctx_test model file` | the same logits at n_ctx 8192 and 140000 |
 | `ecache_test model file [mtp]` | expert cache (0.6 GB, constant eviction) vs every expert wired: bit-identical logits and speculative tokens |
 | `gguf_test` | GGUF parser on a synthetic file: truncations and corruptions are rejected, no model |
-| `sample_test` | `qwen4_sample`: frequencies follow softmax(logits / t) (chi-square), determinism, min-p cut, no model |
+| `sample_test` | `qwen4_sample`: frequencies follow softmax(logits / t) (chi-square), determinism, min-p, top-k and top-p cuts, no model |
 | `snap_test model [mtp]` | snapshot restore without and with K/V rows and through a file: bit-identical logits; a truncated file is refused |
 | `qwen4_server --selftest` | chat template rendering vs Jinja, tool-call, thinking and stop-sequence stream parsing, domain filter, no model |
 | `gpu_bench model [n]` | decode speed and GPU time per token |
@@ -370,7 +371,7 @@ Environment variables:
 | `QWEN4_GPU=1` | `logits_test` checks the Metal path |
 | `REF_CPU=1` | `logits_test` runs llama.cpp on the CPU |
 | `SPEC_DIFF=1` | `spec_test` prints the per-row logit difference between verify rows and plain decode |
-| `SPEC_TEMP=t` | `spec_test` samples at temperature t (seed 1) on both paths |
+| `SPEC_TEMP=t` | `spec_test` samples at temperature t (seed 1, min-p 0.05) on both paths; `SPEC_TOPK` (20) and `SPEC_TOPP` (0.95) set top-k and top-p |
 | `QWEN4_EXPERT_CACHE_GB=n` | keep the routed experts in an n GB cache instead of wiring all 18.1 GB (see Expert cache) |
 
 ## Known limits
@@ -392,9 +393,12 @@ Environment variables:
   snapshots) do not fit next to an editor, a browser and Docker in 36 GB: macOS then evicts weight pages and reads
   them back, and one token can take seconds (measured: 33 s of prefill for 1 token, 0.6-4 tok/s decode, at 15 GB of
   swap). Lower `-c`, `QWEN4_EXPERT_CACHE_GB` or fewer open apps help; the code cannot.
-- **Claude Code**: its quality as a coding agent is the 35B-A3B model's, well below Claude. One request at a time:
-  subagents and side requests queue (batching several sequences would need a multi-sequence engine). No vision: the
-  GGUF has no image encoder, so images become a placeholder. Sampling has temperature and min-p, not top-k / top-p.
+- **Claude Code**: its quality as a coding agent is that of Qwen4-35B-A3B at Q4_K_M, below Claude. The server already
+  uses what costs no memory: thinking on by default and Qwen's sampling settings. Higher-precision weights (Q5_K_M,
+  Q6_K) would need q5_K / q6_K kernels and 5-9 GB more RAM, which this 36 GB machine does not have to spare. One
+  request at a time: subagents and side requests queue (batching several sequences would need a multi-sequence
+  engine). No vision: the GGUF has no image encoder, so images become a placeholder. Top-p looks at the 1024 most
+  likely tokens at most.
 - **Web search**: results are SearXNG's title, URL and snippet (the pages are not read); the settings enable bing,
   brave, duckduckgo, mojeek, startpage and wikipedia, of which bing, brave and duckduckgo answered here (qwant,
   yahoo and Google CSE failed TLS checks from the container). Queries leave the machine through those engines.

@@ -1,5 +1,6 @@
 // Speculative decoding with the MTP layer vs plain greedy decoding: same tokens expected; acceptance and speed.
-// usage: spec_test model-00001.gguf mtp.gguf [n_gen] [prompt]   (SPEC_TEMP=t: sampling at temperature t, seed 1)
+// usage: spec_test model-00001.gguf mtp.gguf [n_gen] [prompt]   (SPEC_TEMP=t: sampling at temperature t, seed 1,
+// min-p 0.05, top-k SPEC_TOPK (20), top-p SPEC_TOPP (0.95))
 #include "qwen4.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,8 +22,10 @@ int main(int argc, char **argv) {
     int32_t toks[4096], ref[4096], spec[4096];
     int n = tok_encode(qwen4_tok(m), prompt, (int)strlen(prompt), toks, 2048, 1), nv = qwen4_n_vocab(m);
     float temp = getenv("SPEC_TEMP") ? (float)atof(getenv("SPEC_TEMP")) : 0;
-    qwen4_set_sampling(m, temp, 0.05f, 1);
-    #define PICK(lg) qwen4_sample(lg, nv, temp, 0.05f, 1, qwen4_n_past(m))   // the plain path's token, as the spec path picks
+    int top_k = getenv("SPEC_TOPK") ? atoi(getenv("SPEC_TOPK")) : 20;
+    float top_p = getenv("SPEC_TOPP") ? (float)atof(getenv("SPEC_TOPP")) : 0.95f;
+    qwen4_set_sampling(m, temp, 0.05f, top_k, top_p, 1);
+    #define PICK(lg) qwen4_sample(lg, nv, temp, 0.05f, top_k, top_p, 1, qwen4_n_past(m))   // the plain path's token, as the spec path picks
 
     // warm-up, untimed: page in the weights and both paths' MTP / expert rows (a cold mmap costs more than decoding)
     for (int pass = 0; pass < 2; pass++) {

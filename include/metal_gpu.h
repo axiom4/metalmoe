@@ -63,7 +63,7 @@ typedef struct {
     id<MTLBuffer> hist;       // PLE conv history
     id<MTLBuffer> ck_conv[MAX_LAYERS], ck_ssm[MAX_LAYERS], ck_hist;   // MTP verify: recurrent states after its first token
     int last_T;               // tokens in the last block (its residual rows feed the MTP layer)
-    float temp, min_p; uint64_t seed;   // speculative decoding: temperature (0: greedy), min-p and seed, qwen4_set_sampling
+    float temp, min_p, top_p; int top_k; uint64_t seed;   // speculative decoding: temperature (0: greedy), min-p and seed, qwen4_set_sampling
     int mtp_pending, draft;   // MTP: the entry of the last position still to run; else the draft for the next token
     struct ecache *ec;        // expert cache (expert_cache.m), NULL when off
     id<MTLBuffer> pool;       // its slots: [slot][gate, up, down]

@@ -80,8 +80,13 @@ typedef struct {
 typedef struct { uint64_t w_off; uint32_t E, H, T, row_bytes, tok_off, e_off, en_off, hn_off, cat_off; } MTPP;
 // argmax_row: I[out_off] = first index of the largest of A[x_off .. x_off + n); inv_temp > 0: of
 // A * inv_temp + gumbel_noise(s0, s1, pos, i), a sample of softmax(A / temp) (Gumbel-max), among the tokens with
-// A * inv_temp >= max(A) * inv_temp + cut (min-p: cut = log(min_p), -inf keeps every token)
-typedef struct { uint32_t x_off, n, out_off; float inv_temp, cut; uint32_t s0, s1, pos; } AMX;
+// A * inv_temp >= max(A) * inv_temp + cut (min-p: cut = log(min_p), -inf keeps every token), and, as qwen4_sample,
+// among the top_k largest (0: all) and the top_p mass of those (1: all; top-p looks at the TOPP_MAX largest at most)
+typedef struct { uint32_t x_off, n, out_off; float inv_temp, cut; uint32_t s0, s1, pos, top_k; float top_p; } AMX;
+#define TOPP_MAX 1024
+// a float's bits as an unsigned key in the same order (no NaN): the k-th largest by radix select is exact
+static inline uint32_t fkey(uint32_t u) { return u & 0x80000000u ? ~u : u | 0x80000000u; }
+static inline uint32_t fkey_inv(uint32_t k) { return k & 0x80000000u ? k & 0x7FFFFFFFu : ~k; }
 static inline uint32_t mix32(uint32_t h) { h ^= h >> 16; h *= 0x7FEB352Du; h ^= h >> 15; h *= 0x846CA68Bu; return h ^ (h >> 16); }
 // Gumbel noise of token i at position pos: the same on CPU and GPU, so a sample depends only on (seed, pos, logits)
 static inline float gumbel_noise(uint32_t s0, uint32_t s1, uint32_t pos, uint32_t i) {
@@ -90,6 +95,13 @@ static inline float gumbel_noise(uint32_t s0, uint32_t s1, uint32_t pos, uint32_
     return -precise::log(-precise::log(u));
 #else
     return -logf(-logf(u));
+#endif
+}
+static inline float exp_p(float x) {
+#ifdef __METAL_VERSION__
+    return precise::exp(x);
+#else
+    return expf(x);
 #endif
 }
 

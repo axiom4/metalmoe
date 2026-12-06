@@ -588,12 +588,40 @@ float qwen4_router_margin(const qwen4 *m, int pos, uint32_t *route) {
     return in ? m->rmargin[pos] : INFINITY;
 }
 
-int32_t qwen4_sample(const float *x, int n, float temp, float min_p, uint64_t seed, int pos) {
+static int desc(const void *a, const void *b) { float x = *(const float *)a, y = *(const float *)b; return (x < y) - (x > y); }
+
+int32_t qwen4_sample(const float *x, int n, float temp, float min_p, int top_k, float top_p, uint64_t seed, int pos) {
     float it = temp > 0 ? 1.0f / temp : 0, bv = -INFINITY, lo = -INFINITY; int b = 0;
     if (it > 0 && min_p > 0) {   // as argmax_row: the largest logit, then the cut
         float mx = -INFINITY;
         for (int i = 0; i < n; i++) mx = fmaxf(mx, x[i]);
         lo = mx * it + logf(min_p);
+    }
+    int kk = top_k > 0 && top_k < n ? top_k : n;
+    if (!(top_p > 0)) top_p = 1;
+    if (top_p < 1 && kk > TOPP_MAX) kk = TOPP_MAX;
+    if (it > 0 && (kk < n || top_p < 1)) {   // as argmax_row: the kk-th largest by radix select, then top-p over the kk
+        uint32_t pre = 0, mask = 0, k = (uint32_t)kk, *key = malloc(sizeof *key * n);
+        for (int i = 0; i < n; i++) { uint32_t u; memcpy(&u, &x[i], 4); key[i] = fkey(u); }
+        for (int s = 24; s >= 0; s -= 8) {
+            uint32_t hist[256] = { 0 }, d = 255;
+            for (int i = 0; i < n; i++) if ((key[i] & mask) == pre) hist[(key[i] >> s) & 255]++;
+            while (hist[d] < k && d > 0) k -= hist[d--];
+            pre |= d << s; mask |= 255u << s;
+        }
+        uint32_t tb = fkey_inv(pre); float t; memcpy(&t, &tb, 4);
+        if (top_p >= 1) lo = fmaxf(lo, t * it);
+        else {
+            float top[TOPP_MAX]; int m = 0;
+            for (int i = 0; i < n; i++) if (key[i] > pre) top[m++] = x[i];
+            for (int i = 0; i < n && m < kk; i++) if (key[i] == pre) top[m++] = x[i];
+            qsort(top, m, sizeof *top, desc);
+            float y0 = top[0] * it, z = 0, c = 0, y = y0;
+            for (int i = 0; i < kk; i++) z += exp_p(top[i] * it - y0);
+            for (int i = 0; i < kk; i++) { y = top[i] * it; c += exp_p(y - y0); if (c >= top_p * z) break; }
+            lo = fmaxf(lo, y);
+        }
+        free(key);
     }
     for (int i = 0; i < n; i++) {   // as argmax_row: the first of the largest
         float v = x[i];

@@ -44,10 +44,11 @@ float *qwen4_mtp_eval(qwen4 *m, const int32_t *next, int n);
 int qwen4_spec_next(qwen4 *m, int32_t tok, int32_t out[2]);
 // The token at position pos (qwen4_n_past after evaluating the tokens before it) from its logits: greedy when
 // temp <= 0, else a sample of softmax(logits / temp) fixed by (seed, pos), among the tokens whose probability is at
-// least min_p times the largest (min_p <= 0: all). n: the vocabulary size.
-int32_t qwen4_sample(const float *logits, int n, float temp, float min_p, uint64_t seed, int pos);
+// least min_p times the largest (min_p <= 0: all), the top_k most likely (<= 0: all) and, of those, the fewest
+// holding top_p of their probability (outside (0, 1): all; looks at the 1024 most likely at most). n: the vocabulary size.
+int32_t qwen4_sample(const float *logits, int n, float temp, float min_p, int top_k, float top_p, uint64_t seed, int pos);
 // Sampling for qwen4_spec_next, after qwen4_gpu_init; temp 0 (the default): greedy.
-void qwen4_set_sampling(qwen4 *m, float temp, float min_p, uint64_t seed);
+void qwen4_set_sampling(qwen4 *m, float temp, float min_p, int top_k, float top_p, uint64_t seed);
 // Expert usage on the GPU path: [layer * n_expert + e] = tokens routed to expert e of layer, since qwen4_gpu_init.
 // Writable: zero it to start a new count.
 uint32_t *qwen4_gpu_expert_counts(qwen4 *m);

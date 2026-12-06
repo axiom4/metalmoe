@@ -790,7 +790,9 @@ static int plan(const int32_t *R, int n) {
 
 // ---------- requests ----------
 static const char *g_key;   // -k: the API key requests must carry
-static float g_temp = 0.6f, g_minp = 0.05f; static int g_ctx = 65536, g_mtp; static const char *g_effort = "off";
+// sampling defaults: Qwen's for thinking (temperature 0.6, top-k 20, top-p 0.95), with min-p 0.05
+static float g_temp = 0.6f, g_minp = 0.05f, g_topp = 0.95f; static int g_topk = 20, g_ctx = 65536, g_mtp;
+static const char *g_effort = "high";
 
 static void reply(int fd, int code, const char *type, const sb *body) {
     sb h = {0};
@@ -810,7 +812,7 @@ static void reply_error(int fd, int code, const char *type, const char *msg) {
 
 static const char *effort_of(const jv *req) {
     const char *ty = jgets(jget(req, "thinking"), "type");
-    return ty && strcmp(ty, "disabled") ? g_effort : "off";
+    return ty && !strcmp(ty, "disabled") ? "off" : g_effort;
 }
 
 static void messages(int fd, const jv *req) {
@@ -821,8 +823,9 @@ static void messages(int fd, const jv *req) {
     out_t o = { .fd = fd, .stream = st && st->t == J_TRUE };
     rnd r = { .t = t, .special = -1 };
     sb d = {0}, ping = {0};
-    const jv *te = jget(req, "temperature");
-    float temp = te && te->t == J_NUM ? (float)atof(te->s) : g_temp;
+    const jv *te = jget(req, "temperature"), *tk = jget(req, "top_k"), *tpj = jget(req, "top_p");
+    float temp = te && te->t == J_NUM ? (float)atof(te->s) : g_temp, top_p = tpj && tpj->t == J_NUM ? (float)atof(tpj->s) : g_topp;
+    int top_k = tk && tk->t == J_NUM ? atoi(tk->s) : g_topk;
     gen_t g = { .phase = strcmp(effort, "off") ? 0 : 1, .stops = jget(req, "stop_sequences") };
     render(&r, req, effort);
     int n = r.n;
@@ -873,10 +876,10 @@ static void messages(int fd, const jv *req) {
     const jv *ws = web_tool(tools), *mu = jget(ws, "max_uses");
     int max_uses = mu && mu->t == J_NUM ? atoi(mu->s) : 8, nsearch = 0, over = 0, nclient = 0, nout = 0;
     uint64_t seed = (uint64_t)arc4random() << 32 | arc4random();
-    qwen4_set_sampling(M, temp, g_minp, seed);
+    qwen4_set_sampling(M, temp, g_minp, top_k, top_p, seed);
     const char *stop = "end_turn";
     for (;;) {
-        int32_t pend[2] = { qwen4_sample(lg, V, temp, g_minp, seed, qwen4_n_past(M)) };
+        int32_t pend[2] = { qwen4_sample(lg, V, temp, g_minp, top_k, top_p, seed, qwen4_n_past(M)) };
         int np = 1, eog = 0;   // the end token: 1 met, 2 met and already evaluated (an accepted draft)
         for (;;) {
             for (int i = 0; i < np; i++) {
@@ -898,7 +901,7 @@ static void messages(int fd, const jv *req) {
                 pend[0] = nx[0]; pend[1] = nx[1]; np = k;
             } else {
                 if (!(lg = qwen4_step_gpu(M, last))) goto fail;
-                pend[0] = qwen4_sample(lg, V, temp, g_minp, seed, qwen4_n_past(M)); np = 1;
+                pend[0] = qwen4_sample(lg, V, temp, g_minp, top_k, top_p, seed, qwen4_n_past(M)); np = 1;
             }
         }
     round_end:
@@ -1158,7 +1161,7 @@ int main(int argc, char **argv) {
     struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     if (s < 0 || bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 16)) { perror("listen"); return 1; }
-    fprintf(stderr, "listening on http://127.0.0.1:%d (n_ctx %d, temp %.2f, effort when thinking is asked: %s)\n", port, g_ctx, g_temp, g_effort);
+    fprintf(stderr, "listening on http://127.0.0.1:%d (n_ctx %d, temp %.2f, top-k %d, top-p %.2f, effort unless thinking is disabled: %s)\n", port, g_ctx, g_temp, g_topk, g_topp, g_effort);
     for (;;) {
         int c = accept(s, NULL, NULL);
         if (c < 0) continue;
