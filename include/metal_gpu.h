@@ -11,7 +11,7 @@ extern int att_split_keys, att_split_max;   // about this many keys per split, a
 
 // Kernels with a single pipeline. The matmul kernels come in one pipeline per weight type (arrays in gpu).
 #define PIPELINES(X) \
-    X(pack_half) X(rms_rows) X(hc_lo) X(hc_out) X(hc_combine) \
+    X(pack_half) X(hc_norm) X(hc_lo) X(hc_out) X(hc_combine) \
     X(ssm_conv) X(l2_heads) X(delta_rule) X(gdn_prep) X(gdn_chunk) X(gdn_norm) \
     X(attn_prep) X(attn) X(attn_merge) X(fa) X(fa_sparse) X(idx_prep) X(idx_pool) X(idx_select) \
     X(router_topk) X(moe_lists) X(moe_offs) X(swiglu) X(moe_sum) X(ple_gate) X(ple_conv)

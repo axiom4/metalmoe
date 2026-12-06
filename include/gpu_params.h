@@ -9,7 +9,12 @@
 #endif
 
 // matvec (T <= MV_MAX_T): y[slot][row] = W_e[row] . x[slot]; W_e = W + ids[slot]*e_stride when e_stride != 0 (MoE decode)
-typedef struct { uint32_t n_in, n_out; uint64_t w_off, e_stride; uint32_t x_off, x_stride, y_off, y_stride; } MV;
+// lanes: threads per row, a power of two <= 32 (256 / lanes rows per threadgroup).
+// lo_lr != 0: the hyper-connection down projection, hc_lo fused: y / lo_h, then silu on rows < lo_lr, rows >= lo_lr to inj
+typedef struct {
+    uint32_t n_in, n_out; uint64_t w_off, e_stride; uint32_t x_off, x_stride, y_off, y_stride, lanes;
+    uint32_t lo_lr, lo_h, inj_off;
+} MV;
 
 // tiled matmul. Columns are tokens, or (use_list, MoE) the entries of expert e's list: entry v -> x row v / x_div, y row v.
 // offs_off (mh, list mode): first packed activation row of each expert.
@@ -21,11 +26,9 @@ typedef struct {
 // pack_half: X[r] = half(A[x_off + src(r) * x_stride]), src(r) = r (dense) or I[prow_off + r] / x_div (MoE packed rows)
 typedef struct { uint32_t n_in, rows, x_off, x_stride, use_list, prow_off, x_div; } PK;
 
-// rms_rows: row r: y = x / rms(x) * g[(r % g_rows) * n]
-typedef struct { uint32_t n, x_off, y_off, g_off, g_rows; float eps; } RMS;
-
 // hyper-connections: E embedding, H streams, LR low-rank width, n_lo rows of the down projection
-typedef struct { uint32_t E, H, LR, n_lo, T, xn_off, lo_off, gate_off, inj_off, out_off, res_off, blk_off; } HC;
+// g_off: stream norm weights; comb: hc_norm first applies the previous block's hc_combine
+typedef struct { uint32_t E, H, LR, n_lo, T, xn_off, lo_off, gate_off, inj_off, out_off, res_off, blk_off, g_off, comb; float eps; } HC;
 
 // Gated DeltaNet. C conv channels, K conv width, QZ qkvz row width, Dk head dim, HK key heads, HV value heads.
 // w_s, u_s, aq_s, g_s: chunked-path scratch W, U [HV][T][Dk], Aqk [HV][T][64], log-decay prefix [HV][T].

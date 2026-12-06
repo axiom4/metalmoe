@@ -16,12 +16,23 @@ typedef struct {
     qwen4 *m; gpu *g;
     id<MTLCommandBuffer> cb; id<MTLComputeCommandEncoder> e;
     int T, pos0;   // tokens in the block, position of the first
+    int indep;     // set by concurrent(): the next dispatch skips its barrier
+    int fuse_lo;   // set by hc_mix: the next matvec is the hc down projection with hc_lo fused
 } pass;
+
+// The encoder is concurrent: every dispatch waits for all earlier ones (a barrier) unless concurrent() precedes it.
+// Only for single-dispatch matvecs (T <= MV_MAX_T): larger T packs X into the shared g->xh first.
+static void concurrent(pass *b) { b->indep = b->T <= MV_MAX_T; }
+static id<MTLComputeCommandEncoder> new_encoder(id<MTLCommandBuffer> cb) {
+    return [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+}
 
 static void bind(pass *b, int i, id<MTLBuffer> buf) { [b->e setBuffer:buf offset:0 atIndex:i]; }
 static void bind_at(pass *b, int i, id<MTLBuffer> buf, size_t byte_off) { [b->e setBuffer:buf offset:byte_off atIndex:i]; }
 #define ARGS(b, i, p) [(b)->e setBytes:&(p) length:sizeof(p) atIndex:(i)]
 static void run3(pass *b, kpipe p, NSUInteger gx, NSUInteger gy, NSUInteger gz, NSUInteger threads) {
+    if (!b->indep) [b->e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    b->indep = 0;
     [b->e setComputePipelineState:p];
     [b->e dispatchThreadgroups:MTLSizeMake(gx, gy, gz) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
 }
@@ -37,7 +48,7 @@ static void stage(pass *b, int id, const char *name) {
     if (!prof_on) return;
     [b->e endEncoding]; [b->cb commit]; [b->cb waitUntilCompleted];
     prof_name[id] = name; prof_t[id] += b->cb.GPUEndTime - b->cb.GPUStartTime;
-    b->cb = [b->g->cq commandBuffer]; b->e = [b->cb computeCommandEncoder];
+    b->cb = [b->g->cq commandBuffer]; b->e = new_encoder(b->cb);
 }
 void qwen4_gpu_prof_dump(void) {
     double tot = 0; for (int i = 0; i < NPROF; i++) tot += prof_t[i];
@@ -63,6 +74,13 @@ static wchunk *chunk_of(gpu *g, const W *w) {
     fprintf(stderr, "weight not in a GPU chunk\n"); exit(1);
 }
 
+// threads per matvec row, as mv_lanes in matmul.metal: 32, or fewer for short rows (n_in < 1024)
+static uint32_t mv_lanes(uint32_t n_in) {
+    uint32_t n = n_in / 32, L = 32;
+    while (L > n && L > 1) L >>= 1;
+    return L;
+}
+
 // rows of X as half into g->xh, for mh: dense (T rows from x) or list (MoE entries in packed order)
 static void pack(pass *b, uint32_t n_in, uint32_t rows, uint32_t x, uint32_t xs, int list, uint32_t x_div) {
     gpu *g = b->g;
@@ -85,9 +103,11 @@ static void matmul(pass *b, const W *w, uint32_t x, uint32_t y, int T, uint32_t 
     if (tensor) pack(b, n_in, T, x, xs, 0, 1);
     bind(b, 0, c->buf); bind(b, 1, g->act); bind(b, 2, g->I);
     if (T <= MV_MAX_T) {
-        MV p = { .n_in = n_in, .n_out = no, .w_off = off, .x_off = x, .x_stride = xs, .y_off = y, .y_stride = ys };
+        MV p = { .n_in = n_in, .n_out = no, .w_off = off, .x_off = x, .x_stride = xs, .y_off = y, .y_stride = ys,
+                 .lanes = mv_lanes(n_in) };
+        if (b->fuse_lo) { p.lo_lr = b->m->hc_lr; p.lo_h = b->m->hc; p.inj_off = g->inj; b->fuse_lo = 0; }
         ARGS(b, 3, p);
-        run3(b, g->mv[wt], (no + 7) / 8, T, 1, 256);
+        run3(b, g->mv[wt], (no + 256 / p.lanes - 1) / (256 / p.lanes), T, 1, 256);
         return;
     }
     MM p = { .n_in = n_in, .n_out = no, .w_off = off, .row_bytes = row_bytes(w->type, n_in), .x_off = x, .x_stride = xs,
@@ -116,9 +136,9 @@ static void matmul_exp(pass *b, const W *w, uint32_t x, uint32_t y, uint32_t xs,
     bind(b, 0, c->buf); bind(b, 1, g->act); bind(b, 2, g->I);
     if (T == 1) {   // x_div == K: every slot reads the token's row (stride 0); x_div == 1: slot k reads row k
         MV p = { .n_in = n_in, .n_out = n_out, .w_off = off, .e_stride = es, .x_off = x, .x_stride = x_div == 1 ? xs : 0,
-                 .y_off = y, .y_stride = n_out };
+                 .y_off = y, .y_stride = n_out, .lanes = mv_lanes(n_in) };
         ARGS(b, 3, p);
-        run3(b, g->mv[wt], (n_out + 7) / 8, K, 1, 256);
+        run3(b, g->mv[wt], (n_out + 256 / p.lanes - 1) / (256 / p.lanes), K, 1, 256);
         return;
     }
     MM p = { .n_in = n_in, .n_out = n_out, .w_off = off, .e_stride = es, .row_bytes = rb, .x_off = x, .x_stride = xs,
@@ -130,30 +150,31 @@ static void matmul_exp(pass *b, const W *w, uint32_t x, uint32_t y, uint32_t xs,
 }
 
 // ---------------------------------------------------------------- hyper-connections
-// H residual streams in res -> block input cur: RMS norm per stream, low-rank down/up projections, gated mean.
-// Also leaves the per-stream inject weights for hc_combine.
-static void hc_mix(pass *b, uint32_t s_norm, const W *down, const W *up) {
-    gpu *g = b->g; qwen4 *m = b->m; int T = b->T;
-    uint32_t E = m->n_embd, H = m->hc, n_lo = (uint32_t)down->ne1;
-    RMS r = { .n = E, .x_off = g->res, .y_off = g->xn, .g_off = s_norm, .g_rows = H, .eps = m->eps };
-    bind(b, 0, g->act); bind(b, 1, g->S); ARGS(b, 2, r);
-    run(b, g->rms_rows, T * H, 256);
-    matmul(b, down, g->xn, g->lo, T, 0, n_lo, 0);
-    HC h = { .E = E, .H = H, .LR = m->hc_lr, .n_lo = n_lo, .T = T, .xn_off = g->xn, .lo_off = g->lo, .gate_off = g->gate,
-             .inj_off = g->inj, .out_off = g->cur, .res_off = g->res, .blk_off = g->blk };
-    bind(b, 0, g->act); ARGS(b, 1, h);
-    grid(b, g->hc_lo, T * n_lo);
-    matmul(b, up, g->lo, g->gate, T, n_lo, 0, 0);
-    bind(b, 0, g->act); ARGS(b, 1, h);
-    grid(b, g->hc_out, T * E);
-}
-// res[t][s] += blk[t] * 2 sigmoid(inject[t][s])
-static void hc_combine(pass *b) {
+static HC hc_params(pass *b) {
     gpu *g = b->g; qwen4 *m = b->m;
-    HC h = { .E = m->n_embd, .H = m->hc, .LR = m->hc_lr, .T = b->T, .xn_off = g->xn, .lo_off = g->lo, .gate_off = g->gate,
-             .inj_off = g->inj, .out_off = g->cur, .res_off = g->res, .blk_off = g->blk };
+    return (HC){ .E = m->n_embd, .H = m->hc, .LR = m->hc_lr, .T = b->T, .xn_off = g->xn, .lo_off = g->lo, .gate_off = g->gate,
+                 .inj_off = g->inj, .out_off = g->cur, .res_off = g->res, .blk_off = g->blk, .eps = m->eps };
+}
+// H residual streams in res -> block input cur: RMS norm per stream, low-rank down/up projections, gated mean.
+// Also leaves the per-stream inject weights for hc_combine. comb: first apply the pending hc_combine of the previous
+// block (folded into the norm). Decode folds hc_lo into the down matvec: two dependent dispatches fewer.
+static void hc_mix(pass *b, uint32_t s_norm, const W *down, const W *up, int comb) {
+    gpu *g = b->g; int T = b->T;
+    HC h = hc_params(b); h.n_lo = (uint32_t)down->ne1; h.g_off = s_norm; h.comb = comb;
+    bind(b, 0, g->act); bind(b, 1, g->S); ARGS(b, 2, h);
+    run(b, g->hc_norm, T * h.H, 256);
+    b->fuse_lo = T <= MV_MAX_T;
+    matmul(b, down, g->xn, g->lo, T, 0, h.n_lo, 0);
+    if (T > MV_MAX_T) { bind(b, 0, g->act); ARGS(b, 1, h); grid(b, g->hc_lo, T * h.n_lo); }
+    matmul(b, up, g->lo, g->gate, T, h.n_lo, 0, 0);
     bind(b, 0, g->act); ARGS(b, 1, h);
-    grid(b, g->hc_combine, b->T * m->n_embd * m->hc);
+    grid(b, g->hc_out, T * h.E);
+}
+// res[t][s] += blk[t] * 2 sigmoid(inject[t][s]); only where no hc_mix follows directly (before PLE)
+static void hc_combine(pass *b) {
+    HC h = hc_params(b);
+    bind(b, 0, b->g->act); ARGS(b, 1, h);
+    grid(b, b->g->hc_combine, b->T * h.E * h.H);
 }
 
 // ---------------------------------------------------------------- layer parts
@@ -177,6 +198,7 @@ static void encode_deltanet(pass *b, int il) {
     gpu *g = b->g; qwen4 *m = b->m; const layer *l = &m->L[il]; const soffs *so = &g->so[il]; int T = b->T;
     uint32_t Dk = m->ssm_d_state, HK = m->ssm_n_group, HV = m->ssm_dt_rank, C = 2 * HK * Dk + HV * Dk;
     matmul(b, &l->qkvz, g->cur, g->qkvz, T, 0, 0, 0);
+    concurrent(b);
     matmul(b, &l->beta_alpha, g->cur, g->ba, T, 0, 0, 0);
     stage(b, 2, "lin_proj");
     LIN p = { .C = C, .K = m->ssm_conv_k, .QZ = C + HV * Dk, .T = T, .x_off = g->qkvz, .out_off = g->conv, .w_off = so->conv,
@@ -206,7 +228,9 @@ static void encode_indexer(pass *b, int il, ATT *att) {
     uint32_t kp = l->compress, top = m->idx_top_k / kp, NH = m->idx_n_head, D = m->idx_dim;
     uint32_t j_lo = (uint32_t)b->pos0 / kp, j_hi = (uint32_t)(b->pos0 + T) / kp;   // pools completed by this block
     // selection is discrete, like the router: f32 activations
+    concurrent(b);   // reads cur, like wq/wk/wv before it
     matmul_f32(b, &l->idx_k, g->cur, g->kri, T, 0, 0, 0);
+    concurrent(b);
     matmul_f32(b, &l->idx_q, g->cur, g->qi, T, 0, 0, 0);
     IDX p = { .T = T, .pos0 = b->pos0, .NH = NH, .D = D, .n_rot = m->n_rot, .kpool = kp, .top_pools = top, .nw = g->nw,
               .kr_off = g->kri, .q_off = g->qi, .qn_off = so->iqn, .kn_off = so->ikn, .sc_stride = g->nw * 32, .j_lo = j_lo,
@@ -226,7 +250,9 @@ static void encode_indexer(pass *b, int il, ATT *att) {
 static void encode_attention(pass *b, int il) {
     gpu *g = b->g; qwen4 *m = b->m; const layer *l = &m->L[il]; const soffs *so = &g->so[il]; int T = b->T;
     matmul(b, &l->wq, g->cur, g->qf, T, 0, 0, 0);
+    concurrent(b);
     matmul(b, &l->wk, g->cur, g->kraw, T, 0, 0, 0);
+    concurrent(b);
     matmul(b, &l->wv, g->cur, g->vraw, T, 0, 0, 0);
     stage(b, 5, "attn_proj");
     ATT p = { .D = m->head_dim, .NH = m->n_head, .NKV = m->n_head_kv, .n_rot = m->n_rot, .pos0 = b->pos0, .T = T,
@@ -264,12 +290,21 @@ static void encode_attention(pass *b, int il) {
 static void encode_moe(pass *b, int il) {
     gpu *g = b->g; qwen4 *m = b->m; const layer *l = &m->L[il]; int T = b->T;
     uint32_t E = m->n_embd, K = m->n_expert_used, FF = m->n_ff_exp, NE = m->n_expert;
+    // decode: four levels of independent matvecs instead of twelve serial dispatches; the shared expert hides under
+    // the router and the routed experts
     matmul_f32(b, &l->gate_inp, g->cur, g->lg, T, 0, 0, 0);   // router: half activations flip near-tie picks
+    concurrent(b); matmul(b, &l->gate_shexp, g->cur, g->sa, T, 0, 0, 0);
+    concurrent(b); matmul(b, &l->up_shexp, g->cur, g->sb, T, 0, 0, 0);
+    W gs = l->gate_inp_shexp; gs.ne1 = 1;   // the shared-expert gate: one output
+    concurrent(b); matmul(b, &gs, g->cur, g->sg, T, 0, 1, 0);
     MOE p = { .NE = NE, .K = K, .E = E, .FF = FF, .T = T, .lg_off = g->lg, .ids_off = g->i_ids, .w_off = g->w,
               .a_off = g->ea, .b_off = g->eb, .n_ab = T * K * FF, .eo_off = g->eo, .sh_off = g->sh, .sg_off = g->sg,
               .out_off = g->blk, .list_off = g->i_list, .cnt_off = g->i_cnt, .list_stride = T_MAX };
+    MOE ps = p; ps.a_off = g->sa; ps.b_off = g->sb; ps.n_ab = T * m->n_ff_shexp;
+    bind(b, 0, g->act); ARGS(b, 1, ps);
+    grid(b, g->swiglu, T * m->n_ff_shexp);
     bind(b, 0, g->act); bind(b, 1, g->I); ARGS(b, 2, p);
-    run(b, g->router_topk, T, 256);
+    concurrent(b); run(b, g->router_topk, T, 256);
     if (T > 1) {   // per-expert entry lists; for mh also their packed row offsets
         bind(b, 0, g->I); ARGS(b, 1, p);
         run(b, g->moe_lists, NE, 1024);
@@ -277,19 +312,12 @@ static void encode_moe(pass *b, int il) {
     }
     stage(b, 7, "router");
     matmul_exp(b, &l->gate_exps, g->cur, g->ea, E, K, FF);
-    matmul_exp(b, &l->up_exps, g->cur, g->eb, E, K, FF);
+    concurrent(b); matmul_exp(b, &l->up_exps, g->cur, g->eb, E, K, FF);
+    concurrent(b); matmul(b, &l->down_shexp, g->sa, g->sh, T, 0, 0, 0);
     bind(b, 0, g->act); ARGS(b, 1, p);
     grid(b, g->swiglu, T * K * FF);
     matmul_exp(b, &l->down_exps, g->ea, g->eo, FF, 1, E);
     stage(b, 8, "experts");
-    matmul(b, &l->gate_shexp, g->cur, g->sa, T, 0, 0, 0);
-    matmul(b, &l->up_shexp, g->cur, g->sb, T, 0, 0, 0);
-    MOE ps = p; ps.a_off = g->sa; ps.b_off = g->sb; ps.n_ab = T * m->n_ff_shexp;
-    bind(b, 0, g->act); ARGS(b, 1, ps);
-    grid(b, g->swiglu, T * m->n_ff_shexp);
-    matmul(b, &l->down_shexp, g->sa, g->sh, T, 0, 0, 0);
-    W gs = l->gate_inp_shexp; gs.ne1 = 1;   // the shared-expert gate: one output
-    matmul(b, &gs, g->cur, g->sg, T, 0, 1, 0);
     bind(b, 0, g->act); ARGS(b, 1, p);
     grid(b, g->moe_sum, T * E);
 }
@@ -330,23 +358,23 @@ static id<MTLCommandBuffer> encode_block(qwen4 *m, int T, int slot) {
     [bl copyFromBuffer:g->stg[slot] sourceOffset:0 toBuffer:g->act destinationOffset:(size_t)g->res * 4 size:T * HD * 4];
     [bl copyFromBuffer:g->stg[slot] sourceOffset:T_MAX * HD * 4 toBuffer:g->act destinationOffset:(size_t)g->emb * 4 size:T * ne * 4];
     [bl endEncoding];
-    b.e = [b.cb computeCommandEncoder];
+    b.e = new_encoder(b.cb);
     for (int il = 0; il < m->n_layer; il++) {
         layer *l = &m->L[il]; soffs *so = &g->so[il];
-        if (l->ple) encode_ple(&b, il);
+        if (l->ple) {
+            if (il > 0) hc_combine(&b);
+            encode_ple(&b, il);
+        }
         stage(&b, 0, "ple");
-        hc_mix(&b, so->hc_attn_norm, &l->hc_attn_down_inject, &l->hc_attn_up);
+        hc_mix(&b, so->hc_attn_norm, &l->hc_attn_down_inject, &l->hc_attn_up, il > 0 && !l->ple);
         stage(&b, 1, "hc");
         if (l->recurrent) encode_deltanet(&b, il); else encode_attention(&b, il);
-        hc_combine(&b);
-        stage(&b, 1, "hc");
-        hc_mix(&b, so->hc_ffn_norm, &l->hc_ffn_down_inject, &l->hc_ffn_up);
+        hc_mix(&b, so->hc_ffn_norm, &l->hc_ffn_down_inject, &l->hc_ffn_up, 1);
         stage(&b, 1, "hc");
         encode_moe(&b, il);
-        hc_combine(&b);
         stage(&b, 9, "shexp_sum");
     }
-    hc_mix(&b, g->s_out_norm, &m->out_hc_down, &m->out_hc_up);
+    hc_mix(&b, g->s_out_norm, &m->out_hc_down, &m->out_hc_up, 1);
     matmul(&b, &m->output, g->cur + (uint32_t)(T - 1) * m->n_embd, g->logits, 1, 0, 0, 0);   // logits of the last token only
     stage(&b, 10, "head");
     [b.e endEncoding];

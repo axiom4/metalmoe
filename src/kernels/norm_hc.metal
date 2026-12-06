@@ -1,15 +1,21 @@
-// RMS norm rows and the hyper-connection mix/combine around every block.
+// The hyper-connection norm/mix/combine around every block.
 // ---------------------------------------------------------------- norms and hyper-connections
-// row r (of n_rows): y = x / rms(x) * g[(r % g_rows) * n]
-kernel void rms_rows(device float *A [[buffer(0)]], device const float *S [[buffer(1)]], constant RMS &p [[buffer(2)]],
-                     uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+// row r = t * H + s of res: optionally the previous block's hc_combine first (res += blk[t] * 2 sigmoid(inject[t][s])),
+// then xn = res / rms(res) * g[s]
+kernel void hc_norm(device float *A [[buffer(0)]], device const float *S [[buffer(1)]], constant HC &p [[buffer(2)]],
+                    uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float sh[32];
-    device float *x = A + p.x_off + r * p.n, *y = A + p.y_off + r * p.n;
-    device const float *g = S + p.g_off + (r % p.g_rows) * p.n;
-    float s = 0;
-    for (uint i = tid; i < p.n; i += TG) s += x[i] * x[i];
-    float k = rsqrt(tg_sum(s, sh, tid, TG) / p.n + p.eps);
-    for (uint i = tid; i < p.n; i += TG) y[i] = x[i] * k * g[i];
+    uint t = r / p.H, s = r % p.H;
+    device float *x = A + p.res_off + r * p.E, *y = A + p.xn_off + r * p.E;
+    device const float *g = S + p.g_off + s * p.E, *blk = A + p.blk_off + t * p.E;
+    float c = p.comb ? 2.0f * sigm(A[p.inj_off + t * p.H + s]) : 0, ss = 0;
+    for (uint i = tid; i < p.E; i += TG) {
+        float v = x[i];
+        if (p.comb) { v += blk[i] * c; x[i] = v; }
+        ss += v * v;
+    }
+    float k = rsqrt(tg_sum(ss, sh, tid, TG) / p.E + p.eps);
+    for (uint i = tid; i < p.E; i += TG) y[i] = x[i] * k * g[i];
 }
 
 // lo[t] /= H; first LR -> silu, rest -> inject[t]
