@@ -1,6 +1,6 @@
 // Feeds the same prompt to llama.cpp and to our engine one token at a time and compares logits at every position.
 // The two run one after the other (llama.cpp first, then freed): both at once exhaust 36 GB.
-// usage: logits_test model-00001.gguf ["prompt"]
+// usage: logits_test model-00001.gguf ["prompt"]   (QWEN4_GPU=1: our Metal decode path instead of the CPU one)
 #include "qwen4.h"
 #include "llama.h"
 #include <math.h>
@@ -41,12 +41,13 @@ int main(int argc, char **argv) {
     llama_free(lc); llama_model_free(lm); llama_backend_free();
 
     // phase 2: ours
+    int gpu = getenv("QWEN4_GPU") != NULL;
     qwen4 *m = qwen4_load(argv[1], 4096);
-    if (!m) return 1;
+    if (!m || (gpu && qwen4_gpu_init(m))) return 1;
     int fails = 0; double tt = 0, worst = 1;
     for (int i = 0; i < n; i++) {
         double t0 = now();
-        float *a = qwen4_step(m, toks[i]);
+        float *a = gpu ? qwen4_step_gpu(m, toks[i]) : qwen4_step(m, toks[i]);
         tt += now() - t0;
         const float *b = ref + (size_t)i * nv;
         double dmax = 0, sa = 0, sb = 0, sab = 0, ma = 0, mb = 0;
