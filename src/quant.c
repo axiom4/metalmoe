@@ -13,6 +13,7 @@ size_t row_bytes(uint32_t t, int64_t n) {
     case T_F16: case T_BF16: return n * 2;
     case T_Q8_0: return n / 32 * 34;
     case T_IQ4_NL: return n / 32 * 18;
+    case T_Q2_K: return n / 256 * 84;
     case T_Q3_K: return n / 256 * 110;
     case T_Q4_K: return n / 256 * 144;
     case T_Q5_K: return n / 256 * 176;
@@ -85,6 +86,15 @@ void dequant_row(uint32_t t, const void *src, float *y, int64_t n) {
                     y[l + 64] = d * sc[is + 4] * (((ql[l] >> 4)      | (qh[l] >> 4 & 3) << 4) - 32);
                     y[l + 96] = d * sc[is + 6] * (((ql[l + 32] >> 4) | (qh[l] >> 6 & 3) << 4) - 32);
                 }
+        }
+        return;
+    case T_Q2_K:   // scales[16] (low nibble scale, high nibble min, per 16 values), qs[64] 2-bit, d, dmin
+        for (int64_t b = 0; b < n / 256; b++, p += 84) {
+            float d = f16(p + 80), dm = f16(p + 82);
+            for (int i = 0; i < 256; i++) {   // value i: byte (i / 128) * 32 + i % 32, bits 2 * ((i / 32) % 4), scale i / 16
+                uint8_t sc = p[i / 16], q = (p[16 + i / 128 * 32 + i % 32] >> 2 * (i / 32 % 4)) & 3;
+                *y++ = d * (sc & 15) * q - dm * (sc >> 4);
+            }
         }
         return;
     case T_Q3_K:   // hmask[32] (the 3rd bit, inverted: set = no -4), qs[64] 2-bit, 12 bytes of 16 6-bit scales, d

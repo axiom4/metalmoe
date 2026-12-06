@@ -314,6 +314,29 @@ either way): of 10 guesses per token 6.7 are picked, but one layer of lead (~0.5
 guessing 2 or 3 layers ahead was less precise and no faster. Reads go through the page cache, which macOS reclaims under pressure, unlike
 the wired buffers. `tools/expert_stats` measures usage on your own text.
 
+### Shadow experts
+
+`QWEN4_SHADOW=file.gguf` (with the cache on) also maps a low-bit copy of all the routed experts (q2_K: 10.6 GB,
+any of q2_K / q3_K / q4_K with the same shapes). The GPU then never waits for the disk: each expert matmul runs
+twice, once for the picks with a slot (from the pool, Q4) and once for the others (from the shadow). A decode-sized
+handshake (up to 64 picks) still loads its misses, in the background; the table the GPU reads only lists slots whose
+load has ended. Prefill blocks load nothing and run their misses on the shadow.
+
+Make the file with llama.cpp (the imatrix on some text of yours; only the expert tensors are read):
+
+```sh
+llama-imatrix -m models/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf -f calib.txt -o imatrix.gguf --chunks 120 -c 512
+llama-quantize --allow-requantize --imatrix imatrix.gguf --include-weights _exps \
+  --tensor-type ffn_gate_exps=q2_K --tensor-type ffn_up_exps=q2_K --tensor-type ffn_down_exps=q2_K \
+  models/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf models/shadow-Qwen4-35B-A3B-Q2_K.gguf Q2_K
+```
+
+Measured (busy machine, short runs): decode with a 4 GB cache from 48.7 to 40.7 ms per token, with 8 GB from 43.5
+to 41.9; `ecache_test` decode after a 600-token prompt from 103 to 72 ms. The price is quality on the tokens that hit
+the shadow: with a 4 GB cache the prompt runs 96% on q2_K, logits correlate 0.92 with the full Q4 model and 12 of 32
+greedy tokens match before diverging. `QWEN4_SHADOW=self` uses the model's own experts as the shadow; `ecache_test`
+then requires identical logits. The first touch of the shadow file reads it from disk (slow first prompt).
+
 ## Speculative decoding with MTP
 
 The MTP layer is one extra transformer layer (attention + MoE) with its own caches. From the target's residual streams
@@ -402,6 +425,7 @@ Environment variables:
 | `SPEC_DIFF=1` | `spec_test` prints the per-row logit difference between verify rows and plain decode |
 | `SPEC_TEMP=t` | `spec_test` samples at temperature t (seed 1, min-p 0.05) on both paths; `SPEC_TOPK` (20) and `SPEC_TOPP` (0.95) set top-k and top-p |
 | `QWEN4_EXPERT_CACHE_GB=n` | keep the routed experts in an n GB cache instead of wiring all 18.1 GB (see Expert cache); needs gate, up and down of the same size (not Q5_K_M's q6_K down) |
+| `QWEN4_SHADOW=file` | with the cache: run cache misses on a low-bit copy of the experts instead of waiting for the disk (see Shadow experts); `self` for the test |
 | `QWEN4_KV=q8` | K/V cache in q8_0 instead of half (disk snapshots of the other format are refused) |
 | `QWEN4_NO_NGRAM=1` | speculative steps use only the MTP draft |
 

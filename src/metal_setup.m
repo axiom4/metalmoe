@@ -28,7 +28,7 @@ static int load_pipelines(gpu *g) {
 #define X(name) g->name = mkpipe(g, lib, #name);
     PIPELINES(X)
 #undef X
-    static const char *wt[WT_N] = { "q8_0", "q4_K", "bf16", "f32", "q3_K", "q5_K", "q6_K" };
+    static const char *wt[WT_N] = { "q8_0", "q4_K", "bf16", "f32", "q3_K", "q5_K", "q6_K", "q2_K" };
     for (int i = 0; i < WT_N; i++) {
         char nm[32];
         snprintf(nm, sizeof nm, "mv_%s", wt[i]);    g->mv[i] = mkpipe(g, lib, nm);
@@ -48,33 +48,77 @@ static int cmp_tensor_off(const void *a, const void *b) {
     return x->off < y->off ? -1 : x->off > y->off;
 }
 
-// Wrap the mmap ranges that hold GPU tensors in no-copy buffers of at most CHUNK_MAX; a gap over 256 MB (the PLE table) splits a chunk.
+// Wrap the mmap ranges that hold tensors ts[n] of f in no-copy buffers of at most CHUNK_MAX; a gap over 256 MB (the
+// PLE table) splits a chunk.
+static void map_tensors(gpu *g, gguf *f, const gtensor **ts, int n) {
+    qsort(ts, n, sizeof *ts, cmp_tensor_off);
+    int i = 0;
+    while (i < n) {
+        uint64_t start = ts[i]->off & ~(PAGE - 1), end = ts[i]->off + gguf_tensor_nbytes(ts[i]);
+        int j = i + 1;
+        while (j < n) {
+            uint64_t e = ts[j]->off + gguf_tensor_nbytes(ts[j]);
+            if (ts[j]->off - end > (256ULL << 20) || e - start > CHUNK_MAX) break;
+            if (e > end) end = e;
+            j++;
+        }
+        end = (end + PAGE - 1) & ~(PAGE - 1);
+        wchunk *c = &g->ch[g->nch++];
+        c->base = f->map + start; c->len = end - start;
+        c->buf = [g->dev newBufferWithBytesNoCopy:(void *)c->base length:c->len options:MTLResourceStorageModeShared deallocator:nil];
+        if (!c->buf) { fprintf(stderr, "no-copy buffer failed (%zu MB)\n", c->len >> 20); exit(1); }
+        i = j;
+    }
+}
 static void map_weights(gpu *g, qwen4 *m) {
     for (int s = 0; s < m->n_shards; s++) {
         gguf *f = &m->shard[s];
         const gtensor **ts = malloc(f->n_tensors * sizeof *ts); int n = 0;
         for (uint64_t i = 0; i < f->n_tensors; i++)
             if (f->t[i].data != m->ple_table.d && !(ecache_bytes() && ecache_is_expert(m, f->t[i].data))) ts[n++] = &f->t[i];
-        qsort(ts, n, sizeof *ts, cmp_tensor_off);
-        int i = 0;
-        while (i < n) {
-            uint64_t start = ts[i]->off & ~(PAGE - 1), end = ts[i]->off + gguf_tensor_nbytes(ts[i]);
-            int j = i + 1;
-            while (j < n) {
-                uint64_t e = ts[j]->off + gguf_tensor_nbytes(ts[j]);
-                if (ts[j]->off - end > (256ULL << 20) || e - start > CHUNK_MAX) break;
-                if (e > end) end = e;
-                j++;
-            }
-            end = (end + PAGE - 1) & ~(PAGE - 1);
-            wchunk *c = &g->ch[g->nch++];
-            c->base = f->map + start; c->len = end - start;
-            c->buf = [g->dev newBufferWithBytesNoCopy:(void *)c->base length:c->len options:MTLResourceStorageModeShared deallocator:nil];
-            if (!c->buf) { fprintf(stderr, "no-copy buffer failed (%zu MB)\n", c->len >> 20); exit(1); }
-            i = j;
-        }
+        map_tensors(g, f, ts, n);
         free(ts);
     }
+}
+
+// QWEN4_SHADOW=file: the routed experts of a lower-bit copy of the model (same shapes, any type with GPU matmuls),
+// mapped whole, for the expert cache's misses. Off without the cache.
+static void map_shadow(gpu *g, qwen4 *m) {
+    const char *path = getenv("QWEN4_SHADOW");
+    if (!path || !ecache_bytes()) return;
+    if (!strcmp(path, "self")) {   // the model's own experts: output must match the plain cache (ecache_test)
+        for (int s = 0; s < m->n_shards; s++) {
+            gguf *f = &m->shard[s];
+            const gtensor **ts = malloc(f->n_tensors * sizeof *ts); int n = 0;
+            for (uint64_t i = 0; i < f->n_tensors; i++) if (ecache_is_expert(m, f->t[i].data)) ts[n++] = &f->t[i];
+            map_tensors(g, f, ts, n);
+            free(ts);
+        }
+        for (int il = 0; il < m->n_layer; il++) { g->sw[il][0] = m->L[il].gate_exps; g->sw[il][1] = m->L[il].up_exps; g->sw[il][2] = m->L[il].down_exps; }
+        g->shadow = 1;
+        fprintf(stderr, "shadow experts: the model's own\n");
+        return;
+    }
+    if (gguf_open(&g->shf, path)) { fprintf(stderr, "cannot open shadow %s\n", path); exit(1); }
+    const gtensor *ts[3 * MAX_LAYERS]; int n = 0;
+    static const char *nm[3] = { "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps" };
+    for (int il = 0; il < m->n_layer; il++) {
+        const W *mw[3] = { &m->L[il].gate_exps, &m->L[il].up_exps, &m->L[il].down_exps };
+        for (int k = 0; k < 3; k++) {
+            char name[96]; snprintf(name, sizeof name, "blk.%d.%s.weight", il, nm[k]);
+            const gtensor *t = gguf_tensor(&g->shf, name);
+            if (!t || t->ne[0] != (uint64_t)mw[k]->ne0 || t->ne[1] != (uint64_t)mw[k]->ne1 || t->ne[2] != (uint64_t)mw[k]->ne2 ||
+                !row_bytes(t->type, t->ne[0]) || (t->type != T_Q2_K && t->type != T_Q3_K && t->type != T_Q4_K)) {
+                fprintf(stderr, "shadow: %s missing, of another shape or not q2_K / q3_K / q4_K\n", name); exit(1);
+            }
+            g->sw[il][k] = (W){ t->data, t->type, (int64_t)t->ne[0], (int64_t)t->ne[1], (int64_t)t->ne[2] };
+            ts[n++] = t;
+        }
+    }
+    map_tensors(g, &g->shf, ts, n);
+    g->shadow = 1;
+    size_t bytes = 0; for (int i = 0; i < n; i++) bytes += gguf_tensor_nbytes(ts[i]);
+    fprintf(stderr, "shadow experts: %s (%.1f GB)\n", gguf_type_name(ts[0]->type), bytes / 1e9);
 }
 
 // next region of n floats in a buffer being laid out (top = floats used so far), 64-float aligned
@@ -208,6 +252,7 @@ int qwen4_gpu_init(qwen4 *m) {
     g->cq = [g->dev newCommandQueue];
     if (load_pipelines(g)) return -1;
     map_weights(g, m);
+    map_shadow(g, m);
     load_small_weights(g, m);
     alloc_scratch(g, m);
     alloc_state(g, m);

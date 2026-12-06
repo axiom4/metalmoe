@@ -68,6 +68,7 @@ static int wtype(int t) {
     case T_Q3_K: return WT_Q3_K;
     case T_Q5_K: return WT_Q5_K;
     case T_Q6_K: return WT_Q6_K;
+    case T_Q2_K: return WT_Q2_K;
     }
     fprintf(stderr, "no GPU matmul for type %d\n", t); exit(1);
 }
@@ -131,30 +132,42 @@ static void matmul_f32(pass *b, const W *w, uint32_t x, uint32_t y, int T, uint3
 
 // MoE expert matmul over the T*K routed entries; entry v = token * K + slot reads x row v / x_div, writes y row v.
 // T <= MV_MAX_T: matvec on the T*K selected experts. Larger T: per expert over its entry list (moe_lists, moe_offs for mh).
-// mat >= 0: the expert cache holds this layer's experts, mat = 0 gate, 1 up, 2 down; tbl: the layer's slot table in I
-static void matmul_exp(pass *b, const W *w, uint32_t x, uint32_t y, uint32_t xs, uint32_t x_div, uint32_t n_out, int mat, uint32_t tbl) {
-    gpu *g = b->g; qwen4 *m = b->m;
-    int wt = wtype(w->type), T = b->T, K = m->n_expert_used;
-    uint32_t n_in = (uint32_t)w->ne0;
-    uint64_t rb = row_bytes(w->type, n_in), es = rb * w->ne1, off;
-    id<MTLBuffer> buf;
-    if (mat >= 0) { buf = g->pool; off = mat * es; es *= 3; }
-    else { wchunk *c = chunk_of(g, w); buf = c->buf; off = (uint64_t)((const uint8_t *)w->d - c->base); tbl = 0; }
-    if (T > MV_MAX_T && g->tensor_mm) pack(b, n_in, (uint32_t)T * K, x, xs, 1, x_div);
+// mat >= 0: the expert cache holds this layer's experts, mat = 0 gate, 1 up, 2 down; tbl: the layer's slot table in I.
+// sw: the shadow copy of this matrix: the experts with a slot run from the pool, the others from sw (two dispatches).
+static void exp_run(pass *b, id<MTLBuffer> buf, int wt, uint64_t off, uint64_t es, uint64_t rb, uint32_t n_in, uint32_t x,
+                    uint32_t y, uint32_t xs, uint32_t x_div, uint32_t n_out, uint32_t tbl, uint32_t shadow) {
+    gpu *g = b->g; qwen4 *m = b->m; int T = b->T, K = m->n_expert_used;
     bind(b, 0, buf); bind(b, 1, g->act); bind(b, 2, g->I);
     if (T <= MV_MAX_T) {   // one slot per entry: x_div == K, the K slots of a token read its row; x_div == 1, own row
         MV p = { .n_in = n_in, .n_out = n_out, .w_off = off, .e_stride = es, .x_off = x, .x_stride = xs,
-                 .y_off = y, .y_stride = n_out, .lanes = mv_lanes(n_in), .n_tok = 1, .x_div = x_div, .tbl_off = tbl };
+                 .y_off = y, .y_stride = n_out, .lanes = mv_lanes(n_in), .n_tok = 1, .x_div = x_div, .tbl_off = tbl, .shadow = shadow };
         ARGS(b, 3, p);
         run3(b, g->mv[wt], (n_out + 256 / p.lanes - 1) / (256 / p.lanes), (NSUInteger)T * K, 1, 256);
         return;
     }
     MM p = { .n_in = n_in, .n_out = n_out, .w_off = off, .e_stride = es, .row_bytes = rb, .x_off = x, .x_stride = xs,
              .y_off = y, .y_stride = n_out, .T = T, .use_list = 1, .list_off = g->i_list, .cnt_off = g->i_cnt,
-             .list_stride = T_MAX, .x_div = x_div, .offs_off = g->i_offs, .tbl_off = tbl };
+             .list_stride = T_MAX, .x_div = x_div, .offs_off = g->i_offs, .tbl_off = tbl, .shadow = shadow };
     ARGS(b, 3, p);
     if (g->tensor_mm) { bind(b, 4, g->xh); run3(b, g->mh64[wt], (n_out + 63) / 64, (T + 63) / 64, m->n_expert, 128); }
     else run3(b, g->mm[wt], (n_out + 63) / 64, (T + 31) / 32, m->n_expert, 128);
+}
+static void matmul_exp(pass *b, const W *w, uint32_t x, uint32_t y, uint32_t xs, uint32_t x_div, uint32_t n_out, int mat,
+                       uint32_t tbl, const W *sw) {
+    gpu *g = b->g; int T = b->T, K = b->m->n_expert_used;
+    uint32_t n_in = (uint32_t)w->ne0;
+    uint64_t rb = row_bytes(w->type, n_in), es = rb * w->ne1, off;
+    id<MTLBuffer> buf;
+    if (mat >= 0) { buf = g->pool; off = mat * es; es *= 3; }
+    else { wchunk *c = chunk_of(g, w); buf = c->buf; off = (uint64_t)((const uint8_t *)w->d - c->base); tbl = 0; }
+    if (T > MV_MAX_T && g->tensor_mm) pack(b, n_in, (uint32_t)T * K, x, xs, 1, x_div);
+    exp_run(b, buf, wtype(w->type), off, es, rb, n_in, x, y, xs, x_div, n_out, tbl, sw ? 1 : 0);
+    if (!sw) return;
+    wchunk *c = chunk_of(g, sw);
+    uint64_t srb = row_bytes(sw->type, n_in);
+    concurrent(b);   // disjoint entries: each expert runs in exactly one of the two
+    exp_run(b, c->buf, wtype(sw->type), (uint64_t)((const uint8_t *)sw->d - c->base), srb * sw->ne1, srb, n_in, x, y, xs,
+            x_div, n_out, tbl, 2);
 }
 
 // ---------------------------------------------------------------- hyper-connections
@@ -336,12 +349,13 @@ static void encode_moe(pass *b, int il) {
     stage(b, 7, "router");
     uint32_t tbl = g->i_tbl + il * NE;   // cached experts: wait until the loader thread has this layer's picks
     if (c) b->e = ecache_handshake(g, b->cb, b->e, il, T * K, pf);
-    matmul_exp(b, &l->gate_exps, g->cur, g->ea, E, K, FF, c ? 0 : -1, tbl);
-    concurrent(b); matmul_exp(b, &l->up_exps, g->cur, g->eb, E, K, FF, c ? 1 : -1, tbl);
+    const W *sw = c && g->shadow ? g->sw[il] : NULL;
+    matmul_exp(b, &l->gate_exps, g->cur, g->ea, E, K, FF, c ? 0 : -1, tbl, sw ? &sw[0] : NULL);
+    concurrent(b); matmul_exp(b, &l->up_exps, g->cur, g->eb, E, K, FF, c ? 1 : -1, tbl, sw ? &sw[1] : NULL);
     concurrent(b); matmul(b, &l->down_shexp, g->sa, g->sh, T, 0, 0, 0);
     bind(b, 0, g->act); ARGS(b, 1, p);
     grid(b, g->swiglu, T * K * FF);
-    matmul_exp(b, &l->down_exps, g->ea, g->eo, FF, 1, E, c ? 2 : -1, tbl);
+    matmul_exp(b, &l->down_exps, g->ea, g->eo, FF, 1, E, c ? 2 : -1, tbl, sw ? &sw[2] : NULL);
     stage(b, 8, "experts");
     bind(b, 0, g->act); ARGS(b, 1, p);
     grid(b, g->moe_sum, T * E);

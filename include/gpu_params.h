@@ -19,6 +19,8 @@ typedef struct {
     uint32_t n_in, n_out; uint64_t w_off, e_stride; uint32_t x_off, x_stride, y_off, y_stride, lanes;
     uint32_t lo_lr, lo_h, inj_off, n_tok, x_div;
     uint32_t tbl_off;   // != 0: expert e's weights are slot I[tbl_off + e] (expert cache)
+    uint32_t shadow;    // with tbl_off, shadow experts: 1 only experts with a slot (I[tbl_off + e] >= 0), 2 only those
+                        // without one, from W at expert e (the low-bit copy)
 } MV;
 
 // tiled matmul. Columns are tokens, or (use_list, MoE) the entries of expert e's list: entry v -> x row v / x_div, y row v.
@@ -26,7 +28,7 @@ typedef struct {
 typedef struct {
     uint32_t n_in, n_out; uint64_t w_off, e_stride, row_bytes;
     uint32_t x_off, x_stride, y_off, y_stride, T, use_list, list_off, cnt_off, list_stride, x_div, offs_off;
-    uint32_t tbl_off;   // as in MV
+    uint32_t tbl_off, shadow;   // as in MV
 } MM;
 
 // pack_half: X[r] = half(A[x_off + src(r) * x_stride]), src(r) = r (dense) or I[prow_off + r] / x_div (MoE packed rows)

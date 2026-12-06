@@ -62,6 +62,8 @@ uint32_t *qwen4_gpu_expert_counts(qwen4 *m);
 // Expert cache (QWEN4_EXPERT_CACHE_GB): routings served, experts loaded on a miss, pool slots, experts prefetched and
 // how many of those were then picked (pre and pre_used may be NULL). All zero when off.
 void qwen4_gpu_expert_cache_stats(const qwen4 *m, uint64_t *hits, uint64_t *loads, int *slots, uint64_t *pre, uint64_t *pre_used);
+// Routings served by the shadow experts (QWEN4_SHADOW) because their expert was not in the pool. Zero when off.
+uint64_t qwen4_gpu_expert_shadowed(const qwen4 *m);
 // Snapshot of the GPU path at n_past: recurrent states, PLE history and, with kv, the K/V and indexer rows before it.
 // qwen4_gpu_restore returns to it (n_past and token history included; rows after it are rewritten as they are evaluated
 // again). Without kv the rows are not saved: restore only while the history still starts with the snapshot's tokens

@@ -70,7 +70,7 @@ int main(void) {
     if (!lib) { fprintf(stderr, "metal compile: %s\n", err.localizedDescription.UTF8String); return 1; }
 
     const struct { uint32_t t; const char *name; } types[] = {
-        { T_Q3_K, "q3_K" }, { T_Q4_K, "q4_K" }, { T_Q5_K, "q5_K" }, { T_Q6_K, "q6_K" }, { T_Q8_0, "q8_0" } };
+        { T_Q2_K, "q2_K" }, { T_Q3_K, "q3_K" }, { T_Q4_K, "q4_K" }, { T_Q5_K, "q5_K" }, { T_Q6_K, "q6_K" }, { T_Q8_0, "q8_0" } };
     int bad = 0;
     for (int sz = 0; sz < 2; sz++) {
     N_IN = sz ? 2048 : 512;

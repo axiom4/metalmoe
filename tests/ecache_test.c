@@ -1,9 +1,12 @@
 // Expert cache: logits must be bit-identical with and without it. Two GPU engines share the model: one wires every
 // expert, one keeps them in a small cache (QWEN4_EXPERT_CACHE_GB, default 0.6: ~340 of 10240 experts, constant
-// eviction). Prefill, plain decode and (with the MTP file) speculative decoding.
+// eviction). Prefill, plain decode and (with the MTP file) speculative decoding. With QWEN4_SHADOW the misses run on the
+// shadow experts, so logits cannot match: it checks the prefill logits correlate and reports greedy tokens in common;
+// QWEN4_SHADOW=self (the model's own experts as the shadow) must still be identical.
 // usage: ecache_test model-00001.gguf text-file [mtp.gguf]
 #include "qwen4.h"
 #include <stdio.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -58,6 +61,24 @@ int main(int argc, char **argv) {
     uint64_t hits, loads, pre, pre_used; int slots;
     qwen4_gpu_expert_cache_stats(m, &hits, &loads, &slots, &pre, &pre_used);
     int same = !memcmp(a, b, sizeof(float) * nv * (N_GEN + 1)), spec_same = !ps || !memcmp(sa, sb, sizeof sa);
+    uint64_t sh = qwen4_gpu_expert_shadowed(m);
+    if (sh) {   // greedy runs diverge after the first different token: compare prefill logits, count the common prefix
+        double sa2 = 0, sb2 = 0, sab = 0, ma = 0, mb = 0;
+        for (int i = 0; i < nv; i++) { ma += a[i]; mb += b[i]; }
+        ma /= nv; mb /= nv;
+        for (int i = 0; i < nv; i++) { double x = a[i] - ma, y = b[i] - mb; sa2 += x * x; sb2 += y * y; sab += x * y; }
+        double corr = sab / sqrt(sa2 * sb2);
+        int common = 0;
+        while (common < N_GEN && qwen4_sample(a + (size_t)common * nv, nv, 0, 0, 0, 1, 0, 0) ==
+                                 qwen4_sample(b + (size_t)common * nv, nv, 0, 0, 0, 1, 0, 0)) common++;
+        printf("shadow: %llu of %llu routings (%.1f%%) | prefill logits corr %.4f | %d/%d greedy tokens in common | decode %.1f vs %.1f ms/tok\n",
+               (unsigned long long)sh, (unsigned long long)hits, 100.0 * sh / (hits ? hits : 1), corr, common, N_GEN, ta * 1e3, tb * 1e3);
+        const char *self = getenv("QWEN4_SHADOW");
+        int ok = strcmp(self, "self") ? corr > 0.9 && common > 0 : same;
+        printf("logits %s\n", same ? "identical" : "differ");
+        printf(ok ? "OK\n" : "MISMATCH\n");
+        return !ok;
+    }
     printf("cache %d slots: %llu routings, %llu loads (%.1f%%), %llu prefetched (%llu used) | decode %.1f vs %.1f ms/tok | logits %s | spec %s\n",
            slots, (unsigned long long)hits, (unsigned long long)loads, 100.0 * loads / (hits ? hits : 1),
            (unsigned long long)pre, (unsigned long long)pre_used, ta * 1e3, tb * 1e3,

@@ -16,7 +16,7 @@ extern int att_split_keys, att_split_max;   // about this many keys per split, a
     X(router_topk) X(moe_lists) X(moe_offs) X(swiglu) X(moe_sum) X(ple_gate) X(ple_conv) \
     X(embed_q8_0) X(mtp_concat) X(argmax_row) X(attn_prep_q8) X(attn_q8) X(fa_q8) X(fa_sparse_q8)
 
-enum { WT_Q8_0, WT_Q4_K, WT_BF16, WT_F32, WT_Q3_K, WT_Q5_K, WT_Q6_K, WT_N };   // weight types with GPU matmuls: index into the pipeline arrays
+enum { WT_Q8_0, WT_Q4_K, WT_BF16, WT_F32, WT_Q3_K, WT_Q5_K, WT_Q6_K, WT_Q2_K, WT_N };   // weight types with GPU matmuls: index into the pipeline arrays
 
 typedef id<MTLComputePipelineState> kpipe;
 typedef struct { id<MTLBuffer> buf; const uint8_t *base; size_t len; } wchunk;   // no-copy window of the GGUF mmap
@@ -68,6 +68,8 @@ typedef struct {
     float temp, min_p, top_p; int top_k; uint64_t seed;   // speculative decoding: temperature (0: greedy), min-p and seed, qwen4_set_sampling
     int mtp_pending, draft;   // MTP: the entry of the last position still to run; else the draft for the next token
     struct ecache *ec;        // expert cache (expert_cache.m), NULL when off
+    gguf shf; W sw[MAX_LAYERS][3];   // shadow experts (QWEN4_SHADOW, with the cache): low-bit gate, up, down of each
+    int shadow;                      // main layer, read where the cache has no slot yet; 1 when loaded
     id<MTLBuffer> pool;       // its slots: [slot][gate, up, down]
     uint32_t i_tbl, i_pred;   // its table in I: [layer][expert] -> slot; the next layer's guessed picks [T][K]
 } gpu;

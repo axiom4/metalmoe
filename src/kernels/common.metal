@@ -100,6 +100,20 @@ static inline void chunk_q3_K(device const uchar *row, uint c, thread float4 *w)
         w[l] = (l < 4 ? d0 : d1) * (float4(qq) - 4.0f + 4.0f * float4(hm));
     }
 }
+// q2_K: 84-byte blocks of 256: 16 scale bytes (low nibble scale, high nibble min, per 16 values), 64 bytes of 2-bit
+// values (value i: byte (i / 128) * 32 + i % 32, bits 2 * ((i / 32) % 4)), half d, half dmin
+static inline void chunk_q2_K(device const uchar *row, uint c, thread float4 *w) {
+    device const uchar *b = row + (c >> 3) * 84;
+    uint j = c & 7, sh = j & 3;
+    device const uchar *q = b + 16 + (j >> 2) * 32;
+    float d = float(*(device const half *)(b + 80)), dm = float(*(device const half *)(b + 82));
+    uchar s0 = b[2 * j], s1 = b[2 * j + 1];
+    float d0 = d * (s0 & 15), m0 = dm * (s0 >> 4), d1 = d * (s1 & 15), m1 = dm * (s1 >> 4);
+    for (int l = 0; l < 8; l++) {
+        float4 qq = float4((*(device const packed_uchar4 *)(q + 4 * l) >> uchar(2 * sh)) & 3);
+        w[l] = l < 4 ? d0 * qq - m0 : d1 * qq - m1;
+    }
+}
 static inline void chunk_bf16(device const uchar *row, uint c, thread float4 *w) {
     device const ushort4 *v = (device const ushort4 *)((device const ushort *)row + c * 32);
     for (int j = 0; j < 8; j++) w[j] = as_type<float4>(uint4(v[j]) << 16);
@@ -147,6 +161,14 @@ template <typename TY> static inline void dq_q3_K(device const uchar *row, uint 
     float d = q3k_scale(b, hb * 8 + sh * 2 + h);
     uint m = 4 * hb + sh;
     for (int i = 0; i < 16; i++) y[i] = TY(d * (float((q[i] >> (2 * sh)) & 3) - ((hm[i] >> m) & 1 ? 0.0f : 4.0f)));
+}
+template <typename TY> static inline void dq_q2_K(device const uchar *row, uint c, uint h, threadgroup TY *y) {
+    device const uchar *b = row + (c >> 3) * 84;
+    uint j = c & 7, sh = j & 3;
+    device const uchar *q = b + 16 + (j >> 2) * 32 + h * 16;
+    uchar s = b[2 * j + h];
+    float d = float(*(device const half *)(b + 80)) * (s & 15), m = float(*(device const half *)(b + 82)) * (s >> 4);
+    for (int i = 0; i < 16; i++) y[i] = TY(d * float((q[i] >> (2 * sh)) & 3) - m);
 }
 template <typename TY> static inline void dq_bf16(device const uchar *row, uint c, uint h, threadgroup TY *y) {
     device const ushort *w = (device const ushort *)row + c * 32 + h * 16;
