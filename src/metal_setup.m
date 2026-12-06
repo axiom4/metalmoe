@@ -85,7 +85,8 @@ static uint32_t region(size_t *top, size_t n) {
 // small f32 weights (norms, conv kernels, dt, A) dequantized into one buffer
 static void load_small_weights(gpu *g, qwen4 *m) {
     size_t HD = (size_t)m->n_embd * m->hc, Dk = m->ssm_d_state, C = Dk * m->ssm_n_group * 2 + Dk * m->ssm_dt_rank, top = 0;
-    for (int il = 0; il < m->n_layer; il++) {
+    int NL = m->n_layer + m->has_mtp;
+    for (int il = 0; il < NL; il++) {
         layer *l = &m->L[il]; soffs *so = &g->so[il];
         so->hc_attn_norm = region(&top, HD); so->hc_ffn_norm = region(&top, HD);
         if (l->recurrent) {
@@ -99,10 +100,11 @@ static void load_small_weights(gpu *g, qwen4 *m) {
         }
     }
     g->s_out_norm = region(&top, HD);
+    if (m->has_mtp) { g->s_enorm = region(&top, m->n_embd); g->s_hnorm = region(&top, HD); g->s_head_norm = region(&top, HD); }
     g->S = [g->dev newBufferWithLength:top * 4 options:MTLResourceStorageModeShared];
     float *S = g->S.contents;
 #define FILL(off, w, n) dequant_row((w).type, (w).d, S + (off), (n))
-    for (int il = 0; il < m->n_layer; il++) {
+    for (int il = 0; il < NL; il++) {
         layer *l = &m->L[il]; soffs *so = &g->so[il];
         FILL(so->hc_attn_norm, l->hc_attn_norm, HD); FILL(so->hc_ffn_norm, l->hc_ffn_norm, HD);
         if (l->recurrent) {
@@ -116,6 +118,7 @@ static void load_small_weights(gpu *g, qwen4 *m) {
         }
     }
     FILL(g->s_out_norm, m->out_hc_norm, HD);
+    if (m->has_mtp) { FILL(g->s_enorm, m->mtp_enorm, m->n_embd); FILL(g->s_hnorm, m->mtp_hnorm, HD); FILL(g->s_head_norm, m->mtp_head_norm, HD); }
 #undef FILL
 }
 
@@ -135,13 +138,14 @@ static void alloc_scratch(gpu *g, qwen4 *m) {
     g->lg = TZ(m->n_expert); g->w = TZ(K); g->ea = TZ(K * FF); g->eb = TZ(K * FF); g->eo = TZ(K * E);
     g->sa = TZ(m->n_ff_shexp); g->sb = TZ(m->n_ff_shexp); g->sh = TZ(E); g->sg = TZ(1);
     g->emb = TZ(NPLE); g->pkey = TZ(HD); g->pval = TZ(E); g->pgated = TZ(HD); g->pnrm = TZ(HD);
-    g->logits = region(&top, m->n_vocab);
+    g->logits = region(&top, (size_t)MV_MAX_T * m->n_vocab); g->mtp_logits = region(&top, m->n_vocab);
+    if (m->has_mtp) g->mres = TZ(HD);
 #undef TZ
     g->act = [g->dev newBufferWithLength:top * 4 options:MTLResourceStorageModeShared];
 
     g->i_ids = 0; g->i_list = T_MAX * K; g->i_cnt = g->i_list + m->n_expert * T_MAX;
-    g->i_offs = g->i_cnt + m->n_expert; g->i_prow = g->i_offs + m->n_expert;
-    g->I = [g->dev newBufferWithLength:(g->i_prow + (size_t)T_MAX * K) * 4 options:MTLResourceStorageModeShared];
+    g->i_offs = g->i_cnt + m->n_expert; g->i_prow = g->i_offs + m->n_expert; g->i_tok = g->i_prow + T_MAX * K;
+    g->I = [g->dev newBufferWithLength:(g->i_tok + 2 * (size_t)T_MAX) * 4 options:MTLResourceStorageModeShared];
 
     size_t xw = K * (E > FF ? E : FF);   // widest packed row set per token: MoE entries, or a dense input
     size_t dense[] = { HD, VD, 2 * QD, QD, C + VD, (size_t)m->n_ff_shexp };
@@ -156,11 +160,13 @@ static void alloc_scratch(gpu *g, qwen4 *m) {
 static void alloc_state(gpu *g, qwen4 *m) {
     size_t Dk = m->ssm_d_state, C = Dk * m->ssm_n_group * 2 + Dk * m->ssm_dt_rank, KD = (size_t)m->n_head_kv * m->head_dim;
     size_t HD = (size_t)m->n_embd * m->hc;
-    for (int il = 0; il < m->n_layer; il++) {
+    for (int il = 0; il < m->n_layer + m->has_mtp; il++) {
         layer *l = &m->L[il];
         if (l->recurrent) {
             g->conv_state[il] = [g->dev newBufferWithLength:(m->ssm_conv_k - 1) * C * 4 options:MTLResourceStorageModeShared];
             g->ssm_state[il] = [g->dev newBufferWithLength:m->ssm_dt_rank * Dk * Dk * 4 options:MTLResourceStorageModeShared];
+            g->ck_conv[il] = m->has_mtp ? [g->dev newBufferWithLength:g->conv_state[il].length options:MTLResourceStorageModePrivate] : g->conv_state[il];
+            g->ck_ssm[il] = m->has_mtp ? [g->dev newBufferWithLength:g->ssm_state[il].length options:MTLResourceStorageModePrivate] : g->ssm_state[il];
             continue;
         }
         g->kc[il] = [g->dev newBufferWithLength:(size_t)m->n_ctx * KD * 2 options:MTLResourceStorageModePrivate];
@@ -178,6 +184,7 @@ static void alloc_state(gpu *g, qwen4 *m) {
         g->sc = [g->dev newBufferWithLength:(size_t)T_MAX * g->nw * 32 * 4 options:MTLResourceStorageModePrivate];
     } else g->sel = g->sc = [g->dev newBufferWithLength:4 options:MTLResourceStorageModePrivate];
     g->hist = [g->dev newBufferWithLength:(size_t)(m->ple_conv_k - 1) * m->ple_ngram * HD * 4 options:MTLResourceStorageModeShared];
+    g->ck_hist = m->has_mtp ? [g->dev newBufferWithLength:g->hist.length options:MTLResourceStorageModePrivate] : g->hist;
 }
 
 int qwen4_gpu_init(qwen4 *m) {
@@ -202,5 +209,5 @@ void qwen4_gpu_reset(qwen4 *m) {
         memset(g->ssm_state[il].contents, 0, g->ssm_state[il].length);
     }
     memset(g->hist.contents, 0, g->hist.length);
-    m->n_past = 0;
+    m->n_past = 0; g->mtp_pending = 0;
 }

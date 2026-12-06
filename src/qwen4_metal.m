@@ -18,6 +18,7 @@ typedef struct {
     int T, pos0;   // tokens in the block, position of the first
     int indep;     // set by concurrent(): the next dispatch skips its barrier
     int fuse_lo;   // set by hc_mix: the next matvec is the hc down projection with hc_lo fused
+    int ckpt;      // > 0: recurrent kernels also save their state after token ckpt - 1 (MTP verify rollback)
 } pass;
 
 // The encoder is concurrent: every dispatch waits for all earlier ones (a barrier) unless concurrent() precedes it.
@@ -104,10 +105,10 @@ static void matmul(pass *b, const W *w, uint32_t x, uint32_t y, int T, uint32_t 
     bind(b, 0, c->buf); bind(b, 1, g->act); bind(b, 2, g->I);
     if (T <= MV_MAX_T) {
         MV p = { .n_in = n_in, .n_out = no, .w_off = off, .x_off = x, .x_stride = xs, .y_off = y, .y_stride = ys,
-                 .lanes = mv_lanes(n_in) };
+                 .lanes = mv_lanes(n_in), .n_tok = T, .x_div = 1 };
         if (b->fuse_lo) { p.lo_lr = b->m->hc_lr; p.lo_h = b->m->hc; p.inj_off = g->inj; b->fuse_lo = 0; }
         ARGS(b, 3, p);
-        run3(b, g->mv[wt], (no + 256 / p.lanes - 1) / (256 / p.lanes), T, 1, 256);
+        run3(b, g->mv[wt], (no + 256 / p.lanes - 1) / (256 / p.lanes), 1, 1, 256);
         return;
     }
     MM p = { .n_in = n_in, .n_out = no, .w_off = off, .row_bytes = row_bytes(w->type, n_in), .x_off = x, .x_stride = xs,
@@ -125,20 +126,20 @@ static void matmul_f32(pass *b, const W *w, uint32_t x, uint32_t y, int T, uint3
 }
 
 // MoE expert matmul over the T*K routed entries; entry v = token * K + slot reads x row v / x_div, writes y row v.
-// T = 1: matvec on the K selected experts. T > 1: per expert over its entry list (moe_lists, and moe_offs for mh).
+// T <= MV_MAX_T: matvec on the T*K selected experts. Larger T: per expert over its entry list (moe_lists, moe_offs for mh).
 static void matmul_exp(pass *b, const W *w, uint32_t x, uint32_t y, uint32_t xs, uint32_t x_div, uint32_t n_out) {
     gpu *g = b->g; qwen4 *m = b->m;
     wchunk *c = chunk_of(g, w);
     int wt = wtype(w->type), T = b->T, K = m->n_expert_used;
     uint32_t n_in = (uint32_t)w->ne0;
     uint64_t rb = row_bytes(w->type, n_in), off = (uint64_t)((const uint8_t *)w->d - c->base), es = rb * w->ne1;
-    if (T > 1 && g->tensor_mm) pack(b, n_in, (uint32_t)T * K, x, xs, 1, x_div);
+    if (T > MV_MAX_T && g->tensor_mm) pack(b, n_in, (uint32_t)T * K, x, xs, 1, x_div);
     bind(b, 0, c->buf); bind(b, 1, g->act); bind(b, 2, g->I);
-    if (T == 1) {   // x_div == K: every slot reads the token's row (stride 0); x_div == 1: slot k reads row k
-        MV p = { .n_in = n_in, .n_out = n_out, .w_off = off, .e_stride = es, .x_off = x, .x_stride = x_div == 1 ? xs : 0,
-                 .y_off = y, .y_stride = n_out, .lanes = mv_lanes(n_in) };
+    if (T <= MV_MAX_T) {   // one slot per entry: x_div == K, the K slots of a token read its row; x_div == 1, own row
+        MV p = { .n_in = n_in, .n_out = n_out, .w_off = off, .e_stride = es, .x_off = x, .x_stride = xs,
+                 .y_off = y, .y_stride = n_out, .lanes = mv_lanes(n_in), .n_tok = 1, .x_div = x_div };
         ARGS(b, 3, p);
-        run3(b, g->mv[wt], (n_out + 256 / p.lanes - 1) / (256 / p.lanes), K, 1, 256);
+        run3(b, g->mv[wt], (n_out + 256 / p.lanes - 1) / (256 / p.lanes), (NSUInteger)T * K, 1, 256);
         return;
     }
     MM p = { .n_in = n_in, .n_out = n_out, .w_off = off, .e_stride = es, .row_bytes = rb, .x_off = x, .x_stride = xs,
@@ -185,10 +186,11 @@ static void encode_ple(pass *b, int il) {
     matmul(b, &l->ple_value, g->emb, g->pval, T, 0, 0, 0);
     PLE p = { .E = m->n_embd, .H = m->hc, .K = m->ple_conv_k, .dil = m->ple_ngram, .hist = (m->ple_conv_k - 1) * m->ple_ngram,
               .T = T, .key_off = g->pkey, .val_off = g->pval, .res_off = g->res, .gated_off = g->pgated, .nrm_off = g->pnrm,
-              .wk_off = so->ple_wk, .wq_off = so->ple_wq, .wc_off = so->ple_wc, .wconv_off = so->ple_conv, .eps = m->eps };
+              .wk_off = so->ple_wk, .wq_off = so->ple_wq, .wc_off = so->ple_wc, .wconv_off = so->ple_conv, .eps = m->eps,
+              .ckpt = b->ckpt };
     bind(b, 0, g->act); bind(b, 1, g->S); ARGS(b, 2, p);
     run(b, g->ple_gate, T * m->hc, 256);
-    bind(b, 2, g->hist); ARGS(b, 3, p);
+    bind(b, 2, g->hist); ARGS(b, 3, p); bind(b, 4, g->ck_hist);
     grid(b, g->ple_conv, m->n_embd * m->hc);
 }
 
@@ -203,13 +205,14 @@ static void encode_deltanet(pass *b, int il) {
     stage(b, 2, "lin_proj");
     LIN p = { .C = C, .K = m->ssm_conv_k, .QZ = C + HV * Dk, .T = T, .x_off = g->qkvz, .out_off = g->conv, .w_off = so->conv,
               .Dk = Dk, .HK = HK, .HV = HV, .ba_off = g->ba, .z_off = g->qkvz + C, .o_off = g->o, .dtb_off = so->dtb,
-              .a_off = so->a, .nw_off = so->ssm_norm, .eps = m->eps, .w_s = g->gw, .u_s = g->gu, .aq_s = g->gaq, .g_s = g->gg };
-    bind(b, 0, g->act); bind(b, 1, g->S); bind(b, 2, g->conv_state[il]); ARGS(b, 3, p);
+              .a_off = so->a, .nw_off = so->ssm_norm, .eps = m->eps, .w_s = g->gw, .u_s = g->gu, .aq_s = g->gaq, .g_s = g->gg,
+              .ckpt = b->ckpt };
+    bind(b, 0, g->act); bind(b, 1, g->S); bind(b, 2, g->conv_state[il]); ARGS(b, 3, p); bind(b, 4, g->ck_conv[il]);
     grid(b, g->ssm_conv, C);
     ARGS(b, 1, p);
     run(b, g->l2_heads, T * 2 * HK, Dk);
     stage(b, 3, "conv_l2");
-    bind(b, 0, g->act); bind(b, 1, g->S); bind(b, 2, g->ssm_state[il]); ARGS(b, 3, p);
+    bind(b, 0, g->act); bind(b, 1, g->S); bind(b, 2, g->ssm_state[il]); ARGS(b, 3, p); bind(b, 4, g->ck_ssm[il]);
     if (g->tensor_mm && T > MV_MAX_T && Dk == 128) {   // 64-token chunks, 32 state columns per threadgroup
         run(b, g->gdn_prep, (NSUInteger)((T + 63) / 64) * HV, 128);
         run(b, g->gdn_chunk, HV * (Dk / 32), 128);
@@ -275,8 +278,11 @@ static void encode_attention(pass *b, int il) {
     } else {   // QT query tokens share each K/V tile: 32 * (NH/NKV) * QT threads <= 1024
         int QT = T >= 4 && 32 * G * 4 <= 1024 ? 4 : 1;
         // split-K: NKV threadgroups alone leave most of the GPU idle at long context
-        int ns = (b->pos0 + T) / att_split_keys, mx = att_split_max < ATT_SPLIT_CAP ? att_split_max : ATT_SPLIT_CAP;
-        p.n_split = T <= MV_MAX_T ? (ns < 1 ? 1 : ns > mx ? mx : ns) : 1;
+        // as in the kernel: KCH-aligned splits of at least att_split_keys keys, at most mx of them for the last token
+        uint32_t mx = att_split_max < ATT_SPLIT_CAP ? att_split_max : ATT_SPLIT_CAP, n_max = b->pos0 + T;
+        uint32_t len = ((att_split_keys > (n_max + mx - 1) / mx ? att_split_keys : (n_max + mx - 1) / mx) + 7) / 8 * 8;
+        p.split_keys = att_split_keys; p.split_max = mx;
+        p.n_split = T <= MV_MAX_T ? (n_max + len - 1) / len : 1;
         ARGS(b, 3, p);
         run(b, g->attn, (NSUInteger)((T + QT - 1) / QT) * m->n_head_kv * p.n_split, 32 * G * QT);
         if (p.n_split > 1) run(b, g->attn_merge, T * m->n_head, m->head_dim);
@@ -305,7 +311,7 @@ static void encode_moe(pass *b, int il) {
     grid(b, g->swiglu, T * m->n_ff_shexp);
     bind(b, 0, g->act); bind(b, 1, g->I); ARGS(b, 2, p);
     concurrent(b); run(b, g->router_topk, T, 256);
-    if (T > 1) {   // per-expert entry lists; for mh also their packed row offsets
+    if (T > MV_MAX_T) {   // per-expert entry lists; for mh also their packed row offsets
         bind(b, 0, g->I); ARGS(b, 1, p);
         run(b, g->moe_lists, NE, 1024);
         if (g->tensor_mm) { ARGS(b, 2, g->i_offs); ARGS(b, 3, g->i_prow); run(b, g->moe_offs, 1, NE); }
@@ -320,6 +326,41 @@ static void encode_moe(pass *b, int il) {
     stage(b, 8, "experts");
     bind(b, 0, g->act); ARGS(b, 1, p);
     grid(b, g->moe_sum, T * E);
+}
+
+// ---------------------------------------------------------------- multi-token prediction
+// The nextn layer over n entries at positions pos0..: entry i = (target residual streams h[i] at h_off, token I[i_tok + i]),
+// predicting the token after that one. Streams = eh_proj([enorm(embed(token)), hnorm(h[s])]) per stream, then the layer
+// L[n_layer] (attention with its own caches, MoE), the hc_head mix and the shared output head: logits of the last entry
+// into mtp_logits. Uses the block scratch, so the target block's own head must be encoded before it.
+static void encode_mtp(pass *b, uint32_t h_off, int n, int pos0, uint32_t tok_off) {
+    gpu *g = b->g; qwen4 *m = b->m; int il = m->n_layer, T0 = b->T, P0 = b->pos0; const layer *l = &m->L[il];
+    uint32_t E = m->n_embd, H = m->hc, res = g->res;
+    b->T = n; b->pos0 = pos0; b->ckpt = 0;
+    g->res = g->mres;   // the layer's own streams: the target's rows stay in res for later entries
+    wchunk *c = chunk_of(g, &m->tok_embd);
+    if (m->tok_embd.type != T_Q8_0) { fprintf(stderr, "MTP: token_embd must be q8_0\n"); exit(1); }
+    MTPP mp = { .w_off = (uint64_t)((const uint8_t *)m->tok_embd.d - c->base), .E = E, .H = H, .T = n,
+                .row_bytes = (uint32_t)row_bytes(T_Q8_0, E), .tok_off = tok_off, .e_off = g->cur, .en_off = g->blk,
+                .hn_off = g->xn, .cat_off = g->qf };
+    bind(b, 0, c->buf); bind(b, 1, g->act); bind(b, 2, g->I); ARGS(b, 3, mp);
+    grid(b, g->embed_q8_0, n * E / 32);
+    HC he = hc_params(b); he.H = 1; he.res_off = g->cur; he.xn_off = g->blk; he.g_off = g->s_enorm;
+    bind(b, 0, g->act); bind(b, 1, g->S); ARGS(b, 2, he);
+    run(b, g->hc_norm, n, 256);
+    HC hh = hc_params(b); hh.res_off = h_off; hh.g_off = g->s_hnorm;
+    ARGS(b, 2, hh); concurrent(b);
+    run(b, g->hc_norm, n * H, 256);
+    bind(b, 0, g->act); ARGS(b, 1, mp);
+    grid(b, g->mtp_concat, n * H * 2 * E);
+    matmul(b, &m->mtp_eh, g->qf, g->res, n * H, 0, 0, 0);
+    hc_mix(b, g->so[il].hc_attn_norm, &l->hc_attn_down_inject, &l->hc_attn_up, 0);
+    encode_attention(b, il);
+    hc_mix(b, g->so[il].hc_ffn_norm, &l->hc_ffn_down_inject, &l->hc_ffn_up, 1);
+    encode_moe(b, il);
+    hc_mix(b, g->s_head_norm, &m->mtp_head_down, &m->mtp_head_up, 1);
+    matmul(b, &m->output, g->cur + (uint32_t)(n - 1) * E, g->mtp_logits, 1, 0, 0, 0);
+    b->T = T0; b->pos0 = P0; g->res = res;
 }
 
 // ---------------------------------------------------------------- one block of T tokens
@@ -348,10 +389,9 @@ static void gather_block(qwen4 *m, const int32_t *toks, int T, int slot) {
     if (getenv("QWEN4_PROF")) fprintf(stderr, "gather T=%d: %.1f ms\n", T, (t1_.tv_sec - t0_.tv_sec) * 1e3 + (t1_.tv_nsec - t0_.tv_nsec) * 1e-6);
 }
 
-// GPU side: encode and commit the block gathered in stg[slot]; advances n_past. The caller waits on the returned buffer.
-static id<MTLCommandBuffer> encode_block(qwen4 *m, int T, int slot) {
-    gpu *g = m->gpu;
-    pass b = { .m = m, .g = g, .T = T, .pos0 = m->n_past };
+// Encodes the block into b (T, pos0, ckpt set by the caller) up to its logits, leaving the encoder open.
+static id<MTLCommandBuffer> encode_block_open(qwen4 *m, pass *bp, int slot, int n_logits) {
+    gpu *g = m->gpu; pass b = *bp; int T = b.T;
     size_t HD = (size_t)m->n_embd * m->hc, ne = (size_t)m->ple_n_heads * m->ple_head_dim;
     b.cb = [g->cq commandBuffer];
     id<MTLBlitCommandEncoder> bl = [b.cb blitCommandEncoder];
@@ -375,11 +415,23 @@ static id<MTLCommandBuffer> encode_block(qwen4 *m, int T, int slot) {
         stage(&b, 9, "shexp_sum");
     }
     hc_mix(&b, g->s_out_norm, &m->out_hc_down, &m->out_hc_up, 1);
-    matmul(&b, &m->output, g->cur + (uint32_t)(T - 1) * m->n_embd, g->logits, 1, 0, 0, 0);   // logits of the last token only
+    matmul(&b, &m->output, g->cur + (uint32_t)(T - n_logits) * m->n_embd, g->logits, n_logits, 0, 0, 0);
     stage(&b, 10, "head");
+    *bp = b;
+    return b.cb;
+}
+
+// GPU side: encode and commit the block gathered in stg[slot]; advances n_past. The caller waits on the returned buffer.
+// ckpt: see pass. n_logits: logits of the last n_logits tokens (<= MV_MAX_T), rows of logits.
+// n_mtp: then the MTP layer over entries 0..n_mtp-1 of the block, tokens I[i_tok + slot * T_MAX ..] (set by the caller).
+static id<MTLCommandBuffer> encode_block(qwen4 *m, int T, int slot, int ckpt, int n_logits, int n_mtp) {
+    gpu *g = m->gpu;
+    pass b = { .m = m, .g = g, .T = T, .pos0 = m->n_past, .ckpt = ckpt };
+    encode_block_open(m, &b, slot, n_logits);
+    if (n_mtp > 0) encode_mtp(&b, g->res, n_mtp, b.pos0, g->i_tok + slot * T_MAX);
     [b.e endEncoding];
     [b.cb commit];
-    m->n_past += T;
+    m->n_past += T; g->last_T = T;
     return b.cb;
 }
 
@@ -391,6 +443,11 @@ static int finish(id<MTLCommandBuffer> cb) {
     return -1;
 }
 
+static void mtp_tokens(qwen4 *m, const int32_t *toks, int n, int slot) {
+    gpu *g = m->gpu;
+    if (m->has_mtp && n > 0) memcpy((int32_t *)g->I.contents + g->i_tok + slot * T_MAX, toks, n * sizeof *toks);
+}
+
 // Evaluate n tokens in blocks of T_MAX; returns the logits after the last one.
 // Block i+1 is gathered on the CPU while the GPU runs block i; slot i % 2 is reused only after block i - 1 completed.
 float *qwen4_eval_gpu(qwen4 *m, const int32_t *toks, int n) {
@@ -398,19 +455,97 @@ float *qwen4_eval_gpu(qwen4 *m, const int32_t *toks, int n) {
     gpu *g = m->gpu;
     // the remainder block goes first: its gather cannot overlap anything, the full blocks' gathers overlap the GPU
     int first = n - (n - 1) / T_MAX * T_MAX;
+    // with MTP, entry i = (row i, token i + 1) of each block; the last position's entry waits for the next token
+    #define BLOCK(j0, T, slot) (mtp_tokens(m, toks + (j0) + 1, (j0) + (T) < n ? (T) : (T) - 1, slot), \
+        encode_block(m, T, slot, 0, 1, m->has_mtp ? ((j0) + (T) < n ? (T) : (T) - 1) : 0))
     gather_block(m, toks, first, 0);
-    id<MTLCommandBuffer> cur = encode_block(m, first, 0);
+    id<MTLCommandBuffer> cur = BLOCK(0, first, 0);
     for (int j = first, k = 1; ; j += T_MAX, k++) {
         id<MTLCommandBuffer> next = nil;
         if (j < n) {
             gather_block(m, toks + j, T_MAX, k & 1);
-            next = encode_block(m, T_MAX, k & 1);
+            next = BLOCK(j, T_MAX, k & 1);
         }
         if (finish(cur)) { if (next) [next waitUntilCompleted]; return NULL; }
         if (!next) break;
         cur = next;
     }
+    #undef BLOCK
+    g->mtp_pending = m->has_mtp;
     return (float *)g->act.contents + g->logits;
 }
 
 float *qwen4_step_gpu(qwen4 *m, int32_t token) { return qwen4_eval_gpu(m, &token, 1); }
+
+static int argmax(const float *x, int n) { int b = 0; for (int i = 1; i < n; i++) if (x[i] > x[b]) b = i; return b; }
+
+// MTP over the last n positions of the previous block (its residual rows are still in res): entry i takes token next[i].
+// Returns the logits of the last entry (its draft for the position after it).
+float *qwen4_mtp_eval(qwen4 *m, const int32_t *next, int n) {
+    gpu *g = m->gpu;
+    if (!m->has_mtp || n < 1 || n > g->last_T) return NULL;
+    memcpy((int32_t *)g->I.contents + g->i_tok, next, n * sizeof *next);
+    pass b = { .m = m, .g = g, .T = n, .pos0 = m->n_past - n };
+    b.cb = [g->cq commandBuffer]; b.e = new_encoder(b.cb);
+    encode_mtp(&b, g->res + (uint32_t)(g->last_T - n) * m->n_embd * m->hc, n, m->n_past - n, g->i_tok);
+    [b.e endEncoding]; [b.cb commit];
+    if (finish(b.cb)) return NULL;
+    g->mtp_pending = 0;
+    return (float *)g->act.contents + g->mtp_logits;
+}
+
+static void argmax_gpu(pass *b, uint32_t x_off, uint32_t out_off) {
+    AMX p = { .x_off = x_off, .n = (uint32_t)b->m->n_vocab, .out_off = out_off };
+    bind(b, 0, b->g->act); bind(b, 1, b->g->I); ARGS(b, 2, p);
+    run(b, b->g->argmax_row, 1, 1024);
+}
+
+// Greedy speculative step: verify [tok, draft] in one block, keep the draft if the target agrees.
+// One command buffer when the draft holds: the verify block, its greedy picks on the GPU, then the MTP entries
+// (row 0, draft) and (row 1, pick 1) assuming acceptance, and the next draft. A rejection rolls the recurrent state
+// back to the checkpoint after tok and reruns the MTP on (row 0, pick 0). Spec slots s = I + i_tok + T_MAX:
+// s[0] the draft, s[1] pick of row 1, s[2] pick of row 0, s[3] the next draft (the MTP reads its tokens from s[0..]).
+int qwen4_spec_next(qwen4 *m, int32_t tok, int32_t out[2]) {
+    gpu *g = m->gpu; int V = m->n_vocab;
+    if (!m->has_mtp || m->n_past + 2 > m->n_ctx) return -1;
+    if (g->mtp_pending) {   // the entry of the last evaluated position, with tok
+        float *lg = qwen4_mtp_eval(m, &tok, 1);
+        if (!lg) return -1;
+        g->draft = argmax(lg, V);
+    }
+    uint32_t so = g->i_tok + T_MAX;
+    int32_t *sp = (int32_t *)g->I.contents + so, blk[2] = { tok, g->draft };
+    sp[0] = g->draft;
+    gather_block(m, blk, 2, 0);
+    pass b = { .m = m, .g = g, .T = 2, .pos0 = m->n_past, .ckpt = 1 };
+    b.cb = encode_block_open(m, &b, 0, 2);
+    argmax_gpu(&b, g->logits, so + 2);
+    concurrent(&b); argmax_gpu(&b, g->logits + V, so + 1);
+    encode_mtp(&b, g->res, 2, b.pos0, so);
+    argmax_gpu(&b, g->mtp_logits, so + 3);
+    [b.e endEncoding]; [b.cb commit];
+    m->n_past += 2; g->last_T = 2;
+    if (finish(b.cb)) return -1;
+    int n = 2;
+    if (sp[2] == blk[1]) { out[0] = blk[1]; out[1] = sp[1]; }
+    else {   // rejected: back to the state after tok, MTP entry (row 0, pick 0)
+        out[0] = sp[0] = sp[2]; n = 1;
+        m->n_past--;
+        b.cb = [g->cq commandBuffer];
+        id<MTLBlitCommandEncoder> bl = [b.cb blitCommandEncoder];
+        for (int il = 0; il < m->n_layer; il++) if (m->L[il].recurrent) {
+            [bl copyFromBuffer:g->ck_conv[il] sourceOffset:0 toBuffer:g->conv_state[il] destinationOffset:0 size:g->conv_state[il].length];
+            [bl copyFromBuffer:g->ck_ssm[il] sourceOffset:0 toBuffer:g->ssm_state[il] destinationOffset:0 size:g->ssm_state[il].length];
+        }
+        [bl copyFromBuffer:g->ck_hist sourceOffset:0 toBuffer:g->hist destinationOffset:0 size:g->hist.length];
+        [bl endEncoding];
+        b.e = new_encoder(b.cb); b.ckpt = 0;
+        encode_mtp(&b, g->res, 1, b.pos0, so);
+        argmax_gpu(&b, g->mtp_logits, so + 3);
+        [b.e endEncoding]; [b.cb commit];
+        if (finish(b.cb)) return -1;
+    }
+    g->draft = sp[3];
+    return n;
+}
+

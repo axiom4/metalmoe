@@ -36,6 +36,8 @@ struct qwen4 {
     int n_vocab, n_ctx;
     W tok_embd, output, out_hc_norm, out_hc_down, out_hc_up, ple_table;
     layer L[MAX_LAYERS];
+    int has_mtp;   // qwen4_load_mtp: the nextn layer is L[n_layer]
+    W mtp_eh, mtp_enorm, mtp_hnorm, mtp_head_norm, mtp_head_down, mtp_head_up;
     // state
     int n_past;
     int32_t *tokens;                  // history, for the PLE n-gram hash

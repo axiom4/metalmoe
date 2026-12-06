@@ -2,7 +2,8 @@
 // ---------------------------------------------------------------- matvec (T small): p.lanes threads per row
 // y[slot][row] = W_e[row] . x[slot], W_e = W + ids[slot]*e_stride when e_stride != 0 (MoE decode)
 // Each thread takes 32-element chunks lanes apart; short rows (lanes < 32) share a simdgroup, so every lane loads
-// (one row per simdgroup left 3/4 of the lanes idle at n_in = 256).
+// (one row per simdgroup left 3/4 of the lanes idle at n_in = 256). Dense weights: the n_tok tokens of a block reuse
+// each chunk from cache instead of streaming W once per token.
 #define MV_KERNEL(NAME, CHUNK, ROWBYTES)                                                              \
 kernel void NAME(device const uchar *W [[buffer(0)]], device float *A [[buffer(1)]],                  \
                  device const int *ids [[buffer(2)]], constant MV &p [[buffer(3)]],                    \
@@ -10,18 +11,25 @@ kernel void NAME(device const uchar *W [[buffer(0)]], device float *A [[buffer(1
     uint L = p.lanes, row = tg.x * (256 / L) + tid / L, j = tid % L, slot = tg.y;                      \
     device const uchar *w = W + p.w_off + (p.e_stride ? (ulong)ids[slot] * p.e_stride : 0)             \
                           + (ulong)row * (ROWBYTES);                                                   \
-    device const float *x = A + p.x_off + slot * p.x_stride;                                           \
-    float a = 0;                                                                                       \
+    device const float *x = A + p.x_off + (slot / p.x_div) * p.x_stride;                               \
+    float a[MV_MAX_T] = {};                                                                            \
     if (row < p.n_out)                                                                                 \
-        for (uint c = j; c < p.n_in / 32; c += L) a += CHUNK(w, c, x + c * 32);                        \
-    for (uint o = L / 2; o > 0; o >>= 1) a += simd_shuffle_xor(a, o);                                  \
-    if (row >= p.n_out || j) return;                                                                   \
-    if (p.lo_lr) {                                                                                     \
-        a /= p.lo_h;                                                                                   \
-        if (row >= p.lo_lr) { A[p.inj_off + slot * p.lo_h + row - p.lo_lr] = a; return; }              \
-        a = silu(a);                                                                                   \
+        for (uint c = j; c < p.n_in / 32; c += L) {                                                    \
+            float4 wc[8]; CHUNK(w, c, wc);                                                             \
+            for (uint t = 0; t < p.n_tok; t++) a[t] += dot32(wc, x + t * p.x_stride + c * 32);         \
+        }                                                                                              \
+    for (uint t = 0; t < p.n_tok; t++) {                                                               \
+        float v = a[t];                                                                                \
+        for (uint o = L / 2; o > 0; o >>= 1) v += simd_shuffle_xor(v, o);                              \
+        if (row >= p.n_out || j) continue;                                                             \
+        uint ys = slot + t;                                                                            \
+        if (p.lo_lr) {                                                                                 \
+            v /= p.lo_h;                                                                               \
+            if (row >= p.lo_lr) { A[p.inj_off + ys * p.lo_h + row - p.lo_lr] = v; continue; }          \
+            v = silu(v);                                                                               \
+        }                                                                                              \
+        A[p.y_off + ys * p.y_stride + row] = v;                                                        \
     }                                                                                                  \
-    A[p.y_off + slot * p.y_stride + row] = a;                                                          \
 }
 MV_KERNEL(mv_q8_0, chunk_q8_0, (p.n_in / 32) * 34)
 MV_KERNEL(mv_q4_K, chunk_q4_K, (p.n_in / 256) * 144)

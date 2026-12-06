@@ -1,7 +1,7 @@
 // ---------------------------------------------------------------- Gated DeltaNet
 // causal depthwise conv over [state(K-1); x(0..T)], silu; state rows oldest first. One thread per channel, tokens in order.
 kernel void ssm_conv(device float *A [[buffer(0)]], device const float *S [[buffer(1)]], device float *st [[buffer(2)]],
-                     constant LIN &p [[buffer(3)]], uint c [[thread_position_in_grid]]) {
+                     constant LIN &p [[buffer(3)]], device float *ck [[buffer(4)]], uint c [[thread_position_in_grid]]) {
     if (c >= p.C) return;
     device const float *w = S + p.w_off + c * p.K;
     float h[8];
@@ -12,6 +12,7 @@ kernel void ssm_conv(device float *A [[buffer(0)]], device const float *S [[buff
         for (uint k = 0; k + 2 < p.K; k++) h[k] = h[k + 1];
         h[p.K - 2] = x;
         A[p.out_off + t * p.C + c] = silu(a);
+        if (t + 1 == p.ckpt) for (uint k = 0; k + 1 < p.K; k++) ck[k * p.C + c] = h[k];
     }
     for (uint k = 0; k + 1 < p.K; k++) st[k * p.C + c] = h[k];
 }
@@ -27,7 +28,8 @@ kernel void l2_heads(device float *A [[buffer(0)]], constant LIN &p [[buffer(1)]
 // One threadgroup of 4*Dk threads per value head. Row j of the state lives in registers, split over 4 lanes
 // (32 columns each); tokens in order; then the gated RMS norm of the head output.
 kernel void delta_rule(device float *A [[buffer(0)]], device const float *S [[buffer(1)]], device float *state [[buffer(2)]],
-                       constant LIN &p [[buffer(3)]], uint hv [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+                       constant LIN &p [[buffer(3)]], device float *ck [[buffer(4)]],
+                       uint hv [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float sh[32], qk[256];
     uint Dk = p.Dk, hk = hv % p.HK, VD = Dk * p.HV, j = tid >> 2, part = tid & 3, c0 = part * (Dk / 4), nt = 4 * Dk;
     device float *row = state + (hv * Dk + j) * Dk + c0;
@@ -51,6 +53,7 @@ kernel void delta_rule(device float *A [[buffer(0)]], device const float *S [[bu
         float ss = tg_sum(part == 0 ? o * o : 0, sh, tid, nt);   // also fences qk before the next token overwrites it
         if (part == 0)
             A[p.o_off + t * VD + hv * Dk + j] = o * rsqrt(ss / Dk + p.eps) * nw * sigm(A[p.z_off + t * p.QZ + hv * Dk + j]);
+        if (t + 1 == p.ckpt) for (uint i = 0; i < Dk / 4; i++) ck[(hv * Dk + j) * Dk + c0 + i] = r[i];
     }
     for (uint i = 0; i < Dk / 4; i++) row[i] = r[i];
 }

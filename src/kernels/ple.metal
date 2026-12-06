@@ -21,7 +21,7 @@ kernel void ple_gate(device float *A [[buffer(0)]], device const float *S [[buff
 }
 // dilated causal depthwise conv over the history, silu, residual add; one thread per channel, tokens in order
 kernel void ple_conv(device float *A [[buffer(0)]], device const float *S [[buffer(1)]], device float *hist [[buffer(2)]],
-                     constant PLE &p [[buffer(3)]], uint c [[thread_position_in_grid]]) {
+                     constant PLE &p [[buffer(3)]], device float *ck [[buffer(4)]], uint c [[thread_position_in_grid]]) {
     uint HD = p.E * p.H;
     if (c >= HD) return;
     device const float *w = S + p.wconv_off + c * p.K;
@@ -33,6 +33,7 @@ kernel void ple_conv(device float *A [[buffer(0)]], device const float *S [[buff
         for (uint r = 0; r + 1 < p.hist; r++) h[r] = h[r + 1];
         h[p.hist - 1] = x;
         A[p.res_off + t * HD + c] += A[p.gated_off + t * HD + c] + silu(a);
+        if (t + 1 == p.ckpt) for (uint r = 0; r < p.hist; r++) ck[(ulong)r * HD + c] = h[r];
     }
     for (uint r = 0; r < p.hist; r++) hist[(ulong)r * HD + c] = h[r];
 }

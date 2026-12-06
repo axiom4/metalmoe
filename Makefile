@@ -12,10 +12,10 @@ HEADERS := $(wildcard include/*.h) $(B)/kernels_src.h
 # #line keeps compiler errors pointing at the original file.
 KERNELS := src/kernels/common.metal include/gpu_params.h src/kernels/matmul.metal src/kernels/norm_hc.metal \
            src/kernels/deltanet.metal src/kernels/attention.metal src/kernels/indexer.metal src/kernels/moe.metal \
-           src/kernels/ple.metal
+           src/kernels/ple.metal src/kernels/mtp.metal
 
 # engine tests: GPU vs CPU, blocked vs token-by-token, small blocks, long-context decode, sparse vs masked attention
-ENGINE_TESTS := gpu_test gpu_bench prefill_test block_test decode_long sparse_cmp split_bench
+ENGINE_TESTS := gpu_test gpu_bench prefill_test block_test decode_long sparse_cmp split_bench mtp_test spec_test
 # tests against llama.cpp
 REF_TESTS := tok_test logits_test ref_prefill_test
 

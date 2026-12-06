@@ -30,6 +30,48 @@ static float kv_f(qwen4 *m, const char *k) { const gkv *v = gguf_find(&m->shard[
 static const gkv *kv_arr(qwen4 *m, const char *k) { return gguf_find(&m->shard[0], k); }
 static float *falloc(size_t n) { float *p = calloc(n, sizeof(float)); if (!p) { fprintf(stderr, "oom\n"); exit(1); } return p; }
 
+static void load_layer(qwen4 *m, int il) {
+    layer *l = &m->L[il];
+    l->hc_attn_norm = getl(m, il, "hc_attn_norm.weight", 1);
+    l->hc_attn_up = getl(m, il, "hc_attn_up.weight", 1);
+    l->hc_attn_down_inject = getl(m, il, "hc_attn_down_inject.weight", 1);
+    l->hc_ffn_norm = getl(m, il, "hc_ffn_norm.weight", 1);
+    l->hc_ffn_up = getl(m, il, "hc_ffn_up.weight", 1);
+    l->hc_ffn_down_inject = getl(m, il, "hc_ffn_down_inject.weight", 1);
+    if (l->recurrent) {
+        l->qkvz = getl(m, il, "attn_qkv_gate.weight", 1);
+        l->conv1d = getl(m, il, "ssm_conv1d.weight", 1);
+        l->dt_bias = getl(m, il, "ssm_dt.bias", 1);
+        l->ssm_a = getl(m, il, "ssm_a", 1);
+        l->beta_alpha = getl(m, il, "ssm_beta_alpha.weight", 1);
+        l->ssm_norm = getl(m, il, "ssm_norm.weight", 1);
+        l->ssm_out = getl(m, il, "ssm_out.weight", 1);
+    } else {
+        l->wq = getl(m, il, "attn_q.weight", 1); l->wk = getl(m, il, "attn_k.weight", 1);
+        l->wv = getl(m, il, "attn_v.weight", 1); l->wo = getl(m, il, "attn_output.weight", 1);
+        l->q_norm = getl(m, il, "attn_q_norm.weight", 1); l->k_norm = getl(m, il, "attn_k_norm.weight", 1);
+        if (l->compress > 0) {
+            l->idx_q = getl(m, il, "indexer.q_proj.weight", 1); l->idx_k = getl(m, il, "indexer.k_proj.weight", 1);
+            l->idx_qn = getl(m, il, "indexer.q_norm.weight", 1); l->idx_kn = getl(m, il, "indexer.k_norm.weight", 1);
+        }
+    }
+    if (l->ple) {
+        l->ple_key = getl(m, il, "ple_key.weight", 1); l->ple_value = getl(m, il, "ple_value.weight", 1);
+        l->ple_norm_key = getl(m, il, "ple_norm_key.weight", 1);
+        l->ple_norm_query = getl(m, il, "ple_norm_query.weight", 1);
+        l->ple_norm_conv = getl(m, il, "ple_norm_conv.weight", 1);
+        l->ple_conv1d = getl(m, il, "ple_conv1d.weight", 1);
+    }
+    l->gate_inp = getl(m, il, "ffn_gate_inp.weight", 1);
+    l->gate_exps = getl(m, il, "ffn_gate_exps.weight", 1);
+    l->up_exps = getl(m, il, "ffn_up_exps.weight", 1);
+    l->down_exps = getl(m, il, "ffn_down_exps.weight", 1);
+    l->gate_inp_shexp = getl(m, il, "ffn_gate_inp_shexp.weight", 1);
+    l->gate_shexp = getl(m, il, "ffn_gate_shexp.weight", 1);
+    l->up_shexp = getl(m, il, "ffn_up_shexp.weight", 1);
+    l->down_shexp = getl(m, il, "ffn_down_shexp.weight", 1);
+}
+
 qwen4 *qwen4_load(const char *path, int n_ctx) {
     qwen4 *m = calloc(1, sizeof *m);
     if (gguf_open(&m->shard[0], path)) { fprintf(stderr, "cannot open %s\n", path); return NULL; }
@@ -81,47 +123,7 @@ qwen4 *qwen4_load(const char *path, int n_ctx) {
     m->out_hc_up = get(m, "output_hc_up.weight", 1);
     m->ple_table = get(m, "per_layer_token_embd.weight", 1);
 
-    for (int il = 0; il < m->n_layer; il++) {
-        layer *l = &m->L[il];
-        l->hc_attn_norm = getl(m, il, "hc_attn_norm.weight", 1);
-        l->hc_attn_up = getl(m, il, "hc_attn_up.weight", 1);
-        l->hc_attn_down_inject = getl(m, il, "hc_attn_down_inject.weight", 1);
-        l->hc_ffn_norm = getl(m, il, "hc_ffn_norm.weight", 1);
-        l->hc_ffn_up = getl(m, il, "hc_ffn_up.weight", 1);
-        l->hc_ffn_down_inject = getl(m, il, "hc_ffn_down_inject.weight", 1);
-        if (l->recurrent) {
-            l->qkvz = getl(m, il, "attn_qkv_gate.weight", 1);
-            l->conv1d = getl(m, il, "ssm_conv1d.weight", 1);
-            l->dt_bias = getl(m, il, "ssm_dt.bias", 1);
-            l->ssm_a = getl(m, il, "ssm_a", 1);
-            l->beta_alpha = getl(m, il, "ssm_beta_alpha.weight", 1);
-            l->ssm_norm = getl(m, il, "ssm_norm.weight", 1);
-            l->ssm_out = getl(m, il, "ssm_out.weight", 1);
-        } else {
-            l->wq = getl(m, il, "attn_q.weight", 1); l->wk = getl(m, il, "attn_k.weight", 1);
-            l->wv = getl(m, il, "attn_v.weight", 1); l->wo = getl(m, il, "attn_output.weight", 1);
-            l->q_norm = getl(m, il, "attn_q_norm.weight", 1); l->k_norm = getl(m, il, "attn_k_norm.weight", 1);
-            if (l->compress > 0) {
-                l->idx_q = getl(m, il, "indexer.q_proj.weight", 1); l->idx_k = getl(m, il, "indexer.k_proj.weight", 1);
-                l->idx_qn = getl(m, il, "indexer.q_norm.weight", 1); l->idx_kn = getl(m, il, "indexer.k_norm.weight", 1);
-            }
-        }
-        if (l->ple) {
-            l->ple_key = getl(m, il, "ple_key.weight", 1); l->ple_value = getl(m, il, "ple_value.weight", 1);
-            l->ple_norm_key = getl(m, il, "ple_norm_key.weight", 1);
-            l->ple_norm_query = getl(m, il, "ple_norm_query.weight", 1);
-            l->ple_norm_conv = getl(m, il, "ple_norm_conv.weight", 1);
-            l->ple_conv1d = getl(m, il, "ple_conv1d.weight", 1);
-        }
-        l->gate_inp = getl(m, il, "ffn_gate_inp.weight", 1);
-        l->gate_exps = getl(m, il, "ffn_gate_exps.weight", 1);
-        l->up_exps = getl(m, il, "ffn_up_exps.weight", 1);
-        l->down_exps = getl(m, il, "ffn_down_exps.weight", 1);
-        l->gate_inp_shexp = getl(m, il, "ffn_gate_inp_shexp.weight", 1);
-        l->gate_shexp = getl(m, il, "ffn_gate_shexp.weight", 1);
-        l->up_shexp = getl(m, il, "ffn_up_shexp.weight", 1);
-        l->down_shexp = getl(m, il, "ffn_down_shexp.weight", 1);
-    }
+    for (int il = 0; il < m->n_layer; il++) load_layer(m, il);
 
     m->n_ctx = n_ctx;
     m->tokens = calloc(n_ctx, sizeof(int32_t));
@@ -141,6 +143,34 @@ qwen4 *qwen4_load(const char *path, int n_ctx) {
     m->ple_hist = falloc((size_t)(m->ple_conv_k - 1) * m->ple_ngram * m->hc * m->n_embd);
     m->logits = falloc(m->n_vocab);
     return m;
+}
+
+// The nextn (MTP) layer of a separate GGUF becomes L[n_layer]: an attention layer plus its input projection and head mix.
+// token_embd / output stay the main model's (the MTP file carries copies).
+int qwen4_load_mtp(qwen4 *m, const char *path) {
+    if (m->n_shards == MAX_SHARDS || m->n_layer + 1 > MAX_LAYERS) return -1;
+    gguf *f = &m->shard[m->n_shards];
+    if (gguf_open(f, path)) { fprintf(stderr, "cannot open %s\n", path); return -1; }
+    m->n_shards++;
+    const gkv *cr = gguf_find(f, "qwen4exp.attention.compress_ratios");
+    if (!cr || cr->v.a.n <= (uint64_t)m->n_layer) { fprintf(stderr, "%s: no nextn layer\n", path); return -1; }
+    int il = m->n_layer;
+    m->L[il] = (layer){ .compress = ((const int32_t *)cr->v.a.p)[il] };
+    load_layer(m, il);
+    m->mtp_eh = getl(m, il, "nextn.eh_proj.weight", 1); m->mtp_enorm = getl(m, il, "nextn.enorm.weight", 1);
+    m->mtp_hnorm = getl(m, il, "nextn.hnorm.weight", 1); m->mtp_head_norm = getl(m, il, "nextn.hc_head_norm.weight", 1);
+    m->mtp_head_down = getl(m, il, "nextn.hc_head_down.weight", 1); m->mtp_head_up = getl(m, il, "nextn.hc_head_up.weight", 1);
+    m->has_mtp = 1;
+    // fault its pages in now, in parallel: each draft picks new experts, and a cold page costs more than the layer
+    // (decode steps of 3.5 ms turned into 33 ms). token_embd / output are the main model's: skip the copies.
+    dispatch_apply(f->n_tensors, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+        const gtensor *t = &f->t[i];
+        if (!strncmp(t->name, "token_embd", 10) || !strncmp(t->name, "output", 6)) return;
+        volatile uint8_t sink = 0;
+        for (uint64_t o = 0; o < gguf_tensor_nbytes(t); o += 16384) sink += t->data[o];
+        (void)sink;
+    });
+    return 0;
 }
 
 const tokenizer *qwen4_tok(const qwen4 *m) { return m->tok; }

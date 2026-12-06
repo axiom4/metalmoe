@@ -54,7 +54,9 @@ kernel void attn(device float *A [[buffer(0)]], device const half *kc [[buffer(1
     bool live = t < p.T;
     uint n = p.pos0 + t + 1;                                         // keys visible to this simdgroup
     uint t_last = min(t0 + QT, p.T) - 1, n_max = p.pos0 + t_last + 1;  // keys any simdgroup needs
-    uint len = ((n_max + p.n_split - 1) / p.n_split + KCH - 1) / KCH * KCH;  // keys per split, KCH-aligned
+    // keys per split from n_max alone (not T or pos0): a token gets the same partition, so the same sums, in any block
+    // (a T=2 MTP verify matches T=1 bit for bit); splits past its keys stay empty
+    uint len = (max(p.split_keys, (n_max + p.split_max - 1) / p.split_max) + KCH - 1) / KCH * KCH;
     uint k_lo = min(s_id * len, n_max), k_hi = min(k_lo + len, n_max);
     device const uint *srow = sel + min(t, p.T - 1) * p.nw;
     float qv[8], acc[8];

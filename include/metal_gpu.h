@@ -5,7 +5,6 @@
 #include "gpu_params.h"
 
 #define T_MAX 2048        // tokens per prefill block (512 and 1024 measured slower)
-#define MV_MAX_T 4        // up to this many tokens the matvec kernel beats the tiled matmul
 #define ATT_SPLIT_CAP 128 // decode attention split-K: capacity of the partials buffer, in splits per kv head
 extern int att_split_keys, att_split_max;   // about this many keys per split, at most this many splits (<= ATT_SPLIT_CAP)
 
@@ -14,7 +13,8 @@ extern int att_split_keys, att_split_max;   // about this many keys per split, a
     X(pack_half) X(hc_norm) X(hc_lo) X(hc_out) X(hc_combine) \
     X(ssm_conv) X(l2_heads) X(delta_rule) X(gdn_prep) X(gdn_chunk) X(gdn_norm) \
     X(attn_prep) X(attn) X(attn_merge) X(fa) X(fa_sparse) X(idx_prep) X(idx_pool) X(idx_select) \
-    X(router_topk) X(moe_lists) X(moe_offs) X(swiglu) X(moe_sum) X(ple_gate) X(ple_conv)
+    X(router_topk) X(moe_lists) X(moe_offs) X(swiglu) X(moe_sum) X(ple_gate) X(ple_conv) \
+    X(embed_q8_0) X(mtp_concat) X(argmax_row)
 
 enum { WT_Q8_0, WT_Q4_K, WT_BF16, WT_F32, WT_N };   // weight types with GPU matmuls: index into the pipeline arrays
 
@@ -34,7 +34,7 @@ typedef struct {
     // weights
     wchunk ch[64]; int nch;   // the big ones, read in place from the mmap
     id<MTLBuffer> S;          // small f32 ones (norms, conv kernels, dt, A), copied; so[] and s_out_norm index it
-    soffs so[MAX_LAYERS]; uint32_t s_out_norm;
+    soffs so[MAX_LAYERS]; uint32_t s_out_norm, s_enorm, s_hnorm, s_head_norm;   // the last three: MTP
 
     // per-block scratch, sized for T_MAX tokens
     id<MTLBuffer> act;        // f32 activations; the offsets below (floats) locate each tensor
@@ -43,9 +43,10 @@ typedef struct {
              qf, kraw, vraw, q, qh, gt, att, attp,     // attention (qh: half q for fa; attp: split-K partials)
              kri, qi,                                  // indexer
              lg, w, ea, eb, eo, sa, sb, sh, sg,        // MoE: router, routed experts, shared expert
-             emb, pkey, pval, pgated, pnrm, logits;    // PLE, head
+             emb, pkey, pval, pgated, pnrm, logits,    // PLE, head
+             mres, mtp_logits;                         // MTP: its residual streams (target rows stay in res), head
     id<MTLBuffer> I;          // ints: router ids, per-expert entry lists and counts, list offsets, packed-row sources
-    uint32_t i_ids, i_list, i_cnt, i_offs, i_prow;
+    uint32_t i_ids, i_list, i_cnt, i_offs, i_prow, i_tok;   // i_tok: token ids embedded on the GPU (MTP)
     id<MTLBuffer> xh;         // half activations packed for mh
     id<MTLBuffer> stg[2];     // CPU-built block inputs (residual rows, PLE rows); double-buffered so the CPU fills block i+1
                               // while the GPU runs block i
@@ -57,4 +58,7 @@ typedef struct {
     id<MTLBuffer> sel, sc;    // QSA, per block token: selected-pool bits [T_MAX][nw], pool scores [T_MAX][32 nw]
     uint32_t nw;
     id<MTLBuffer> hist;       // PLE conv history
+    id<MTLBuffer> ck_conv[MAX_LAYERS], ck_ssm[MAX_LAYERS], ck_hist;   // MTP verify: recurrent states after its first token
+    int last_T;               // tokens in the last block (its residual rows feed the MTP layer)
+    int mtp_pending, draft;   // MTP: the entry of the last position still to run; else the draft for the next token
 } gpu;

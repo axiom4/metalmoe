@@ -117,7 +117,7 @@ static double run(tcase *c, id<MTLComputePipelineState> ps, int n_split, double 
     size_t QD = NH * D;
     float *A = c->A.contents;
     memset(A + 2 * c->T * QD, 0, (size_t)c->T * QD * 4);
-    c->p.n_split = n_split;
+    c->p.n_split = n_split; c->p.split_keys = 8; c->p.split_max = n_split;   // splits of ceil(n / n_split) keys
     id<MTLCommandBuffer> cb = [cq commandBuffer];
     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
     [e setBuffer:c->A offset:0 atIndex:0]; [e setBuffer:c->kc offset:0 atIndex:1]; [e setBuffer:c->vc offset:0 atIndex:2];
@@ -164,7 +164,9 @@ int main(void) {
     p_fa = mkpipe(lib, "fa"); p_fa_sparse = mkpipe(lib, "fa_sparse"); p_attn = mkpipe(lib, "attn"); p_merge = mkpipe(lib, "attn_merge");
 
     // pos0, T, use_sel: dense; selection with nv crossing TOP inside the block; long context, partial groups, decode
-    int cases[][3] = { { 100, 64, 0 }, { 2030, 64, 1 }, { 3001, 64, 1 }, { 12345, 37, 1 }, { 12345, 3, 1 }, { 20001, 1, 1 } };
+    // { 102, 2, 0 }: a short decode block (MTP verify) split 3 and 6 ways
+    int cases[][3] = { { 100, 64, 0 }, { 2030, 64, 1 }, { 3001, 64, 1 }, { 12345, 37, 1 }, { 12345, 3, 1 }, { 20001, 1, 1 },
+                       { 102, 2, 0 }, { 100, 2, 0 } };
     for (int i = 0; i < (int)(sizeof cases / sizeof *cases); i++) {
         tcase c; setup(&c, cases[i][0], cases[i][1], cases[i][2]);
         printf("pos0 %d T %d use_sel %d\n", c.pos0, c.T, c.use_sel);
@@ -174,6 +176,7 @@ int main(void) {
         check(&c, "attn", p_attn, 1);
         if (ns > 1) check(&c, "attn", p_attn, ns);
         if (c.n > 7 * 64) check(&c, "attn", p_attn, 7);   // uneven split lengths
+        if (c.T <= 4 && c.n < 7 * 64) { check(&c, "attn", p_attn, 3); check(&c, "attn", p_attn, 6); }
         free(c.ref); free(c.ref_nomask);
     }
     printf("%s\n", fails ? "FAILED" : "all passed");

@@ -30,14 +30,13 @@ static inline float sigm(float x) { return 1.0f / (1.0f + exp(-x)); }
 static inline float silu(float x) { return x * sigm(x); }
 
 // ---------------------------------------------------------------- quantized 32-element chunks
-// dot of chunk c of a row with x[0..32)
-static inline float chunk_q8_0(device const uchar *row, uint c, device const float *x) {
+// chunk c of a row, dequantized into registers: the matvec dots it with every token of the block, so the bytes are
+// converted once (re-reading them per token made the kernel instruction-bound: 2 tokens cost 2.1x, now ~1x)
+static inline void chunk_q8_0(device const uchar *row, uint c, thread float4 *w) {
     device const uchar *b = row + c * 34;
     float d = float(*(device const half *)b);
     device const char *q = (device const char *)(b + 2);
-    float a = 0;
-    for (int j = 0; j < 32; j += 4) a += dot(float4(*(device const packed_char4 *)(q + j)), *(device const float4 *)(x + j));
-    return d * a;
+    for (int j = 0; j < 8; j++) w[j] = d * float4(*(device const packed_char4 *)(q + 4 * j));
 }
 static inline void q4k_scale(device const uchar *b, uint is, thread float &ds, thread float &dm) {
     device const uchar *sc = b + 4;
@@ -46,29 +45,28 @@ static inline void q4k_scale(device const uchar *b, uint is, thread float &ds, t
     else { s = (sc[is + 4] & 0xF) | ((sc[is - 4] >> 6) << 4); m = (sc[is + 4] >> 4) | ((sc[is] >> 6) << 4); }
     ds = float(*(device const half *)b) * s; dm = float(*(device const half *)(b + 2)) * m;
 }
-static inline float chunk_q4_K(device const uchar *row, uint c, device const float *x) {
+static inline void chunk_q4_K(device const uchar *row, uint c, thread float4 *w) {
     device const uchar *b = row + (c >> 3) * 144;
     uint j = c & 7;                                   // chunk j of the superblock: 64-group j/2, nibble j&1, scale j
     float ds, dm; q4k_scale(b, j, ds, dm);
     device const uchar *q = b + 16 + (j >> 1) * 32;
-    float a = 0, xs = 0;
-    for (int l = 0; l < 32; l += 4) {
-        uchar4 qq = *(device const packed_uchar4 *)(q + l);
-        float4 xx = *(device const float4 *)(x + l);
-        a += dot((j & 1) ? float4(qq >> 4) : float4(qq & 15), xx); xs += xx.x + xx.y + xx.z + xx.w;
+    for (int l = 0; l < 8; l++) {
+        uchar4 qq = *(device const packed_uchar4 *)(q + 4 * l);
+        w[l] = ds * ((j & 1) ? float4(qq >> 4) : float4(qq & 15)) - dm;
     }
-    return ds * a - dm * xs;
 }
-static inline float chunk_bf16(device const uchar *row, uint c, device const float *x) {
-    device const ushort *w = (device const ushort *)row + c * 32;
-    float a = 0;
-    for (int j = 0; j < 32; j++) a += as_type<float>(uint(w[j]) << 16) * x[j];
-    return a;
+static inline void chunk_bf16(device const uchar *row, uint c, thread float4 *w) {
+    device const ushort4 *v = (device const ushort4 *)((device const ushort *)row + c * 32);
+    for (int j = 0; j < 8; j++) w[j] = as_type<float4>(uint4(v[j]) << 16);
 }
-static inline float chunk_f32(device const uchar *row, uint c, device const float *x) {
-    device const float4 *w = (device const float4 *)((device const float *)row + c * 32);
+static inline void chunk_f32(device const uchar *row, uint c, thread float4 *w) {
+    device const float4 *v = (device const float4 *)((device const float *)row + c * 32);
+    for (int j = 0; j < 8; j++) w[j] = v[j];
+}
+static inline float dot32(thread const float4 *w, device const float *x) {
+    device const float4 *x4 = (device const float4 *)x;
     float a = 0;
-    for (int j = 0; j < 8; j++) a += dot(w[j], *(device const float4 *)(x + 4 * j));
+    for (int j = 0; j < 8; j++) a += dot(w[j], x4[j]);
     return a;
 }
 // dequantize values [h*16, h*16+16) of chunk c into y
