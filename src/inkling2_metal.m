@@ -353,8 +353,9 @@ static void alloc_state(struct ink2_gpu *ig, ink2 *m) {
     for (int s = 0; s < m->n_slot; s++) {
         int il = s < m->n_phys ? s : m->loop_start + (s - m->n_phys) % (m->loop_end - m->loop_start);
         ig->cells[s] = m->L[il].swa && m->n_swa + INK_T < m->n_ctx ? m->n_swa + INK_T : m->n_ctx;
-        ig->kc[s] = [g->dev newBufferWithLength:2 * KD * ig->cells[s] options:MTLResourceStorageModePrivate];
-        ig->vc[s] = [g->dev newBufferWithLength:2 * KD * ig->cells[s] options:MTLResourceStorageModePrivate];
+        // shared: snapshots copy rows with memcpy
+        ig->kc[s] = [g->dev newBufferWithLength:2 * KD * ig->cells[s] options:MTLResourceStorageModeShared];
+        ig->vc[s] = [g->dev newBufferWithLength:2 * KD * ig->cells[s] options:MTLResourceStorageModeShared];
         if (!ig->kc[s] || !ig->vc[s]) { fprintf(stderr, "inkling2 GPU: K/V cache allocation failed (n_ctx %d)\n", m->n_ctx); exit(1); }
     }
 }
@@ -383,4 +384,73 @@ int ink2_gpu_init(ink2 *m) {
     alloc_state(ig, m);
     m->gpu = ig;
     return 0;
+}
+
+// ---------------------------------------------------------------- snapshots (server prompt cache)
+// The state after n positions: the conv histories, the K/V rows of the last n_swa positions of the ring slots (later
+// positions overwrite them), and with kv the rows [0, n) of the full-attention slots too. Without kv a restore relies
+// on those rows being untouched since: only positions >= n were written (rewinding the same conversation).
+struct ink2_snap { int n, kv; size_t len; uint8_t *d; };
+enum { SNAP_MAGIC = 0x32534b49 };   // "IKS2"
+
+// rows [*p0, n) of slot s that a snapshot holds
+static int snap_rows(ink2 *m, int s, int n, int kv, int *p0) {
+    struct ink2_gpu *ig = m->gpu;
+    int ring = ig->cells[s] < (uint32_t)m->n_ctx;
+    *p0 = ring && n > m->n_swa ? n - m->n_swa : 0;
+    return ring || kv ? n - *p0 : 0;
+}
+static size_t snap_len(ink2 *m, int n, int kv) {
+    struct ink2_gpu *ig = m->gpu;
+    size_t len = ig->cst.length, rb = 2 * (size_t)m->n_kv * m->D;
+    for (int s = 0; s < m->n_slot; s++) { int p0; len += 2 * rb * snap_rows(m, s, n, kv, &p0); }
+    return len;
+}
+// save: state -> d; else d -> state
+static void snap_copy(ink2 *m, uint8_t *d, int n, int kv, int save) {
+    struct ink2_gpu *ig = m->gpu;
+    size_t rb = 2 * (size_t)m->n_kv * m->D;
+    if (save) memcpy(d, ig->cst.contents, ig->cst.length); else memcpy(ig->cst.contents, d, ig->cst.length);
+    d += ig->cst.length;
+    for (int s = 0; s < m->n_slot; s++) {
+        int p0, k = snap_rows(m, s, n, kv, &p0);
+        for (int c = 0; c < 2; c++) {
+            uint8_t *buf = (c ? ig->vc[s] : ig->kc[s]).contents;
+            for (int p = p0; p < p0 + k; p++, d += rb) {
+                uint8_t *row = buf + (size_t)(p % ig->cells[s]) * rb;
+                if (save) memcpy(d, row, rb); else memcpy(row, d, rb);
+            }
+        }
+    }
+}
+ink2_snap *ink2_gpu_snap(ink2 *m, int kv) {
+    if (!m->gpu || !m->n_past) return NULL;
+    ink2_snap *s = calloc(1, sizeof *s);
+    if (!s) return NULL;
+    s->n = m->n_past; s->kv = kv; s->len = snap_len(m, s->n, kv);
+    if (!(s->d = malloc(s->len))) { free(s); return NULL; }
+    snap_copy(m, s->d, s->n, kv, 1);
+    return s;
+}
+int ink2_gpu_restore(ink2 *m, const ink2_snap *s) {
+    if (!m->gpu || !s || s->n > m->n_ctx || s->len != snap_len(m, s->n, s->kv)) return -1;
+    snap_copy(m, s->d, s->n, s->kv, 0);
+    m->n_past = s->n;
+    return 0;
+}
+void ink2_snap_free(ink2_snap *s) { if (s) { free(s->d); free(s); } }
+int ink2_snap_n(const ink2_snap *s) { return s->n; }
+int ink2_snap_write(const ink2_snap *s, FILE *f) {
+    uint32_t h[3] = { SNAP_MAGIC, (uint32_t)s->n, (uint32_t)s->kv };
+    uint64_t len = s->len;
+    return fwrite(h, sizeof h, 1, f) == 1 && fwrite(&len, 8, 1, f) == 1 && fwrite(s->d, 1, s->len, f) == s->len ? 0 : -1;
+}
+ink2_snap *ink2_snap_read(ink2 *m, FILE *f) {
+    uint32_t h[3]; uint64_t len;
+    if (!m->gpu || fread(h, sizeof h, 1, f) != 1 || fread(&len, 8, 1, f) != 1 || h[0] != SNAP_MAGIC || h[2] > 1 ||
+        (int)h[1] <= 0 || (int)h[1] > m->n_ctx || len != snap_len(m, h[1], h[2])) return NULL;
+    ink2_snap *s = calloc(1, sizeof *s);
+    if (!s || !(s->d = malloc(len)) || fread(s->d, 1, len, f) != len) { if (s) free(s->d); free(s); return NULL; }
+    s->n = h[1]; s->kv = h[2]; s->len = len;
+    return s;
 }

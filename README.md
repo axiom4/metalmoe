@@ -385,11 +385,23 @@ expert cache) and use q5_0, which this engine does not read.
 
 ## Inkling 2
 
-Second model, in progress: [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)
-(GGUF architecture `inkling2_loop`, 128 experts, 8 used), API in [include/inkling2.h](include/inkling2.h). Done: the
+Second model: [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)
+(GGUF architecture `inkling2_loop`, 128 experts, 8 used), API in [include/inkling2.h](include/inkling2.h): the
 loader, the GPT-4o pre-tokenizer (`tokenizer.ggml.pre` `inkling2`, whole pre-tokens first), NVFP4 weights (the
-experts, with a scale per expert) and the CPU reference forward. Not yet: the Metal path, the server, the DSpark MTP
-and images.
+experts, with a scale per expert), the CPU reference forward, the Metal path and the server. Not supported: the DSpark
+MTP and images.
+
+The server picks the model by the GGUF's architecture; the same options apply, without an MTP file or `-v`:
+
+```sh
+./build/metalmoe_server models/Inkling-2-Mini-UD-Q4_K_M.gguf -c 65536 -s snapshots
+```
+
+It renders Inkling's own template (tool specs as sorted compact JSON, one `<|message_ROLE|>…<|end_message|>` per
+content part, a thinking-effort line: off 0, low 0.2, high 0.9, xhigh 0.99) and reads its output as parts: thinking
+and text are streamed, `<|content_invoke_tool_json|>` parts become `tool_use` blocks. The prompt cache works as for
+Qwen4; an Inkling snapshot holds the conv histories and the K/V rows of the last 1024 positions of the sliding-window
+slots (their ring is overwritten), plus the full-attention rows when stashed.
 
 What differs from Qwen4: no RoPE (a learned bias per relative distance, rank 16, and a sink logit per query); short
 causal convolutions (kernel 4) after K, V, the attention output and the MoE output, with input-dependent taps on the
@@ -405,8 +417,14 @@ curl -L -o models/Inkling-2-Mini-UD-Q4_K_M.gguf \
 ```
 
 Measured: 50 tokens (chat markup, code, digits, accented capitals), tokens identical to llama.cpp, logits corr 1.00000
-at every position, 0.49 s per token on the CPU. Not yet checked past 1024 tokens (the sliding window and the
-relative-bias extent).
+at every position, 0.49 s per token on the CPU. Metal vs CPU (`ink2_gpu_test`): relative logit error 2-4e-4, the same
+top token. Metal at 2610 tokens (`INK2_GPU=1 ink2_logits_test`): the same top token as llama.cpp at the 9 positions
+compared, corr 0.994-0.998. Compared at every position on that repetitive prompt (numbered lines), llama.cpp is not a
+stable reference: its logits leave ours (corr down to 0.71) from position 1 on its CPU backend, from 47 or 87 on
+Metal depending on its context size, while our CPU and Metal paths agree (router near ties, see Known limits, are a
+likely cause). Speed (M5 Max, `ink2_gpu_test bench`): prefill 1200
+tok/s at 2048 tokens, decode 27 ms per token (48 layer visits). In the server: tool calls and the prompt cache work
+with Claude Code's request format (a reply re-rendered as the next prompt hits the cache to its last token).
 
 Uncensored: [OpenUncensored/Inkling-2-Mini-Uncensored](https://huggingface.co/OpenUncensored/Inkling-2-Mini-Uncensored)
 edits only the attention output projections of layers 4-23, `W' = W - s Q Qᵀ W` with one rank-2 `Q` (s = 4.0, and
@@ -496,7 +514,7 @@ Most tests take the first model shard; the ones marked llama.cpp need it install
 | `split_bench model file` | decode attention split-K settings at long context |
 | `tok_test model [files]` | tokenizer vs llama.cpp (llama.cpp) |
 | `ink2_logits_test model [prompt]` | Inkling 2: tokens vs `llama_tokenize`, CPU path vs llama.cpp per position; `INK2_GPU=1`: Metal path on a 2610-token prompt, one block call then 8 decode steps (llama.cpp) |
-| `ink2_gpu_test model [n]` | Inkling 2: Metal vs CPU path, prompt block then n decode steps; `bench`: GPU only, 2048-token prefill and 64 decode steps |
+| `ink2_gpu_test model [n]` | Inkling 2: Metal vs CPU path, prompt block then n decode steps; `bench`: GPU only, 2048-token prefill and 64 decode steps; `snap`: snapshot restores (after the SWA ring wrapped, after another sequence, through a file) give bit-identical logits |
 | `logits_test model [prompt]` | CPU path vs llama.cpp per position; `METALMOE_GPU=1`: Metal path (llama.cpp) |
 | `ref_prefill_test model file` | blocked prefill vs llama.cpp batched, last-token logits (llama.cpp) |
 | `vision_test model mmproj image [prompt]` | image embeddings vs mtmd on the same pixels, then the logits after a prompt with the image (llama.cpp); a prompt without `<__media__>` gives the text-only baseline. Measured on a 640x488 photo: embeddings corr 0.9994, logits corr 0.961 and the same top token, as the 405-token text-only baseline (0.961) |
@@ -509,6 +527,7 @@ Environment variables:
 | `METALMOE_MM=simd` | prefill matmuls on simdgroup tiles instead of the tensor units |
 | `METALMOE_FA_DENSE=1` | prefill attention always walks every key with the QSA mask |
 | `METALMOE_GPU=1` | `logits_test` checks the Metal path |
+| `INK2_GPU=1` | `ink2_logits_test` checks the Inkling Metal path; `INK2_CHUNK=k`: in calls of k tokens, compared after each |
 | `REF_CPU=1` | `logits_test` runs llama.cpp on the CPU; `vision_test` its image encoder (bf16 activations there: further from ours than its Metal one) |
 | `REF_EMB=1` | `vision_test` feeds llama.cpp's image rows to our language model, to separate the encoder from the M-RoPE path |
 | `METALMOE_IMG_MAX_TOKENS=n` | cells per image at most (1024; llama.cpp allows 4096, but the CPU encoder's attention grows as the square) |

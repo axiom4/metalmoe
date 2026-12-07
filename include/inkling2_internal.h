@@ -30,7 +30,7 @@ struct ink2 {
     float eps, qk_clip, rel_clip_t, log_alpha, log_floor, w_scale, situ_b, situ_lb, softcap;
     W tok_embd, tok_norm, output, output_norm, output_res_query;
     ink2_layer L[MAX_PHYS];
-    float *abl[MAX_PHYS], abl_s[MAX_PHYS]; int abl_k;   // METALMOE_ABLATE: basis [E][abl_k] and strength per layer
+    float *abl[MAX_PHYS], abl_s[MAX_PHYS]; int abl_k; uint64_t abl_key;   // METALMOE_ABLATE: basis [E][abl_k] and strength per layer
     // state
     int n_ctx, n_past;
     float **kc, **vc;   // per cache slot [n_ctx][n_kv * D], after the convolution, clip and norm

@@ -37,10 +37,6 @@ $(B)/tok_test: tests/tok_test.c src/gguf.c src/tokenizer.c $(HEADERS)
 $(addprefix $(B)/,$(ENGINE_TESTS)): $(B)/%: tests/%.c $(ENGINE) $(HEADERS)
 	cc $(CFLAGS) $(ENGINE) $< $(METAL) -o $@
 
-# Anthropic Messages API for Claude Code (metalmoe_server --selftest: no model)
-$(B)/metalmoe_server: tools/metalmoe_server.c $(ENGINE) $(HEADERS)
-	cc $(CFLAGS) $(ENGINE) $< $(METAL) -o $@ -lcurl
-
 $(B)/expert_stats: tools/expert_stats.c $(ENGINE) $(HEADERS)
 	cc $(CFLAGS) $(ENGINE) $< $(METAL) -o $@
 $(B)/ppl: tools/ppl.c $(ENGINE) $(HEADERS)
@@ -66,6 +62,9 @@ $(B)/ink2_logits_test: tests/ink2_logits_test.c $(INK2_GPU) $(HEADERS)
 # Inkling 2 Metal path vs its CPU reference
 $(B)/ink2_gpu_test: tests/ink2_gpu_test.c $(INK2_GPU) $(HEADERS)
 	cc $(CFLAGS) $(INK2_GPU) $< $(METAL) -o $@
+# Anthropic Messages API for Claude Code, Qwen4 or Inkling 2 (metalmoe_server --selftest: no model)
+$(B)/metalmoe_server: tools/metalmoe_server.c $(INK2_GPU) $(HEADERS)
+	cc $(CFLAGS) $(INK2_GPU) $< $(METAL) -o $@ -lcurl
 
 # image input vs llama.cpp mtmd: embeddings and logits
 $(B)/vision_test: tests/vision_test.c $(ENGINE) $(HEADERS)

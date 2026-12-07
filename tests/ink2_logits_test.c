@@ -1,7 +1,8 @@
 // Inkling 2: our tokenizer vs llama_tokenize, then the same tokens through llama.cpp and our CPU reference one at a
 // time, logits compared at every position. llama.cpp runs first and is freed before ours loads.
 // INK2_GPU=1: our Metal path instead, on a ~1800-token prompt (past the 1024-token window and relative extent): all but
-// the last 8 tokens in one call (blocks, flash attention), then 8 single tokens (decode), logits compared after each call.
+// the last 8 tokens in one call (blocks, flash attention), then 8 single tokens (decode), logits compared after each call;
+// INK2_CHUNK=k: calls of k tokens each, for both.
 // usage: ink2_logits_test model.gguf ["prompt"]
 #include "inkling2.h"
 #include "llama.h"
@@ -51,8 +52,10 @@ int main(int argc, char **argv) {
         }
     }
     // calls: [end[c-1], end[c]) per call; CPU: one token each
-    int nc = gpu ? 9 : n, *end = malloc(sizeof(int) * (n + 9));
-    for (int c = 0; c < nc; c++) end[c] = gpu ? n - 8 + c : c + 1;
+    // INK2_CHUNK=k (GPU): calls of k tokens over the whole prompt instead, compared after each
+    int ck = gpu && getenv("INK2_CHUNK") ? atoi(getenv("INK2_CHUNK")) : 0;
+    int nc = ck > 0 ? (n + ck - 1) / ck : gpu ? 9 : n, *end = malloc(sizeof(int) * (n + 9));
+    for (int c = 0; c < nc; c++) end[c] = ck > 0 ? (c + 1) * ck < n ? (c + 1) * ck : n : gpu ? n - 8 + c : c + 1;
     if (n < 9) return 1;
     struct llama_context_params cp = llama_context_default_params();
     cp.n_ctx = n + 64 > 1024 ? n + 64 : 1024; cp.n_batch = cp.n_ubatch = n;

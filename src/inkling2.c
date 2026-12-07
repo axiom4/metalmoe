@@ -95,6 +95,8 @@ static void load_ablate(ink2 *m) {
     }
     need(found > 0 && found == total, "METALMOE_ABLATE: keys other than layers.<il>.attn_output.B / .s (a Qwen4 edit?)");
     fprintf(stderr, "METALMOE_ABLATE: %d attention outputs edited, rank %d\n", found / 2, m->abl_k);
+    m->abl_key = 1469598103934665603ull;
+    for (long i = 0; i < n; i++) m->abl_key = (m->abl_key ^ buf[i]) * 1099511628211ull;
     free(h); free(buf);
 }
 
@@ -204,6 +206,7 @@ void ink2_reset(ink2 *m) {
 const tokenizer *ink2_tok(const ink2 *m) { return m->tok; }
 int ink2_n_vocab(const ink2 *m) { return m->n_vocab; }
 int ink2_n_past(const ink2 *m) { return m->n_past; }
+uint64_t ink2_weights_key(const ink2 *m) { return m->abl_key; }
 
 // ---------------------------------------------------------------- math
 static float sigm(float x) { return 1.0f / (1.0f + expf(-x)); }

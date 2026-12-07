@@ -2,6 +2,8 @@
 // a time (matvecs), logits compared at each step: max |gpu - cpu| over the max |cpu|, and the argmax.
 // usage: ink2_gpu_test model.gguf [n_decode]
 //        ink2_gpu_test model.gguf bench   (GPU only: 2048-token prefill, then 64 decode steps)
+//        ink2_gpu_test model.gguf snap    (GPU only: snapshot restores after 1300 more tokens, or another sequence,
+//                                          give bit-identical logits)
 #include "inkling2.h"
 #include <math.h>
 #include <stdio.h>
@@ -43,6 +45,30 @@ int main(int argc, char **argv) {
         if (getenv("METALMOE_PROF")) { fprintf(stderr, "decode:\n"); ink2_prof_dump(); }
         printf("prefill %.0f tok/s, decode %.1f ms/token\n", 2048 / (b - a), (now() - b) * 1e3 / 64);
         return 0;
+    }
+    if (argc > 2 && !strcmp(argv[2], "snap")) {
+        ink2 *m = ink2_load(argv[1], 4096);
+        if (!m || ink2_gpu_init(m)) return 1;
+        int V = ink2_n_vocab(m), bad = 0;
+        int32_t *tk = malloc(sizeof(int32_t) * 1400), a = 1234;
+        for (int i = 0; i < 1400; i++) tk[i] = 1000 + (i * 7919) % 50000;
+        float *want = malloc(sizeof(float) * V);
+        ink2_eval_gpu(m, tk, 700);
+        ink2_snap *s0 = ink2_gpu_snap(m, 0), *s1 = ink2_gpu_snap(m, 1);
+        memcpy(want, ink2_eval_gpu(m, &a, 1), sizeof(float) * V);
+        ink2_eval_gpu(m, tk, 1300);   // past the SWA ring (n_swa + 512 cells): the rows of s0's window are overwritten
+        if (ink2_gpu_restore(m, s0)) return 1;
+        bad |= memcmp(ink2_eval_gpu(m, &a, 1), want, sizeof(float) * V) != 0;
+        printf("restore after 1300 more tokens: %s\n", bad ? "DIFFERENT" : "identical");
+        ink2_reset(m);
+        ink2_eval_gpu(m, tk + 100, 1200);   // another sequence: the full-attention rows too
+        FILE *f = tmpfile();   // and through a file
+        ink2_snap *s2 = f && !ink2_snap_write(s1, f) && !fseek(f, 0, SEEK_SET) ? ink2_snap_read(m, f) : NULL;
+        int b2 = !s2 || ink2_gpu_restore(m, s2) || memcmp(ink2_eval_gpu(m, &a, 1), want, sizeof(float) * V) != 0;
+        printf("restore (with K/V, from a file) after another sequence: %s\n", b2 ? "DIFFERENT" : "identical");
+        ink2_snap_free(s0); ink2_snap_free(s1); ink2_snap_free(s2);
+        printf("%s\n", bad | b2 ? "FAILED" : "OK");
+        return bad | b2;
     }
     int n_dec = argc > 2 ? atoi(argv[2]) : 8;
     const char *prompt = "<|message_user|>Write a short poem about the sea, then list three prime numbers.<|end_message|><|message_model|>";

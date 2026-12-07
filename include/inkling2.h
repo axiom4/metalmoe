@@ -4,6 +4,7 @@
 #pragma once
 #include "tokenizer.h"
 #include <stdint.h>
+#include <stdio.h>
 
 typedef struct ink2 ink2;
 
@@ -18,3 +19,14 @@ int ink2_n_past(const ink2 *m);
 int ink2_gpu_init(ink2 *m);                                // 0 when ready
 float *ink2_eval_gpu(ink2 *m, const int32_t *tok, int n);  // n tokens at ink2_n_past; logits of the last, NULL on error
 void ink2_prof_dump(void);                                 // METALMOE_PROF=1: GPU time per stage since the last dump
+uint64_t ink2_weights_key(const ink2 *m);                  // 0, or a hash of the METALMOE_ABLATE edit
+
+// GPU state snapshots for a prompt cache. kv = 0: restorable only while positions below it are untouched (rewinding
+// the same conversation); kv = 1: also the full-attention K/V rows, restorable after anything.
+typedef struct ink2_snap ink2_snap;
+ink2_snap *ink2_gpu_snap(ink2 *m, int kv);           // NULL on error or an empty context
+int ink2_gpu_restore(ink2 *m, const ink2_snap *s);   // 0 when restored
+void ink2_snap_free(ink2_snap *s);
+int ink2_snap_n(const ink2_snap *s);                 // positions
+int ink2_snap_write(const ink2_snap *s, FILE *f);    // 0 when written
+ink2_snap *ink2_snap_read(ink2 *m, FILE *f);         // NULL when it does not fit this model and context
