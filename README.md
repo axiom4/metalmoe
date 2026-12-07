@@ -155,6 +155,36 @@ Measured with Claude Code 2.1 (16-20k-token system prompt and tools): first prom
 16k prefix loaded from disk), each later turn 0.2-0.3 s of prefill when the machine is not paging, decode 65-80 tok/s.
 The log line of each request splits its prefill into cache work (restores, disk), snapshots and evaluation.
 
+### Inkling 2 on Claude Code
+
+The same server runs [Inkling 2 Mini](#inkling-2) when given its GGUF (it reads the architecture from the file):
+
+```sh
+./build/metalmoe_server models/Inkling-2-Mini-UD-Q4_K_M.gguf -c 131072 -s ~/.cache/metalmoe-inkling -k "$METALMOE_KEY"
+
+ANTHROPIC_BASE_URL=http://127.0.0.1:8090 ANTHROPIC_AUTH_TOKEN="$METALMOE_KEY" ANTHROPIC_MODEL=inkling \
+ANTHROPIC_DEFAULT_HAIKU_MODEL=inkling CLAUDE_CODE_MAX_CONTEXT_TOKENS=131072 CLAUDE_CODE_MAX_OUTPUT_TOKENS=16000 \
+API_TIMEOUT_MS=1800000 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 claude
+```
+
+What differs from Qwen4:
+
+- No MTP file and no `-v` (the server refuses both); image blocks become a placeholder. `METALMOE_EXPERT_CACHE_GB`
+  does not apply: the 16.6 GB file is mapped whole, so keep other models' servers stopped on a 36 GB machine.
+- Memory: K/V about 32 KB per position on the 8 full-attention layer visits (4.3 GB at 131072), plus 0.25 GB of
+  sliding-window rings. A checkpoint is about 0.16 GB, a stashed system prompt about 0.7 GB at 16k tokens (also the
+  size of each `-s` file).
+- `ANTHROPIC_MODEL` is only echoed back; any name works. A name with `haiku` still turns thinking off for side
+  requests, as with Qwen4.
+- Thinking effort: `-e` and the request map to the template's effort line (off 0, low 0.2, high 0.9, xhigh 0.99).
+  The model may still write a short thinking part at 0; it is streamed as a thinking block.
+- Sampling: the Qwen defaults apply (`-t 0.6`, top-k 20, top-p 0.95, min-p 0.05), not tuned for Inkling; `-t` and
+  the request's `top_k` / `top_p` change them.
+- Speed: decode about 27 tok/s and prefill about 1200 tok/s at 2k tokens. Prefill slows with the context: the full-
+  attention layers walk every earlier key, three times on the loop core.
+- Checked with requests in Claude Code's format (a `Bash` tool call, then the tool result: the second turn hits the
+  cache up to its last token), not yet over a long session; Web search runs as for Qwen4 (`-w`), untested here.
+
 ## Source map
 
 ```mermaid
