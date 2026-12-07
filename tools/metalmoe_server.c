@@ -110,6 +110,23 @@ static int jstr(jp *j, sb *b) {   // at the opening quote
     if (!b->p) sb_put(b, "", 0);
     return 0;
 }
+// the end of the JSON number at p (-?(0|[1-9]d*)(.d+)?([eE][+-]?d+)?), NULL if there is none: "1.2.3" or a date
+// is then not a whole value, and a tool parameter stays a string instead of going out as invalid JSON
+static const char *jnum(const char *p, const char *e) {
+#define DIG(p) ((p) < e && *(p) >= '0' && *(p) <= '9')
+    if (p < e && *p == '-') p++;
+    if (!DIG(p)) return NULL;
+    if (*p == '0') p++; else while (DIG(p)) p++;
+    if (p < e && *p == '.') { if (!DIG(p + 1)) return NULL; p++; while (DIG(p)) p++; }
+    if (p < e && (*p == 'e' || *p == 'E')) {
+        p++;
+        if (p < e && (*p == '+' || *p == '-')) p++;
+        if (!DIG(p)) return NULL;
+        while (DIG(p)) p++;
+    }
+    return p;
+#undef DIG
+}
 static jv *jpush(jv *v) {
     if (v->n == v->cap) {
         v->cap = v->cap ? 2 * v->cap : 4;
@@ -151,8 +168,7 @@ static int jparse(jp *j, jv *v, int depth) {
         if ((size_t)(j->e - j->p) >= n && !memcmp(j->p, lit[i], n)) { v->t = i; j->p += n; return 0; }
     }
     const char *s = j->p;
-    while (j->p < j->e && strchr("+-0123456789.eE", *j->p)) j->p++;
-    if (j->p == s) return -1;
+    if (!(j->p = jnum(s, j->e))) return -1;
     v->t = J_NUM; v->s = strndup(s, j->p - s); v->len = j->p - s;
     return 0;
 }
@@ -822,7 +838,9 @@ static int web_search(const jv *tool, const char *query, sb *text, sb *results) 
 typedef struct {
     sb all; size_t sent, calls; int phase; const jv *stops; const char *stop;
     int ip, nic; char name[256]; call ic[MAX_CALLS];
+    int nthink;   // tokens generated in the thinking part
 } gen_t;
+static int thinking(const gen_t *g) { return g_ink ? g->ip == 1 : g->phase == 0; }
 static gen_t gen_new(const char *effort, const jv *stops) {
     return (gen_t){ .phase = strcmp(effort, "off") ? 0 : 1, .stops = stops, .ip = 3 };   // Inkling: after <|message_model|>
 }
@@ -1226,14 +1244,23 @@ static void messages(int fd, const jv *req) {
     uint64_t seed = (uint64_t)arc4random() << 32 | arc4random();
     if (M) metalmoe_set_sampling(M, temp, g_minp, top_k, top_p, seed);
     const char *stop = "end_turn";
+    // thinking past its budget (budget_tokens, else all but a quarter of max_tokens, at most 4096 kept) is closed
+    // with the end of the thinking part in place of the next token, so the reply still gets its answer
+    const jv *bj = jget(jget(req, "thinking"), "budget_tokens");
+    int keep = max / 4 < 4096 ? max / 4 : 4096, budget = max - keep;
+    if (bj && bj->t == J_NUM && atoi(bj->s) > 0 && atoi(bj->s) < budget) budget = atoi(bj->s);
+    int32_t think_end = tok_find(t, g_ink ? "<|end_message|>" : "</think>");
     for (;;) {
         int32_t pend[METALMOE_SPEC_MAX] = { metalmoe_sample(lg, V, temp, g_minp, top_k, top_p, seed, e_n_past()) };
         int np = 1, eog = 0;   // the end token: 1 met, 2 met and already evaluated (an accepted draft)
         for (;;) {
+            // only a token not yet evaluated can be replaced: with MTP, not one followed by accepted drafts
+            if (np == 1 && think_end >= 0 && thinking(&g) && g.nthink >= budget) pend[0] = think_end;
             for (int i = 0; i < np; i++) {
                 if (tok_is_eog(t, pend[i])) { eog = i < np - 1 ? 2 : 1; goto round_end; }
                 char piece[256]; int k = tok_piece(t, pend[i], piece, sizeof piece);
                 if (k > 0) sb_put(&g.all, piece, k);
+                g.nthink += thinking(&g);
                 if (++nout >= max) { stop = "max_tokens"; goto round_end; }
             }
             advance(&g, &o, 0);
@@ -1676,6 +1703,19 @@ static int selftest(void) {
     ok = 1;
     for (int i = 0; i < 5; i++) { jv x; ok &= !jparse_all(er[i], strlen(er[i]), &x) && !strcmp(effort_of(&x), ew[i]); jfree(&x); }
     printf("thinking effort: %s\n", ok ? "ok" : "WRONG");
+    bad |= !ok;
+    // JSON numbers: valid ones kept as written; a version, a date, a bare sign or a leading zero are not numbers
+    static const char *nv[] = { "0", "-12", "3.25", "1e9", "-0.5E-3" }, *ni[] = { "1.2.3", "2024-01-15", "-", "01", "1.", ".5", "+1", "1e" };
+    ok = 1;
+    for (int i = 0; i < 5; i++) { jv x; ok &= !jparse_all(nv[i], strlen(nv[i]), &x) && x.t == J_NUM && !strcmp(x.s, nv[i]); jfree(&x); }
+    for (int i = 0; i < 8; i++) { jv x; ok &= jparse_all(ni[i], strlen(ni[i]), &x) != 0; }
+    sb ci = {0};
+    static const char tj[] = "[{\"name\": \"T\", \"input_schema\": {\"properties\": {\"v\": {}}}}]";
+    jv tl; ok &= !jparse_all(tj, sizeof tj - 1, &tl);
+    call_input(&tl, "T", "v", "1.2.3", 5, &ci);
+    ok &= ci.p && !strcmp(ci.p, "\"1.2.3\"");
+    jfree(&tl); free(ci.p);
+    printf("json numbers: %s\n", ok ? "ok" : "WRONG");
     bad |= !ok;
     printf(bad ? "FAILED\n" : "OK\n");
     return bad;
