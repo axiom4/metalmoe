@@ -1,10 +1,10 @@
-// Expert cache (QWEN4_EXPERT_CACHE_GB=n): the routed experts of the main layers are not wired from the mmap. They are
+// Expert cache (METALMOE_EXPERT_CACHE_GB=n): the routed experts of the main layers are not wired from the mmap. They are
 // copied on demand into a pool of n GB of slots, least recently used out. After each layer's router the command
 // buffer signals a shared event and waits; a service thread reads the picks, loads the missing experts, writes the
 // slot table and releases the GPU. The expert matmuls read weights through the table: output is unchanged.
 // Prefetch: the GPU also runs the next layer's router on this layer's input; after releasing the GPU the thread
 // starts loading those guesses in the background; a later handshake waits only for the guesses it picked.
-// Shadow experts (QWEN4_SHADOW): prefill blocks work as above (exact). A decode-sized handshake does not wait: a
+// Shadow experts (METALMOE_SHADOW): prefill blocks work as above (exact). A decode-sized handshake does not wait: a
 // pick without a usable slot runs from the low-bit copy while its load goes on in the background. Determinism: that
 // load becomes usable exactly 2 tokens of handshakes later (waited for if late), victims are chosen by use alone
 // (waiting for a load in flight rather than skipping its slot) and decode does not prefetch, so which pick runs on
@@ -46,11 +46,11 @@ struct ecache {
 };
 
 size_t ecache_bytes(void) {
-    const char *s = getenv("QWEN4_EXPERT_CACHE_GB");
+    const char *s = getenv("METALMOE_EXPERT_CACHE_GB");
     return s ? (size_t)(atof(s) * 1e9) : 0;
 }
 
-int ecache_is_expert(const qwen4 *m, const void *d) {
+int ecache_is_expert(const metalmoe *m, const void *d) {
     for (int il = 0; il < m->n_layer; il++) {
         const layer *l = &m->L[il];
         if (d == l->gate_exps.d || d == l->up_exps.d || d == l->down_exps.d) return 1;
@@ -154,7 +154,7 @@ static void *service(void *arg) {
     return NULL;
 }
 
-void ecache_init(gpu *g, qwen4 *m) {
+void ecache_init(gpu *g, metalmoe *m) {
     size_t bytes = ecache_bytes();
     if (!bytes) return;
     ecache *c = calloc(1, sizeof *c);
@@ -223,9 +223,9 @@ void ecache_release(gpu *g) {
     pthread_mutex_unlock(&c->mu);
 }
 
-uint64_t qwen4_gpu_expert_shadowed(const qwen4 *m) { gpu *g = m->gpu; return g && g->ec ? g->ec->shadowed : 0; }
+uint64_t metalmoe_gpu_expert_shadowed(const metalmoe *m) { gpu *g = m->gpu; return g && g->ec ? g->ec->shadowed : 0; }
 
-void qwen4_gpu_expert_cache_stats(const qwen4 *m, uint64_t *hits, uint64_t *loads, int *slots, uint64_t *pre, uint64_t *pre_used) {
+void metalmoe_gpu_expert_cache_stats(const metalmoe *m, uint64_t *hits, uint64_t *loads, int *slots, uint64_t *pre, uint64_t *pre_used) {
     gpu *g = m->gpu; ecache *c = g ? g->ec : NULL;
     *hits = c ? c->hits : 0; *loads = c ? c->loads : 0; *slots = c ? c->n_slot : 0;
     if (pre) *pre = c ? c->pre : 0;

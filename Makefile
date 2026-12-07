@@ -6,7 +6,7 @@ METAL := -fno-objc-arc -framework Metal -framework Foundation -framework Acceler
 # llama.cpp is linked only by the tests that use it as the reference oracle
 REF := -I$(P)/include -I$(G)/include -L$(P)/lib -lllama -Wl,-rpath,$(P)/lib -Wno-deprecated-declarations
 
-ENGINE := src/gguf.c src/tokenizer.c src/quant.c src/qwen4.c src/metal_setup.m src/qwen4_metal.m src/expert_cache.m src/vision.c
+ENGINE := src/gguf.c src/tokenizer.c src/quant.c src/metalmoe.c src/metal_setup.m src/metalmoe_metal.m src/expert_cache.m src/vision.c
 HEADERS := $(wildcard include/*.h) $(B)/kernels_src.h
 # Metal source compiled at runtime: the kernel files concatenated, with the shared param structs after common.metal.
 # #line keeps compiler errors pointing at the original file.
@@ -19,7 +19,7 @@ ENGINE_TESTS := gpu_test gpu_bench prefill_test block_test decode_long sparse_cm
 # tests against llama.cpp
 REF_TESTS := tok_test logits_test ref_prefill_test vision_test
 
-all: $(B)/gguf_dump $(B)/expert_stats $(B)/ppl $(B)/qwen4_server $(B)/gguf_test $(B)/attn_kernel_test $(B)/quant_test $(addprefix $(B)/,$(ENGINE_TESTS) $(REF_TESTS))
+all: $(B)/gguf_dump $(B)/expert_stats $(B)/ppl $(B)/metalmoe_server $(B)/gguf_test $(B)/attn_kernel_test $(B)/quant_test $(addprefix $(B)/,$(ENGINE_TESTS) $(REF_TESTS))
 
 $(B)/kernels_src.h: $(KERNELS) | $(B)
 	for f in $(KERNELS); do echo "#line 1 \"$$f\""; cat $$f; done | xxd -i -n kernels_metal > $@
@@ -37,8 +37,8 @@ $(B)/tok_test: tests/tok_test.c src/gguf.c src/tokenizer.c $(HEADERS)
 $(addprefix $(B)/,$(ENGINE_TESTS)): $(B)/%: tests/%.c $(ENGINE) $(HEADERS)
 	cc $(CFLAGS) $(ENGINE) $< $(METAL) -o $@
 
-# Anthropic Messages API for Claude Code (qwen4_server --selftest: no model)
-$(B)/qwen4_server: tools/qwen4_server.c $(ENGINE) $(HEADERS)
+# Anthropic Messages API for Claude Code (metalmoe_server --selftest: no model)
+$(B)/metalmoe_server: tools/metalmoe_server.c $(ENGINE) $(HEADERS)
 	cc $(CFLAGS) $(ENGINE) $< $(METAL) -o $@ -lcurl
 
 $(B)/expert_stats: tools/expert_stats.c $(ENGINE) $(HEADERS)

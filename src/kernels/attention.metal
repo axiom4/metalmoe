@@ -7,7 +7,7 @@ static inline bool qsa_keep(constant ATT &p, device const uint *srow, uint pos, 
 }
 // Bits of word w (pools 32w .. 32w+31) for pools j < n.
 static inline uint bits_lt(uint w, uint n) { return n <= 32 * w ? 0u : n >= 32 * w + 32 ? ~0u : (1u << (n - 32 * w)) - 1; }
-// K/V cache rows [NKV * D] per position: half, or (Q8, QWEN4_KV=q8) q8_0 blocks of 32 values (half scale, 32 int8).
+// K/V cache rows [NKV * D] per position: half, or (Q8, METALMOE_KV=q8) q8_0 blocks of 32 values (half scale, 32 int8).
 // Element e of key row k; kv_at4: e .. e + 3 (e % 4 == 0, inside one block)
 template <bool Q8> static inline half kv_at(device const uchar *c, ulong k, uint e, uint KD) {
     if (!Q8) return ((device const half *)c)[k * KD + e];

@@ -1,19 +1,19 @@
 // n_ctx must not change the logits: the same 3000-token prompt (past the QSA budget, so pools are selected) at n_ctx 8192
 // and at 140000, past the 131072 positions the pool selection once held in threadgroup memory.
 // usage: ctx_test model-00001.gguf text-file
-#include "qwen4.h"
+#include "metalmoe.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 static float *last_logits(const char *model, const int32_t *t, int n, int n_ctx) {
-    qwen4 *m = qwen4_load(model, n_ctx);
-    if (!m || qwen4_gpu_init(m)) exit(1);
-    float *lg = qwen4_eval_gpu(m, t, n);
+    metalmoe *m = metalmoe_load(model, n_ctx);
+    if (!m || metalmoe_gpu_init(m)) exit(1);
+    float *lg = metalmoe_eval_gpu(m, t, n);
     if (!lg) { fprintf(stderr, "eval failed at n_ctx %d\n", n_ctx); exit(1); }
-    float *r = malloc(sizeof(float) * qwen4_n_vocab(m));
-    memcpy(r, lg, sizeof(float) * qwen4_n_vocab(m));
+    float *r = malloc(sizeof(float) * metalmoe_n_vocab(m));
+    memcpy(r, lg, sizeof(float) * metalmoe_n_vocab(m));
     return r;   // the model stays loaded: there is no free, and the process ends next
 }
 

@@ -1,7 +1,7 @@
 // Last-token logits after a long prompt: llama.cpp (Metal, batched) vs our blocked prefill, with the default
-// attention and with the masked dense walk (QWEN4_FA_DENSE). Run one after the other.
+// attention and with the masked dense walk (METALMOE_FA_DENSE). Run one after the other.
 // usage: ref_prefill_test model-00001.gguf text-file
-#include "qwen4.h"
+#include "metalmoe.h"
 #include "llama.h"
 #include <math.h>
 #include <stdio.h>
@@ -33,12 +33,12 @@ int main(int argc, char **argv) {
     memcpy(ref, llama_get_logits_ith(lc, -1), nv * sizeof(float));
     llama_free(lc); llama_model_free(lm); llama_backend_free();
 
-    qwen4 *m = qwen4_load(argv[1], n_ctx);
-    if (!m || qwen4_gpu_init(m)) return 1;
+    metalmoe *m = metalmoe_load(argv[1], n_ctx);
+    if (!m || metalmoe_gpu_init(m)) return 1;
     for (int k = 0; k < 2; k++) {
-        if (k) setenv("QWEN4_FA_DENSE", "1", 1);
-        qwen4_gpu_reset(m);
-        float *a = qwen4_eval_gpu(m, toks, n);
+        if (k) setenv("METALMOE_FA_DENSE", "1", 1);
+        metalmoe_gpu_reset(m);
+        float *a = metalmoe_eval_gpu(m, toks, n);
         double sa = 0, sb = 0, sab = 0, ma = 0, mb = 0;
         for (int j = 0; j < nv; j++) { ma += a[j]; mb += ref[j]; }
         ma /= nv; mb /= nv;

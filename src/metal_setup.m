@@ -36,9 +36,9 @@ static int load_pipelines(gpu *g) {
         snprintf(nm, sizeof nm, "mh64_%s", wt[i]);  g->mh64[i] = mkpipe(g, lib, nm);
         snprintf(nm, sizeof nm, "mh128_%s", wt[i]); g->mh128[i] = mkpipe(g, lib, nm);
     }
-    const char *mm = getenv("QWEN4_MM");
+    const char *mm = getenv("METALMOE_MM");
     g->tensor_mm = !(mm && !strcmp(mm, "simd"));
-    const char *kv = getenv("QWEN4_KV");
+    const char *kv = getenv("METALMOE_KV");
     g->kv_q8 = kv && !strcmp(kv, "q8");
     return 0;
 }
@@ -70,7 +70,7 @@ static void map_tensors(gpu *g, gguf *f, const gtensor **ts, int n) {
         i = j;
     }
 }
-static void map_weights(gpu *g, qwen4 *m) {
+static void map_weights(gpu *g, metalmoe *m) {
     for (int s = 0; s < m->n_shards; s++) {
         gguf *f = &m->shard[s];
         const gtensor **ts = malloc(f->n_tensors * sizeof *ts); int n = 0;
@@ -81,10 +81,10 @@ static void map_weights(gpu *g, qwen4 *m) {
     }
 }
 
-// QWEN4_SHADOW=file: the routed experts of a lower-bit copy of the model (same shapes, any type with GPU matmuls),
+// METALMOE_SHADOW=file: the routed experts of a lower-bit copy of the model (same shapes, any type with GPU matmuls),
 // mapped whole, for the expert cache's misses. Off without the cache.
-static void map_shadow(gpu *g, qwen4 *m) {
-    const char *path = getenv("QWEN4_SHADOW");
+static void map_shadow(gpu *g, metalmoe *m) {
+    const char *path = getenv("METALMOE_SHADOW");
     if (!path || !ecache_bytes()) return;
     if (!strcmp(path, "self")) {   // the model's own experts: output must match the plain cache (ecache_test)
         for (int s = 0; s < m->n_shards; s++) {
@@ -129,7 +129,7 @@ static uint32_t region(size_t *top, size_t n) {
 }
 
 // small f32 weights (norms, conv kernels, dt, A) dequantized into one buffer
-static void load_small_weights(gpu *g, qwen4 *m) {
+static void load_small_weights(gpu *g, metalmoe *m) {
     size_t HD = (size_t)m->n_embd * m->hc, Dk = m->ssm_d_state, C = Dk * m->ssm_n_group * 2 + Dk * m->ssm_dt_rank, top = 0;
     int NL = m->n_layer + m->has_mtp;
     for (int il = 0; il < NL; il++) {
@@ -171,7 +171,7 @@ static void load_small_weights(gpu *g, qwen4 *m) {
 }
 
 // per-block scratch: activations, int lists, packed half activations, CPU staging
-static void alloc_scratch(gpu *g, qwen4 *m) {
+static void alloc_scratch(gpu *g, metalmoe *m) {
     size_t E = m->n_embd, H = m->hc, HD = E * H, Dk = m->ssm_d_state, HV = m->ssm_dt_rank;
     size_t C = Dk * m->ssm_n_group * 2 + Dk * HV, VD = Dk * HV, QD = (size_t)m->n_head * m->head_dim;
     size_t KD = (size_t)m->n_head_kv * m->head_dim, K = m->n_expert_used, FF = m->n_ff_exp, NPLE = (size_t)m->ple_n_heads * m->ple_head_dim;
@@ -215,7 +215,7 @@ static id<MTLBuffer> ctx_buf(gpu *g, size_t len, const char *what) {
 }
 
 // state carried across blocks: recurrent states, K/V and indexer caches, PLE conv history
-static void alloc_state(gpu *g, qwen4 *m) {
+static void alloc_state(gpu *g, metalmoe *m) {
     size_t Dk = m->ssm_d_state, C = Dk * m->ssm_n_group * 2 + Dk * m->ssm_dt_rank, KD = (size_t)m->n_head_kv * m->head_dim;
     size_t HD = (size_t)m->n_embd * m->hc;
     for (int il = 0; il < m->n_layer + m->has_mtp; il++) {
@@ -247,7 +247,7 @@ static void alloc_state(gpu *g, qwen4 *m) {
     g->ck_hist = m->has_mtp ? [g->dev newBufferWithLength:g->hist.length options:MTLResourceStorageModePrivate] : g->hist;
 }
 
-int qwen4_gpu_init(qwen4 *m) {
+int metalmoe_gpu_init(metalmoe *m) {
     gpu *g = calloc(1, sizeof *g);
     g->dev = MTLCreateSystemDefaultDevice();
     if (!g->dev) return -1;
@@ -260,11 +260,11 @@ int qwen4_gpu_init(qwen4 *m) {
     alloc_state(g, m);
     ecache_init(g, m);
     m->gpu = g;
-    qwen4_gpu_reset(m);
+    metalmoe_gpu_reset(m);
     return 0;
 }
 
-void qwen4_gpu_reset(qwen4 *m) {
+void metalmoe_gpu_reset(metalmoe *m) {
     gpu *g = m->gpu;
     for (int il = 0; il < m->n_layer; il++) if (m->L[il].recurrent) {
         memset(g->conv_state[il].contents, 0, g->conv_state[il].length);
@@ -274,12 +274,12 @@ void qwen4_gpu_reset(qwen4 *m) {
     m->n_past = 0; g->mtp_pending = 0;
 }
 
-struct qwen4_snap { id<MTLBuffer> buf; int32_t *tokens; int n, kv; };
+struct metalmoe_snap { id<MTLBuffer> buf; int32_t *tokens; int n, kv; };
 #define SNAP_REGIONS (4 * MAX_LAYERS + 8)
 
 // The buffers a snapshot of n positions copies, in order, and the bytes of each: recurrent states and PLE history
 // whole, the M-RoPE positions before n; with kv the K/V and raw indexer rows before n and the pools they complete.
-static int snap_regions(qwen4 *m, int n, int kv, id<MTLBuffer> *b, size_t *len) {
+static int snap_regions(metalmoe *m, int n, int kv, id<MTLBuffer> *b, size_t *len) {
     gpu *g = m->gpu; int r = 0;
     size_t ID = (size_t)m->idx_dim * 4;
     for (int il = 0; il < m->n_layer + m->has_mtp; il++) {
@@ -298,7 +298,7 @@ static int snap_regions(qwen4 *m, int n, int kv, id<MTLBuffer> *b, size_t *len) 
     return r;
 }
 
-static int snap_copy(qwen4 *m, const qwen4_snap *s, int save) {
+static int snap_copy(metalmoe *m, const metalmoe_snap *s, int save) {
     gpu *g = m->gpu;
     id<MTLBuffer> b[SNAP_REGIONS]; size_t len[SNAP_REGIONS], off = 0;
     int r = snap_regions(m, s->n, s->kv, b, len);
@@ -312,47 +312,47 @@ static int snap_copy(qwen4 *m, const qwen4_snap *s, int save) {
     return cb.status == MTLCommandBufferStatusCompleted ? 0 : -1;
 }
 
-qwen4_snap *qwen4_gpu_snap(qwen4 *m, int kv) {
+metalmoe_snap *metalmoe_gpu_snap(metalmoe *m, int kv) {
     id<MTLBuffer> b[SNAP_REGIONS]; size_t len[SNAP_REGIONS], total = 0;
     int r = snap_regions(m, m->n_past, kv, b, len);
     for (int i = 0; i < r; i++) total += len[i];
-    qwen4_snap *s = calloc(1, sizeof *s);
+    metalmoe_snap *s = calloc(1, sizeof *s);
     if (!s) return NULL;
     s->n = m->n_past; s->kv = kv;
     s->buf = [((gpu *)m->gpu)->dev newBufferWithLength:total options:MTLResourceStorageModeShared];
     s->tokens = malloc((s->n + 1) * sizeof *s->tokens);
-    if (!s->buf || !s->tokens || snap_copy(m, s, 1)) { qwen4_snap_free(s); return NULL; }
+    if (!s->buf || !s->tokens || snap_copy(m, s, 1)) { metalmoe_snap_free(s); return NULL; }
     memcpy(s->tokens, m->tokens, s->n * sizeof *s->tokens);
     return s;
 }
 
 // The MTP entry of the snapshot's last position waits for a token that is not known: it stays unwritten, which can
 // only lower the acceptance of drafts there (the target checks every draft).
-int qwen4_gpu_restore(qwen4 *m, const qwen4_snap *s) {
-    if (snap_copy(m, s, 0)) { qwen4_gpu_reset(m); return -1; }
+int metalmoe_gpu_restore(metalmoe *m, const metalmoe_snap *s) {
+    if (snap_copy(m, s, 0)) { metalmoe_gpu_reset(m); return -1; }
     memcpy(m->tokens, s->tokens, s->n * sizeof *s->tokens);
     m->n_past = s->n; ((gpu *)m->gpu)->mtp_pending = 0;
     return 0;
 }
 
-void qwen4_snap_free(qwen4_snap *s) {
+void metalmoe_snap_free(metalmoe_snap *s) {
     if (!s) return;
     [s->buf release]; free(s->tokens); free(s);
 }
 
-int qwen4_snap_n(const qwen4_snap *s, const int32_t **tokens) { if (tokens) *tokens = s->tokens; return s->n; }
+int metalmoe_snap_n(const metalmoe_snap *s, const int32_t **tokens) { if (tokens) *tokens = s->tokens; return s->n; }
 
 // file: magic, version, n, kv, bytes, the n tokens, the state bytes
 #define SNAP_MAGIC 0x50534e51u   // "QNSP"
-int qwen4_snap_write(const qwen4_snap *s, FILE *f) {
+int metalmoe_snap_write(const metalmoe_snap *s, FILE *f) {
     uint32_t h[4] = { SNAP_MAGIC, 2, (uint32_t)s->n, (uint32_t)s->kv };
     uint64_t len = s->buf.length;
     return fwrite(h, sizeof h, 1, f) == 1 && fwrite(&len, sizeof len, 1, f) == 1 &&
            fwrite(s->tokens, sizeof *s->tokens, s->n, f) == (size_t)s->n && fwrite(s->buf.contents, 1, len, f) == len ? 0 : -1;
 }
 
-// Only a snapshot of this model's layout: its size must be what qwen4_gpu_snap would make here for n and kv.
-qwen4_snap *qwen4_snap_read(qwen4 *m, FILE *f) {
+// Only a snapshot of this model's layout: its size must be what metalmoe_gpu_snap would make here for n and kv.
+metalmoe_snap *metalmoe_snap_read(metalmoe *m, FILE *f) {
     uint32_t h[4]; uint64_t len;
     if (fread(h, sizeof h, 1, f) != 1 || fread(&len, sizeof len, 1, f) != 1 || h[0] != SNAP_MAGIC || h[1] != 2 ||
         h[2] > (uint32_t)m->n_ctx || h[3] > 1) return NULL;
@@ -360,7 +360,7 @@ qwen4_snap *qwen4_snap_read(qwen4 *m, FILE *f) {
     int r = snap_regions(m, (int)h[2], (int)h[3], b, sz);
     for (int i = 0; i < r; i++) total += sz[i];
     if (len != total) return NULL;
-    qwen4_snap *s = calloc(1, sizeof *s);
+    metalmoe_snap *s = calloc(1, sizeof *s);
     if (!s) return NULL;
     s->n = (int)h[2]; s->kv = (int)h[3];
     s->tokens = malloc((s->n + 1) * sizeof *s->tokens);
@@ -368,6 +368,6 @@ qwen4_snap *qwen4_snap_read(qwen4 *m, FILE *f) {
     int ok = s->tokens && s->buf && fread(s->tokens, sizeof *s->tokens, s->n, f) == (size_t)s->n &&
              fread(s->buf.contents, 1, total, f) == total;
     for (int i = 0; ok && i < s->n; i++) ok = s->tokens[i] >= 0 && s->tokens[i] < m->n_vocab;
-    if (!ok) { qwen4_snap_free(s); return NULL; }
+    if (!ok) { metalmoe_snap_free(s); return NULL; }
     return s;
 }

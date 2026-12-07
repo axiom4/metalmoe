@@ -1,7 +1,7 @@
 // Attention kernels vs a CPU reference on synthetic data: fa (masked dense walk), fa_sparse (gathers only the
 // QSA-selected pools) and attn (decode path, split-K), all fed the same K/V cache, queries and pool selection.
 // The reference applies the QSA mask in double precision. K/V hold q8_0-representable values, so the q8_0 cache
-// variants (QWEN4_KV=q8: attn_q8, fa_q8, fa_sparse_q8) run on the same values against the same reference. No model needed.
+// variants (METALMOE_KV=q8: attn_q8, fa_q8, fa_sparse_q8) run on the same values against the same reference. No model needed.
 // usage: attn_kernel_test
 #import <Metal/Metal.h>
 #include "gpu_params.h"

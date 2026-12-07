@@ -1,7 +1,7 @@
-// Metal state of the engine, shared by metal_setup.m (pipelines, weights, buffers) and qwen4_metal.m (encoding a block).
+// Metal state of the engine, shared by metal_setup.m (pipelines, weights, buffers) and metalmoe_metal.m (encoding a block).
 // Built without ARC: every Metal object lives as long as the engine.
 #import <Metal/Metal.h>
-#include "qwen4_internal.h"
+#include "metalmoe_internal.h"
 #include "gpu_params.h"
 
 #define T_MAX 2048        // tokens per prefill block (512 and 1024 measured slower)
@@ -29,8 +29,8 @@ typedef struct {
     PIPELINES(X)
 #undef X
     kpipe mv[WT_N], mm[WT_N], mh64[WT_N], mh128[WT_N];   // matvec; simdgroup matmul; tensor matmul, 64 / 128 columns
-    int tensor_mm;            // 1: matmul2d on the tensor units, 0: simdgroup_float8x8 (QWEN4_MM=simd)
-    int kv_q8; size_t kv_rb;  // K/V cache rows: q8_0 (QWEN4_KV=q8) or half; bytes per position
+    int tensor_mm;            // 1: matmul2d on the tensor units, 0: simdgroup_float8x8 (METALMOE_MM=simd)
+    int kv_q8; size_t kv_rb;  // K/V cache rows: q8_0 (METALMOE_KV=q8) or half; bytes per position
 
     // weights
     wchunk ch[64]; int nch;   // the big ones, read in place from the mmap
@@ -48,7 +48,7 @@ typedef struct {
              emb, pkey, pval, pgated, pnrm, logits,    // PLE, head
              mres, mtp_logits;                         // MTP: its residual streams (target rows stay in res), head
     id<MTLBuffer> rmg;        // per position: min over layers of the router's p_K - p_{K+1} (float bits), route signature
-    id<MTLBuffer> ecnt;       // [layer][expert]: tokens routed there since qwen4_gpu_init (MTP layer excluded)
+    id<MTLBuffer> ecnt;       // [layer][expert]: tokens routed there since metalmoe_gpu_init (MTP layer excluded)
     id<MTLBuffer> I;          // ints: router ids, per-expert entry lists and counts, list offsets, packed-row sources
     uint32_t i_ids, i_list, i_cnt, i_offs, i_prow, i_tok;   // i_tok: token ids embedded on the GPU (MTP)
     id<MTLBuffer> xh;         // half activations packed for mh
@@ -65,10 +65,10 @@ typedef struct {
     id<MTLBuffer> hist;       // PLE conv history
     id<MTLBuffer> ck_conv[MAX_LAYERS], ck_ssm[MAX_LAYERS], ck_hist;   // MTP verify: recurrent states after its first token
     int last_T;               // tokens in the last block (its residual rows feed the MTP layer)
-    float temp, min_p, top_p; int top_k; uint64_t seed;   // speculative decoding: temperature (0: greedy), min-p and seed, qwen4_set_sampling
+    float temp, min_p, top_p; int top_k; uint64_t seed;   // speculative decoding: temperature (0: greedy), min-p and seed, metalmoe_set_sampling
     int mtp_pending, draft;   // MTP: the entry of the last position still to run; else the draft for the next token
     struct ecache *ec;        // expert cache (expert_cache.m), NULL when off
-    gguf shf; W sw[MAX_LAYERS][3];   // shadow experts (QWEN4_SHADOW, with the cache): low-bit gate, up, down of each
+    gguf shf; W sw[MAX_LAYERS][3];   // shadow experts (METALMOE_SHADOW, with the cache): low-bit gate, up, down of each
     int shadow;                      // main layer, read where the cache has no slot yet; 1 when loaded
     id<MTLBuffer> pool;       // its slots: [slot][gate, up, down]
     uint32_t i_tbl, i_pred;   // its table in I: [layer][expert] -> slot; the next layer's guessed picks [T][K]
@@ -76,8 +76,8 @@ typedef struct {
 
 typedef struct ecache ecache;
 #define SHADOW_LOAD_MAX 64   // picks per handshake up to which shadow mode runs misses on the shadow (decode)
-size_t ecache_bytes(void);                         // QWEN4_EXPERT_CACHE_GB, 0: off
-int ecache_is_expert(const qwen4 *m, const void *d);   // a routed-expert tensor of a main layer
-void ecache_init(gpu *g, qwen4 *m);                // after the I buffer exists
+size_t ecache_bytes(void);                         // METALMOE_EXPERT_CACHE_GB, 0: off
+int ecache_is_expert(const metalmoe *m, const void *d);   // a routed-expert tensor of a main layer
+void ecache_init(gpu *g, metalmoe *m);                // after the I buffer exists
 id<MTLComputeCommandEncoder> ecache_handshake(gpu *g, id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> e, int il, int n, int pf);
 void ecache_release(gpu *g);

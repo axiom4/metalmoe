@@ -1,4 +1,4 @@
-# SearXNG for qwen4_server -w: the defaults plus the JSON format the server reads.
+# SearXNG for metalmoe_server -w: the defaults plus the JSON format the server reads.
 # docker run -d --name searxng -p 127.0.0.1:8888:8080 -e SEARXNG_SECRET=$(openssl rand -hex 32) \
 #   -v "$PWD/tools/searxng/settings.yml:/etc/searxng/settings.yml:ro" searxng/searxng
 use_default_settings: true

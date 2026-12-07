@@ -1,9 +1,9 @@
 // Image input against llama.cpp mtmd: the image embeddings (vision_encode vs mtmd_encode_chunk on the same decoded
 // pixels) and the language model's logits after a prompt holding the image (M-RoPE positions, image rows in place of
 // token embeddings). llama.cpp runs first and is freed: both models at once exhaust 36 GB. Then an image left queued by
-// an interrupted request, cleared with qwen4_clear_images: the run after it must give the same logits.
+// an interrupted request, cleared with metalmoe_clear_images: the run after it must give the same logits.
 // usage: vision_test model-00001.gguf mmproj.gguf image ["prompt with <__media__>"]
-#include "qwen4.h"
+#include "metalmoe.h"
 #include "vision.h"
 #include "llama.h"
 #include "mtmd.h"
@@ -90,9 +90,9 @@ int main(int argc, char **argv) {
     float *emb = vision_encode(v, rgb, w, h, &nx, &ny);
     double te = now() - t0;
     if (!n_img) {   // baseline: the same comparison on text alone
-        qwen4 *m = qwen4_load(argv[1], 4096);
-        if (!m || qwen4_gpu_init(m)) return 1;
-        float *a = qwen4_eval_gpu(m, toks, n);
+        metalmoe *m = metalmoe_load(argv[1], 4096);
+        if (!m || metalmoe_gpu_init(m)) return 1;
+        float *a = metalmoe_eval_gpu(m, toks, n);
         double dm, c = corr(a, ref, nv, &dm);
         printf("text only: %d tokens | logits corr %.6f maxdiff %.3f | top ours %d llama %d\n", n, c, dm, argmax(a, nv), argmax(ref, nv));
         return 0;
@@ -103,21 +103,21 @@ int main(int argc, char **argv) {
     printf("image %dx%d -> %dx%d tokens, encoded in %.2f s | embeddings corr %.6f (worst token %.6f) maxdiff %.4f\n",
            w, h, nx, ny, te, ce, worst, dmax);
 
-    qwen4 *m = qwen4_load(argv[1], 4096);
+    metalmoe *m = metalmoe_load(argv[1], 4096);
     // REF_EMB: the language model on llama.cpp's image rows, to separate the encoder from the M-RoPE path
     if (getenv("REF_EMB")) { memcpy(emb, ref_e, (size_t)n_img * E * sizeof(float)); printf("language model on llama.cpp's image rows\n"); }
     size_t eb = (size_t)n_img * E * sizeof(float);
     float *emb2 = malloc(eb), *junk = calloc(1, eb);
     memcpy(emb2, emb, eb);
-    if (!m || qwen4_gpu_init(m) || qwen4_add_image(m, emb, nx, ny)) return 1;
-    float *a = qwen4_eval_gpu(m, toks, n);
+    if (!m || metalmoe_gpu_init(m) || metalmoe_add_image(m, emb, nx, ny)) return 1;
+    float *a = metalmoe_eval_gpu(m, toks, n);
     if (!a) return 1;
     float *first = malloc(nv * sizeof(float));
     memcpy(first, a, nv * sizeof(float));
-    qwen4_gpu_reset(m);
-    if (qwen4_add_image(m, junk, nx, ny)) return 1;   // queued, never evaluated: the request stopped
-    qwen4_clear_images(m);
-    if (qwen4_add_image(m, emb2, nx, ny) || !(a = qwen4_eval_gpu(m, toks, n))) return 1;
+    metalmoe_gpu_reset(m);
+    if (metalmoe_add_image(m, junk, nx, ny)) return 1;   // queued, never evaluated: the request stopped
+    metalmoe_clear_images(m);
+    if (metalmoe_add_image(m, emb2, nx, ny) || !(a = metalmoe_eval_gpu(m, toks, n))) return 1;
     int same = !memcmp(a, first, nv * sizeof(float));
     printf("after a cleared stale image: logits %s\n", same ? "identical" : "DIFFER");
     double cl = corr(a, ref, nv, &dmax);

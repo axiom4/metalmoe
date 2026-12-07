@@ -1,7 +1,7 @@
 // Feeds the same prompt to llama.cpp and to our engine one token at a time and compares logits at every position.
 // The two run one after the other (llama.cpp first, then freed): both at once exhaust 36 GB.
-// usage: logits_test model-00001.gguf ["prompt"]   (QWEN4_GPU=1: our Metal decode path instead of the CPU one)
-#include "qwen4.h"
+// usage: logits_test model-00001.gguf ["prompt"]   (METALMOE_GPU=1: our Metal decode path instead of the CPU one)
+#include "metalmoe.h"
 #include "llama.h"
 #include <math.h>
 #include <stdio.h>
@@ -41,13 +41,13 @@ int main(int argc, char **argv) {
     llama_free(lc); llama_model_free(lm); llama_backend_free();
 
     // phase 2: ours
-    int gpu = getenv("QWEN4_GPU") != NULL;
-    qwen4 *m = qwen4_load(argv[1], 4096);
-    if (!m || (gpu && qwen4_gpu_init(m))) return 1;
+    int gpu = getenv("METALMOE_GPU") != NULL;
+    metalmoe *m = metalmoe_load(argv[1], 4096);
+    if (!m || (gpu && metalmoe_gpu_init(m))) return 1;
     int fails = 0, tie = -1, ties = 0; double tt = 0, worst = 1;
     for (int i = 0; i < n; i++) {
         double t0 = now();
-        float *a = gpu ? qwen4_step_gpu(m, toks[i]) : qwen4_step(m, toks[i]);
+        float *a = gpu ? metalmoe_step_gpu(m, toks[i]) : metalmoe_step(m, toks[i]);
         tt += now() - t0;
         const float *b = ref + (size_t)i * nv;
         double dmax = 0, sa = 0, sb = 0, sab = 0, ma = 0, mb = 0;
@@ -64,7 +64,7 @@ int main(int argc, char **argv) {
         int ok = corr > 0.99 && (ia == ib || fabs(b[ia] - b[ib]) < 0.5);
         // after a router near tie llama may route differently: diverging is legitimate from there on.
         // shortcut: llama's routes are not visible here, so any near tie excuses the rest, a split or not
-        if (tie < 0 && (gpu ? qwen4_gpu_router_margin(m, i, NULL) : qwen4_router_margin(m, i, NULL)) < QWEN4_ROUTER_TIE) tie = i;
+        if (tie < 0 && (gpu ? metalmoe_gpu_router_margin(m, i, NULL) : metalmoe_router_margin(m, i, NULL)) < METALMOE_ROUTER_TIE) tie = i;
         fails += !ok && tie < 0; ties += !ok && tie >= 0;
         if (!ok || i < 5 || i == n - 1) {
             char pa[64] = "", pb[64] = "";

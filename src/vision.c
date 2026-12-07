@@ -118,7 +118,7 @@ static int env_int(const char *k, int def) { const char *s = getenv(k); return s
 // mtmd calc_size_preserved_ratio with qwen3vl's options: round half to even, then fit the pixel bounds (float math)
 void vision_size(int w, int h, int *rw, int *rh) {
     const int f = 32;
-    int mn = env_int("QWEN4_IMG_MIN_TOKENS", 8) * f * f, mx = env_int("QWEN4_IMG_MAX_TOKENS", 1024) * f * f;
+    int mn = env_int("METALMOE_IMG_MIN_TOKENS", 8) * f * f, mx = env_int("METALMOE_IMG_MAX_TOKENS", 1024) * f * f;
     int wb = (int)nearbyintf((float)w / f) * f, hb = (int)nearbyintf((float)h / f) * f;
     if (wb < f) wb = f;
     if (hb < f) hb = f;

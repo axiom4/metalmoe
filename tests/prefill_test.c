@@ -1,6 +1,6 @@
 // Checks blocked prefill against token-by-token decode on the Metal path, and times both.
 // usage: prefill_test model-00001.gguf [text-file]
-#include "qwen4.h"
+#include "metalmoe.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,30 +17,30 @@ int main(int argc, char **argv) {
         fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
         text = malloc(n + 1); fread(text, 1, n, f); text[n] = 0; fclose(f);
     }
-    qwen4 *m = qwen4_load(argv[1], 8192);
-    if (!m || qwen4_gpu_init(m)) return 1;
-    int cap = (int)strlen(text) + 16, nv = qwen4_n_vocab(m);
+    metalmoe *m = metalmoe_load(argv[1], 8192);
+    if (!m || metalmoe_gpu_init(m)) return 1;
+    int cap = (int)strlen(text) + 16, nv = metalmoe_n_vocab(m);
     int32_t *toks = malloc(cap * sizeof *toks);
-    int n = tok_encode(qwen4_tok(m), text, (int)strlen(text), toks, cap, 1);
+    int n = tok_encode(metalmoe_tok(m), text, (int)strlen(text), toks, cap, 1);
     if (n > 8000) n = 8000;
 
-    qwen4_eval_gpu(m, toks, n < 64 ? n : 64);         // warm the page cache so timings compare compute
-    qwen4_gpu_reset(m);
+    metalmoe_eval_gpu(m, toks, n < 64 ? n : 64);         // warm the page cache so timings compare compute
+    metalmoe_gpu_reset(m);
 
     double t0 = now();
-    float *a = qwen4_eval_gpu(m, toks, n);
+    float *a = metalmoe_eval_gpu(m, toks, n);
     double t1 = now();
-    if (getenv("QWEN4_PROF")) { fprintf(stderr, "blocked prefill:\n"); qwen4_gpu_prof_dump(); }
+    if (getenv("METALMOE_PROF")) { fprintf(stderr, "blocked prefill:\n"); metalmoe_gpu_prof_dump(); }
     float *blk = malloc(nv * sizeof(float)); memcpy(blk, a, nv * sizeof(float));
     uint32_t *route = malloc(n * sizeof *route); float *margin = malloc(n * sizeof *margin);
-    for (int i = 0; i < n; i++) margin[i] = qwen4_gpu_router_margin(m, i, &route[i]);
+    for (int i = 0; i < n; i++) margin[i] = metalmoe_gpu_router_margin(m, i, &route[i]);
 
-    qwen4_gpu_reset(m);
+    metalmoe_gpu_reset(m);
     double t2 = now();
     float *b = NULL;
-    for (int i = 0; i < n; i++) b = qwen4_step_gpu(m, toks[i]);
+    for (int i = 0; i < n; i++) b = metalmoe_step_gpu(m, toks[i]);
     double t3 = now();
-    if (getenv("QWEN4_PROF")) { fprintf(stderr, "token by token:\n"); qwen4_gpu_prof_dump(); }
+    if (getenv("METALMOE_PROF")) { fprintf(stderr, "token by token:\n"); metalmoe_gpu_prof_dump(); }
 
     double sa = 0, sb = 0, sab = 0, ma = 0, mb = 0, dmax = 0;
     for (int j = 0; j < nv; j++) { ma += blk[j]; mb += b[j]; }
@@ -56,10 +56,10 @@ int main(int argc, char **argv) {
     int ok = corr > (n > 512 ? 0.99 : 0.999) && argmax(blk, nv) == argmax(b, nv), split = -1;
     float mg = 0;
     for (int i = 0; i < n && split < 0; i++) {
-        uint32_t r; float m2 = qwen4_gpu_router_margin(m, i, &r);
+        uint32_t r; float m2 = metalmoe_gpu_router_margin(m, i, &r);
         if (r != route[i]) split = i, mg = fminf(m2, margin[i]);
     }
-    int legit = split >= 0 && mg < QWEN4_ROUTER_TIE;
+    int legit = split >= 0 && mg < METALMOE_ROUTER_TIE;
     printf("%d tokens | blocked prefill %.0f tok/s (%.2f s) | token-by-token %.0f tok/s (%.2f s) | corr %.6f maxdiff %.4g %s\n",
            n, n / (t1 - t0), t1 - t0, n / (t3 - t2), t3 - t2, corr, dmax, ok ? "OK" : legit ? "differ after a router near tie: OK" : "MISMATCH");
     if (split >= 0) printf("routes split at position %d, router margin %.2e%s\n", split, mg, legit ? "" : " <-- NOT A NEAR TIE");

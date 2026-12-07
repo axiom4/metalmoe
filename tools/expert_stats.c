@@ -1,8 +1,8 @@
 // Expert usage: prefill a text on the GPU, count tokens per (layer, expert), report how concentrated routing is and
 // how much of the expert weights sit in RAM (mincore over the mmap).
 // usage: expert_stats model-00001.gguf text-file [max_tokens]
-#include "qwen4.h"
-#include "qwen4_internal.h"
+#include "metalmoe.h"
+#include "metalmoe_internal.h"
 #include "quant.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,15 +31,15 @@ int main(int argc, char **argv) {
     char *text = malloc(len + 1);
     if (fread(text, 1, len, f) != (size_t)len) return 1;
     fclose(f);
-    qwen4 *m = qwen4_load(argv[1], maxt + 16);
-    if (!m || qwen4_gpu_init(m)) return 1;
+    metalmoe *m = metalmoe_load(argv[1], maxt + 16);
+    if (!m || metalmoe_gpu_init(m)) return 1;
     int32_t *toks = malloc(sizeof *toks * (len + 16));
-    int n = tok_encode(qwen4_tok(m), text, (int)len, toks, (int)len + 16, 1);
+    int n = tok_encode(metalmoe_tok(m), text, (int)len, toks, (int)len + 16, 1);
     if (n > maxt) n = maxt;
-    if (!qwen4_eval_gpu(m, toks, n)) return 1;
+    if (!metalmoe_eval_gpu(m, toks, n)) return 1;
 
     int L = m->n_layer, NE = m->n_expert, K = m->n_expert_used;
-    uint32_t *cnt = qwen4_gpu_expert_counts(m), row[256];
+    uint32_t *cnt = metalmoe_gpu_expert_counts(m), row[256];
     size_t eb = 0, er = 0, ebytes = 0;   // expert bytes, resident, one expert's bytes (all three matrices)
     int dead = 0, c90 = 0, c99 = 0;
     printf("%d tokens, %d routings per layer\nlayer  used  for90%%  for99%%  max/mean  resident\n", n, n * K);

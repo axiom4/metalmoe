@@ -40,7 +40,7 @@ kernel void hc_combine(device float *A [[buffer(0)]], constant HC &p [[buffer(1)
     uint t = i / HD, s = (i % HD) / p.E;
     A[p.res_off + i] += A[p.blk_off + t * p.E + i % p.E] * 2.0f * sigm(A[p.inj_off + t * p.H + s]);
 }
-// QWEN4_ABLATE: blk[t] -= s B (Bᵀ blk[t]), B [E][abl_k] in S at abl_off; one threadgroup of TG per token
+// METALMOE_ABLATE: blk[t] -= s B (Bᵀ blk[t]), B [E][abl_k] in S at abl_off; one threadgroup of TG per token
 kernel void ablate(device float *A [[buffer(0)]], device const float *S [[buffer(1)]], constant HC &p [[buffer(2)]],
                    uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float sh[32];

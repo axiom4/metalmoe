@@ -36,7 +36,7 @@ typedef struct { uint32_t n_in, rows, x_off, x_stride, use_list, prow_off, x_div
 
 // hyper-connections: E embedding, H streams, LR low-rank width, n_lo rows of the down projection
 // g_off: stream norm weights; comb: hc_norm first applies the previous block's hc_combine
-// abl_off / abl_k / abl_s: QWEN4_ABLATE basis B [E][abl_k] in S and its strength (ablate)
+// abl_off / abl_k / abl_s: METALMOE_ABLATE basis B [E][abl_k] in S and its strength (ablate)
 typedef struct { uint32_t E, H, LR, n_lo, T, xn_off, lo_off, gate_off, inj_off, out_off, res_off, blk_off, g_off, comb, abl_off, abl_k; float eps, abl_s; } HC;
 
 // Gated DeltaNet. C conv channels, K conv width, QZ qkvz row width, Dk head dim, HK key heads, HV value heads.
@@ -83,7 +83,7 @@ typedef struct {
 typedef struct { uint64_t w_off; uint32_t E, H, T, row_bytes, tok_off, e_off, en_off, hn_off, cat_off; } MTPP;
 // argmax_row: I[out_off] = first index of the largest of A[x_off .. x_off + n); inv_temp > 0: of
 // A * inv_temp + gumbel_noise(s0, s1, pos, i), a sample of softmax(A / temp) (Gumbel-max), among the tokens with
-// A * inv_temp >= max(A) * inv_temp + cut (min-p: cut = log(min_p), -inf keeps every token), and, as qwen4_sample,
+// A * inv_temp >= max(A) * inv_temp + cut (min-p: cut = log(min_p), -inf keeps every token), and, as metalmoe_sample,
 // among the top_k largest (0: all) and the top_p mass of those (1: all; top-p looks at the TOPP_MAX largest at most)
 typedef struct { uint32_t x_off, n, out_off; float inv_temp, cut; uint32_t s0, s1, pos, top_k; float top_p; } AMX;
 #define TOPP_MAX 1024

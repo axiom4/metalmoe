@@ -1,6 +1,6 @@
 // Qwen4-35B-A3B forward pass, one token at a time, float32 activations, weights read from mmap.
 // Reference: llama.cpp src/models/qwen4exp.cpp (graph), ggml-cpu ops (gated delta net, rope, ssm_conv).
-#include "qwen4_internal.h"
+#include "metalmoe_internal.h"
 #include "gpu_params.h"
 #include "quant.h"
 #include <dispatch/dispatch.h>
@@ -10,24 +10,24 @@
 #include <string.h>
 
 // ---------------------------------------------------------------- loading
-static const gtensor *find_t(qwen4 *m, const char *name) {
+static const gtensor *find_t(metalmoe *m, const char *name) {
     for (int i = 0; i < m->n_shards; i++) { const gtensor *t = gguf_tensor(&m->shard[i], name); if (t) return t; }
     return NULL;
 }
-static W get(qwen4 *m, const char *name, int required) {
+static W get(metalmoe *m, const char *name, int required) {
     const gtensor *t = find_t(m, name);
     if (!t) { if (required) { fprintf(stderr, "missing tensor %s\n", name); exit(1); } return (W){0}; }
     return (W){ t->data, t->type, (int64_t)t->ne[0], (int64_t)t->ne[1], (int64_t)t->ne[2] };
 }
-static W getl(qwen4 *m, int il, const char *suffix, int required) {
+static W getl(metalmoe *m, int il, const char *suffix, int required) {
     char n[128]; snprintf(n, sizeof n, "blk.%d.%s", il, suffix); return get(m, n, required);
 }
-static uint64_t kv_u(qwen4 *m, const char *k) {
+static uint64_t kv_u(metalmoe *m, const char *k) {
     const gkv *v = gguf_find(&m->shard[0], k);
     if (!v) { fprintf(stderr, "missing key %s\n", k); exit(1); }
     return v->type == GT_F32 || v->type == GT_F64 ? (uint64_t)v->v.f : v->v.u;
 }
-static float kv_f(qwen4 *m, const char *k) { const gkv *v = gguf_find(&m->shard[0], k); return v ? (float)v->v.f : 0; }
+static float kv_f(metalmoe *m, const char *k) { const gkv *v = gguf_find(&m->shard[0], k); return v ? (float)v->v.f : 0; }
 static float *falloc(size_t n) { float *p = calloc(n, sizeof(float)); if (!p) { fprintf(stderr, "oom\n"); exit(1); } return p; }
 
 // The model file is input: every value that sizes an array or indexes memory is checked before use.
@@ -48,7 +48,7 @@ static W shaped(W w, const char *name, int64_t ne0, int64_t ne1, int64_t ne2) {
 }
 #define GETL(field, suffix, a, b, c) l->field = shaped(getl(m, il, suffix, 1), suffix, a, b, c)
 
-static void load_layer(qwen4 *m, int il) {
+static void load_layer(metalmoe *m, int il) {
     layer *l = &m->L[il];
     int64_t E = m->n_embd, HD = E * m->hc, LR = m->hc_lr, Dk = m->ssm_d_state, VD = Dk * m->ssm_dt_rank;
     int64_t C = 2 * Dk * m->ssm_n_group + VD, QD = (int64_t)m->n_head * m->head_dim, KD = (int64_t)m->n_head_kv * m->head_dim;
@@ -95,7 +95,7 @@ static void load_layer(qwen4 *m, int il) {
 }
 
 // Sizes the code and the kernels hold in fixed arrays or threadgroups (see the arrays they index).
-static void check_hparams(qwen4 *m) {
+static void check_hparams(metalmoe *m) {
     need(m->n_layer > 0 && m->n_layer < MAX_LAYERS, "block_count (1..63: one slot stays for the MTP layer)");
     need(m->n_embd > 0 && m->n_embd % 256 == 0, "embedding_length (a multiple of 256)");
     need(m->hc > 0 && m->hc <= 16 && m->hc_lr > 0 && m->hc_lr % 32 == 0, "hyper_connection count (<= 16) / low_rank");
@@ -115,7 +115,7 @@ static void check_hparams(qwen4 *m) {
     need(m->ple_head_dim > 0 && m->ple_head_dim % 32 == 0, "ple head dim");
 }
 
-// QWEN4_ABLATE=edit.safetensors: a directional-ablation edit, W' = W - s B Bᵀ W on the hidden (output) dimension of a
+// METALMOE_ABLATE=edit.safetensors: a directional-ablation edit, W' = W - s B Bᵀ W on the hidden (output) dimension of a
 // layer's residual writers (attention output, routed and shared expert down projections), as OpenUncensored publishes
 // it. Applied to the block outputs instead, y -= s B (Bᵀ y): the same result, since the writers of a layer must share
 // B and s and their outputs are summed linearly. Keys: model.language_model.layers.<il>.<writer>.B (F32 [E, k]) and .s.
@@ -127,21 +127,21 @@ static const uint8_t *st_find(const char *h, const uint8_t *d, uint64_t dn, int 
     end = strchr(k, '}'); o = strstr(k, "\"data_offsets\""); t = strstr(k, "\"dtype\"");
     char dt[8] = ""; unsigned long long a = 0, b = 0;
     need(end && o && t && o < end && t < end && sscanf(t + 7, " : \"%7[^\"]\"", dt) == 1 && !strcmp(dt, "F32") &&
-         sscanf(o + 14, " : [ %llu , %llu ]", &a, &b) == 2 && a <= b && b <= dn, "QWEN4_ABLATE: tensor entry");
+         sscanf(o + 14, " : [ %llu , %llu ]", &a, &b) == 2 && a <= b && b <= dn, "METALMOE_ABLATE: tensor entry");
     *nb = b - a;
     return d + a;
 }
-static void load_ablate(qwen4 *m) {
-    const char *path = getenv("QWEN4_ABLATE");
+static void load_ablate(metalmoe *m) {
+    const char *path = getenv("METALMOE_ABLATE");
     if (!path || !*path) return;
     FILE *f = fopen(path, "rb");
     if (!f) { perror(path); exit(1); }
     fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
     uint8_t *buf = malloc(n > 0 ? n : 1);
-    need(n >= 8 && buf && fread(buf, 1, n, f) == (size_t)n, "QWEN4_ABLATE: read");
+    need(n >= 8 && buf && fread(buf, 1, n, f) == (size_t)n, "METALMOE_ABLATE: read");
     fclose(f);
     uint64_t hn; memcpy(&hn, buf, 8);
-    need(hn <= (uint64_t)n - 8, "QWEN4_ABLATE: header size");
+    need(hn <= (uint64_t)n - 8, "METALMOE_ABLATE: header size");
     char *h = strndup((const char *)buf + 8, hn);
     const uint8_t *d = buf + 8 + hn; uint64_t dn = n - 8 - hn, E = m->n_embd;
     static const char *wr[] = { "linear_attn.out_proj.weight", "self_attn.o_proj.weight", "mlp.experts.down_proj",
@@ -153,32 +153,32 @@ static void load_ablate(qwen4 *m) {
             uint64_t nb, ns; float s;
             const uint8_t *B = st_find(h, d, dn, il, wr[w], "B", &nb), *sp = st_find(h, d, dn, il, wr[w], "s", &ns);
             if (!B && !sp) continue;
-            need(B && sp && ns == 4 && nb % (4 * E) == 0 && nb / (4 * E) >= 1 && nb / (4 * E) <= 8, "QWEN4_ABLATE: B [E, k<=8], s [1]");
+            need(B && sp && ns == 4 && nb % (4 * E) == 0 && nb / (4 * E) >= 1 && nb / (4 * E) <= 8, "METALMOE_ABLATE: B [E, k<=8], s [1]");
             memcpy(&s, sp, 4);
             found += 2;
             if (!m->abl[il]) {
-                need(!m->abl_k || (uint64_t)m->abl_k == nb / (4 * E), "QWEN4_ABLATE: one rank k for every layer");
+                need(!m->abl_k || (uint64_t)m->abl_k == nb / (4 * E), "METALMOE_ABLATE: one rank k for every layer");
                 m->abl_k = nb / (4 * E); m->abl_s[il] = s;
                 m->abl[il] = falloc(nb / 4); memcpy(m->abl[il], B, nb);
             } else need(nb == 4 * E * m->abl_k && !memcmp(m->abl[il], B, nb) && s == m->abl_s[il],
-                        "QWEN4_ABLATE: the writers of a layer have different edits");
+                        "METALMOE_ABLATE: the writers of a layer have different edits");
         }
     // a layer with only some of its writers edited, or an edit of another tensor, is not this transform
     for (int il = 0; il < m->n_layer; il++) if (m->abl[il]) {
         int c = 0; uint64_t nb;
         for (int w = 0; w < 4; w++) c += st_find(h, d, dn, il, wr[w], "B", &nb) != NULL;
-        need(c == 3, "QWEN4_ABLATE: a layer must edit its attention output and both expert down projections");
+        need(c == 3, "METALMOE_ABLATE: a layer must edit its attention output and both expert down projections");
     }
-    need(found > 0 && found == total, "QWEN4_ABLATE: edits of tensors other than the residual writers");
+    need(found > 0 && found == total, "METALMOE_ABLATE: edits of tensors other than the residual writers");
     m->abl_key = 1469598103934665603ull;
     for (long i = 0; i < n; i++) m->abl_key = (m->abl_key ^ buf[i]) * 1099511628211ull;
-    fprintf(stderr, "QWEN4_ABLATE: %d tensors edited, rank %d\n", found / 2, m->abl_k);
+    fprintf(stderr, "METALMOE_ABLATE: %d tensors edited, rank %d\n", found / 2, m->abl_k);
     free(h); free(buf);
 }
-uint64_t qwen4_weights_key(const qwen4 *m) { return m->abl_key; }
+uint64_t metalmoe_weights_key(const metalmoe *m) { return m->abl_key; }
 
-qwen4 *qwen4_load(const char *path, int n_ctx) {
-    qwen4 *m = calloc(1, sizeof *m);
+metalmoe *metalmoe_load(const char *path, int n_ctx) {
+    metalmoe *m = calloc(1, sizeof *m);
     if (gguf_open(&m->shard[0], path)) { fprintf(stderr, "cannot open %s\n", path); return NULL; }
     m->n_shards = 1;
     const gkv *sc = gguf_find(&m->shard[0], "split.count");
@@ -281,7 +281,7 @@ qwen4 *qwen4_load(const char *path, int n_ctx) {
 
 // The nextn (MTP) layer of a separate GGUF becomes L[n_layer]: an attention layer plus its input projection and head mix.
 // token_embd / output stay the main model's (the MTP file carries copies).
-int qwen4_load_mtp(qwen4 *m, const char *path) {
+int metalmoe_load_mtp(metalmoe *m, const char *path) {
     if (m->n_shards == MAX_SHARDS || m->n_layer + 1 > MAX_LAYERS) return -1;
     gguf *f = &m->shard[m->n_shards];
     if (gguf_open(f, path)) { fprintf(stderr, "cannot open %s\n", path); return -1; }
@@ -314,11 +314,11 @@ int qwen4_load_mtp(qwen4 *m, const char *path) {
     return 0;
 }
 
-const tokenizer *qwen4_tok(const qwen4 *m) { return m->tok; }
-int qwen4_n_vocab(const qwen4 *m) { return m->n_vocab; }
-int qwen4_n_past(const qwen4 *m) { return m->n_past; }
+const tokenizer *metalmoe_tok(const metalmoe *m) { return m->tok; }
+int metalmoe_n_vocab(const metalmoe *m) { return m->n_vocab; }
+int metalmoe_n_past(const metalmoe *m) { return m->n_past; }
 
-void qwen4_reset(qwen4 *m) {
+void metalmoe_reset(metalmoe *m) {
     int conv_ch = m->ssm_d_state * m->ssm_n_group * 2 + m->ssm_d_state * m->ssm_dt_rank;
     for (int il = 0; il < m->n_layer; il++) if (m->L[il].recurrent) {
         memset(m->conv_state[il], 0, sizeof(float) * (m->ssm_conv_k - 1) * conv_ch);
@@ -355,7 +355,7 @@ static void rope(float *x, int pos, int n_rot, float base) {
 
 // ---------------------------------------------------------------- hyper-connections
 // x: [hc][n_embd] residual streams. out: mixed [n_embd]. inject: [hc] or NULL.
-static void hc_mix(qwen4 *m, const float *x, const W *wn, const W *wdown_inject, const W *wup, float *out, float *inject) {
+static void hc_mix(metalmoe *m, const float *x, const W *wn, const W *wdown_inject, const W *wup, float *out, float *inject) {
     int E = m->n_embd, H = m->hc, HD = H * E, LR = m->hc_lr;
     float *g = falloc(HD), *xn = falloc(HD), *lo = falloc(wdown_inject->ne1), *gate = falloc(HD);
     wvec(wn, g, HD);
@@ -373,7 +373,7 @@ static void hc_mix(qwen4 *m, const float *x, const W *wn, const W *wdown_inject,
     free(g); free(xn); free(lo); free(gate);
 }
 
-static void hc_combine(qwen4 *m, float *res, const float *blk, const float *inject) {
+static void hc_combine(metalmoe *m, float *res, const float *blk, const float *inject) {
     int E = m->n_embd;
     for (int s = 0; s < m->hc; s++) {
         float w = 2.0f * sigm(inject[s]);
@@ -382,7 +382,7 @@ static void hc_combine(qwen4 *m, float *res, const float *blk, const float *inje
 }
 
 // ---------------------------------------------------------------- PLE n-gram embedding
-void ple_rows(const qwen4 *m, int pos, uint64_t *rows) {
+void ple_rows(const metalmoe *m, int pos, uint64_t *rows) {
     int64_t ctx[8];
     int cut = 0;
     ctx[0] = m->tokens[pos];
@@ -401,18 +401,18 @@ void ple_rows(const qwen4 *m, int pos, uint64_t *rows) {
     }
 }
 
-void ple_head(const qwen4 *m, uint64_t row, float *out) {
+void ple_head(const metalmoe *m, uint64_t row, float *out) {
     int D = m->ple_head_dim;
     dequant_row(m->ple_table.type, (const uint8_t *)m->ple_table.d + row * row_bytes(m->ple_table.type, D), out, D);
 }
 
-void ple_gather(qwen4 *m, int pos, float *emb) {
+void ple_gather(metalmoe *m, int pos, float *emb) {
     uint64_t rows[32];
     ple_rows(m, pos, rows);
     for (int h = 0; h < m->ple_n_heads; h++) ple_head(m, rows[h], emb + h * m->ple_head_dim);
 }
 
-static void ple(qwen4 *m, layer *l, float *res) {
+static void ple(metalmoe *m, layer *l, float *res) {
     int E = m->n_embd, H = m->hc, HD = H * E, D = m->ple_head_dim, NH = m->ple_n_heads;
     float *emb = falloc(NH * D);
     ple_gather(m, m->n_past, emb);
@@ -444,7 +444,7 @@ static void ple(qwen4 *m, layer *l, float *res) {
 }
 
 // ---------------------------------------------------------------- token mixers
-static void linear_attn(qwen4 *m, int il, const float *x, float *out) {
+static void linear_attn(metalmoe *m, int il, const float *x, float *out) {
     layer *l = &m->L[il];
     int Dk = m->ssm_d_state, HK = m->ssm_n_group, HV = m->ssm_dt_rank;
     int key_dim = Dk * HK, val_dim = Dk * HV, conv_ch = 2 * key_dim + val_dim, K = m->ssm_conv_k;
@@ -500,7 +500,7 @@ static int cmp_desc(const void *a, const void *b) { uint64_t x = *(const uint64_
 // QSA indexer, as the GPU: cache the raw key; when a pool completes, its key is the mean of the raw keys, RMS-normed,
 // roped at its first cell. A token that sees more than top_pools complete pools scores them by sum_h relu(q_h . key_j) / sqrt(D)
 // and attends the top ones (ties: first in pool order) plus its incomplete tail. Returns 1 with the bitmap in sel, else dense.
-static int indexer(qwen4 *m, int il, const float *x, uint32_t **sel) {
+static int indexer(metalmoe *m, int il, const float *x, uint32_t **sel) {
     layer *l = &m->L[il];
     int D = m->idx_dim, NH = m->idx_n_head, kp = l->compress, pos = m->n_past, top = m->idx_top_k / kp, nv = (pos + 1) / kp;
     float w[256], *kr = m->ikr[il];
@@ -530,7 +530,7 @@ static int indexer(qwen4 *m, int il, const float *x, uint32_t **sel) {
 }
 
 // causal attention over the keys the QSA indexer keeps (all of them while the token sees <= top_pools pools)
-static void full_attn(qwen4 *m, int il, const float *x, float *out) {
+static void full_attn(metalmoe *m, int il, const float *x, float *out) {
     layer *l = &m->L[il];
     int D = m->head_dim, NH = m->n_head, NKV = m->n_head_kv, pos = m->n_past, kvd = NKV * D;
     float *qf = falloc(l->wq.ne1), *kc = m->kcache[il] + (size_t)pos * kvd, *vc = m->vcache[il] + (size_t)pos * kvd;
@@ -583,7 +583,7 @@ static void ffn_swiglu(const W *g, const W *u, const W *d, int64_t eoff_g, int64
     free(a); free(b);
 }
 
-static void moe(qwen4 *m, int il, const float *x, float *out) {
+static void moe(metalmoe *m, int il, const float *x, float *out) {
     layer *l = &m->L[il];
     int E = m->n_embd, NE = m->n_expert, K = m->n_expert_used, FF = m->n_ff_exp;
     float *lg = falloc(NE), mx = -INFINITY, sum = 0;
@@ -620,8 +620,8 @@ static void moe(qwen4 *m, int il, const float *x, float *out) {
     free(lg); free(eo);
 }
 
-// QWEN4_ABLATE: y -= s B (Bᵀ y)
-static void ablate(const qwen4 *m, int il, float *y) {
+// METALMOE_ABLATE: y -= s B (Bᵀ y)
+static void ablate(const metalmoe *m, int il, float *y) {
     const float *B = m->abl[il]; int E = m->n_embd, k = m->abl_k;
     if (!B) return;
     float c[8] = {0};
@@ -630,7 +630,7 @@ static void ablate(const qwen4 *m, int il, float *y) {
 }
 
 // ---------------------------------------------------------------- forward
-float *qwen4_step(qwen4 *m, int32_t token) {
+float *metalmoe_step(metalmoe *m, int32_t token) {
     if (m->n_past >= m->n_ctx || token < 0 || token >= m->n_vocab) return NULL;
     int E = m->n_embd, H = m->hc;
     m->tokens[m->n_past] = token;
@@ -659,9 +659,9 @@ float *qwen4_step(qwen4 *m, int32_t token) {
 }
 
 // test hook: the CPU and GPU paths keep separate state but share the token history and n_past
-void qwen4_set_n_past(qwen4 *m, int n) { m->n_past = n; }
+void metalmoe_set_n_past(metalmoe *m, int n) { m->n_past = n; }
 
-float qwen4_router_margin(const qwen4 *m, int pos, uint32_t *route) {
+float metalmoe_router_margin(const metalmoe *m, int pos, uint32_t *route) {
     int in = pos >= 0 && pos < m->n_ctx;
     if (route) *route = in ? m->route[pos] : 0;
     return in ? m->rmargin[pos] : INFINITY;
@@ -669,7 +669,7 @@ float qwen4_router_margin(const qwen4 *m, int pos, uint32_t *route) {
 
 static int desc(const void *a, const void *b) { float x = *(const float *)a, y = *(const float *)b; return (x < y) - (x > y); }
 
-int32_t qwen4_sample(const float *x, int n, float temp, float min_p, int top_k, float top_p, uint64_t seed, int pos) {
+int32_t metalmoe_sample(const float *x, int n, float temp, float min_p, int top_k, float top_p, uint64_t seed, int pos) {
     float it = temp > 0 ? 1.0f / temp : 0, bv = -INFINITY, lo = -INFINITY; int b = 0;
     if (it > 0 && min_p > 0) {   // as argmax_row: the largest logit, then the cut
         float mx = -INFINITY;

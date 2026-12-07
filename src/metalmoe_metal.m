@@ -1,5 +1,5 @@
 // Metal forward pass for Qwen4-35B-A3B. Host side only: the math lives in src/kernels/*.metal.
-// qwen4_eval_gpu evaluates tokens in blocks of up to T_MAX (prefill) or one at a time (decode, T = 1).
+// metalmoe_eval_gpu evaluates tokens in blocks of up to T_MAX (prefill) or one at a time (decode, T = 1).
 // One block = one command buffer: per layer PLE, hyper-connection mix, DeltaNet or attention, MoE.
 #include "metal_gpu.h"
 #include "quant.h"
@@ -13,7 +13,7 @@ int att_split_keys = 32, att_split_max = 64;   // tests/split_bench.c: 32-128 ke
 // ---------------------------------------------------------------- encoding helpers
 // One block being encoded. stage() may swap cb and e (profiling), so encoders always go through the pass.
 typedef struct {
-    qwen4 *m; gpu *g;
+    metalmoe *m; gpu *g;
     id<MTLCommandBuffer> cb; id<MTLComputeCommandEncoder> e;
     int T, pos0;   // tokens in the block, position of the first
     int indep;     // set by concurrent(): the next dispatch skips its barrier
@@ -40,18 +40,18 @@ static void run3(pass *b, kpipe p, NSUInteger gx, NSUInteger gy, NSUInteger gz, 
 static void run(pass *b, kpipe p, NSUInteger groups, NSUInteger threads) { run3(b, p, groups, 1, 1, threads); }
 static void grid(pass *b, kpipe p, NSUInteger n) { run(b, p, (n + 255) / 256, 256); }   // one thread per element
 
-// ---------------------------------------------------------------- profiling (QWEN4_PROF=1)
+// ---------------------------------------------------------------- profiling (METALMOE_PROF=1)
 // Splits the command buffer at each stage boundary and sums GPU time per label; off by default (one buffer per block).
 #define NPROF 16
 static const char *prof_name[NPROF]; static double prof_t[NPROF], gpu_busy; static int prof_on = -1, n_blocks;
 static void stage(pass *b, int id, const char *name) {
-    if (prof_on < 0) prof_on = getenv("QWEN4_PROF") != NULL;
+    if (prof_on < 0) prof_on = getenv("METALMOE_PROF") != NULL;
     if (!prof_on) return;
     [b->e endEncoding]; [b->cb commit]; [b->cb waitUntilCompleted];
     prof_name[id] = name; prof_t[id] += b->cb.GPUEndTime - b->cb.GPUStartTime;
     b->cb = [b->g->cq commandBuffer]; b->e = new_encoder(b->cb);
 }
-void qwen4_gpu_prof_dump(void) {
+void metalmoe_gpu_prof_dump(void) {
     double tot = 0; for (int i = 0; i < NPROF; i++) tot += prof_t[i];
     for (int i = 0; i < NPROF; i++) if (prof_name[i]) fprintf(stderr, "  %-14s %8.1f ms %5.1f%%\n", prof_name[i], prof_t[i] * 1e3, 100 * prof_t[i] / tot);
     if (n_blocks) fprintf(stderr, "  GPU busy %.2f ms per block over %d blocks\n", gpu_busy * 1e3 / n_blocks, n_blocks);
@@ -136,7 +136,7 @@ static void matmul_f32(pass *b, const W *w, uint32_t x, uint32_t y, int T, uint3
 // sw: the shadow copy of this matrix: the experts with a slot run from the pool, the others from sw (two dispatches).
 static void exp_run(pass *b, id<MTLBuffer> buf, int wt, uint64_t off, uint64_t es, uint64_t rb, uint32_t n_in, uint32_t x,
                     uint32_t y, uint32_t xs, uint32_t x_div, uint32_t n_out, uint32_t tbl, uint32_t shadow) {
-    gpu *g = b->g; qwen4 *m = b->m; int T = b->T, K = m->n_expert_used;
+    gpu *g = b->g; metalmoe *m = b->m; int T = b->T, K = m->n_expert_used;
     bind(b, 0, buf); bind(b, 1, g->act); bind(b, 2, g->I);
     if (T <= MV_MAX_T) {   // one slot per entry: x_div == K, the K slots of a token read its row; x_div == 1, own row
         MV p = { .n_in = n_in, .n_out = n_out, .w_off = off, .e_stride = es, .x_off = x, .x_stride = xs,
@@ -172,7 +172,7 @@ static void matmul_exp(pass *b, const W *w, uint32_t x, uint32_t y, uint32_t xs,
 
 // ---------------------------------------------------------------- hyper-connections
 static HC hc_params(pass *b) {
-    gpu *g = b->g; qwen4 *m = b->m;
+    gpu *g = b->g; metalmoe *m = b->m;
     return (HC){ .E = m->n_embd, .H = m->hc, .LR = m->hc_lr, .T = b->T, .xn_off = g->xn, .lo_off = g->lo, .gate_off = g->gate,
                  .inj_off = g->inj, .out_off = g->cur, .res_off = g->res, .blk_off = g->blk, .eps = m->eps };
 }
@@ -198,9 +198,9 @@ static void hc_combine(pass *b) {
     grid(b, b->g->hc_combine, b->T * h.E * h.H);
 }
 
-// QWEN4_ABLATE: blk[t] -= s B (Bᵀ blk[t]) after the layer's attention and MoE blocks
+// METALMOE_ABLATE: blk[t] -= s B (Bᵀ blk[t]) after the layer's attention and MoE blocks
 static void ablate(pass *b, int il) {
-    gpu *g = b->g; qwen4 *m = b->m;
+    gpu *g = b->g; metalmoe *m = b->m;
     if (!m->abl[il]) return;
     HC h = hc_params(b); h.abl_off = g->so[il].abl; h.abl_k = m->abl_k; h.abl_s = m->abl_s[il];
     bind(b, 0, g->act); bind(b, 1, g->S); ARGS(b, 2, h);
@@ -210,7 +210,7 @@ static void ablate(pass *b, int il) {
 // ---------------------------------------------------------------- layer parts
 // per-layer embeddings: project the block's PLE rows, gate them against each residual stream, dilated conv into res
 static void encode_ple(pass *b, int il) {
-    gpu *g = b->g; qwen4 *m = b->m; const layer *l = &m->L[il]; const soffs *so = &g->so[il]; int T = b->T;
+    gpu *g = b->g; metalmoe *m = b->m; const layer *l = &m->L[il]; const soffs *so = &g->so[il]; int T = b->T;
     matmul(b, &l->ple_key, g->emb, g->pkey, T, 0, 0, 0);
     matmul(b, &l->ple_value, g->emb, g->pval, T, 0, 0, 0);
     PLE p = { .E = m->n_embd, .H = m->hc, .K = m->ple_conv_k, .dil = m->ple_ngram, .hist = (m->ple_conv_k - 1) * m->ple_ngram,
@@ -226,7 +226,7 @@ static void encode_ple(pass *b, int il) {
 // Gated DeltaNet: cur -> blk. Projections, causal conv, l2 norm of q/k, delta rule (chunked on the tensor units for
 // prefill, token by token otherwise) with the gated RMS norm, output projection.
 static void encode_deltanet(pass *b, int il) {
-    gpu *g = b->g; qwen4 *m = b->m; const layer *l = &m->L[il]; const soffs *so = &g->so[il]; int T = b->T;
+    gpu *g = b->g; metalmoe *m = b->m; const layer *l = &m->L[il]; const soffs *so = &g->so[il]; int T = b->T;
     uint32_t Dk = m->ssm_d_state, HK = m->ssm_n_group, HV = m->ssm_dt_rank, C = 2 * HK * Dk + HV * Dk;
     matmul(b, &l->qkvz, g->cur, g->qkvz, T, 0, 0, 0);
     concurrent(b);
@@ -256,7 +256,7 @@ static void encode_deltanet(pass *b, int il) {
 // QSA indexer: cache the block's raw and pooled keys; once a token sees more than top_pools pools, select its pools.
 // Fills the QSA fields of the attention params.
 static void encode_indexer(pass *b, int il, ATT *att) {
-    gpu *g = b->g; qwen4 *m = b->m; const layer *l = &m->L[il]; const soffs *so = &g->so[il]; int T = b->T;
+    gpu *g = b->g; metalmoe *m = b->m; const layer *l = &m->L[il]; const soffs *so = &g->so[il]; int T = b->T;
     uint32_t kp = l->compress, top = m->idx_top_k / kp, NH = m->idx_n_head, D = m->idx_dim;
     uint32_t j_lo = (uint32_t)b->pos0 / kp, j_hi = (uint32_t)(b->pos0 + T) / kp;   // pools completed by this block
     // selection is discrete, like the router: f32 activations
@@ -280,7 +280,7 @@ static void encode_indexer(pass *b, int il, ATT *att) {
 
 // Full attention: cur -> blk. Projections, q/k norm + rope (K/V into the cache), indexer, attention, output projection.
 static void encode_attention(pass *b, int il) {
-    gpu *g = b->g; qwen4 *m = b->m; const layer *l = &m->L[il]; const soffs *so = &g->so[il]; int T = b->T;
+    gpu *g = b->g; metalmoe *m = b->m; const layer *l = &m->L[il]; const soffs *so = &g->so[il]; int T = b->T;
     matmul(b, &l->wq, g->cur, g->qf, T, 0, 0, 0);
     concurrent(b);
     matmul(b, &l->wk, g->cur, g->kraw, T, 0, 0, 0);
@@ -300,8 +300,8 @@ static void encode_attention(pass *b, int il) {
     if (g->tensor_mm && T > MV_MAX_T && m->head_dim == 256 && G <= 32) {   // fa: 32 rows = 32/G tokens x G heads
         int QT = 32 / G;
         // gathering only the selected pools pays once the masked dense walk covers > 4x the budget (measured: slower at 6k, faster at 12k)
-        // QWEN4_FA_DENSE: always the masked dense walk (tests/sparse_cmp compares the two)
-        bool sparse = p.use_sel && (uint32_t)(b->pos0 + T) / p.kpool > 4 * p.top_pools && !getenv("QWEN4_FA_DENSE");
+        // METALMOE_FA_DENSE: always the masked dense walk (tests/sparse_cmp compares the two)
+        bool sparse = p.use_sel && (uint32_t)(b->pos0 + T) / p.kpool > 4 * p.top_pools && !getenv("METALMOE_FA_DENSE");
         bind_at(b, 4, g->act, (size_t)g->qh * 4);
         kpipe fa = g->kv_q8 ? (sparse ? g->fa_sparse_q8 : g->fa_q8) : (sparse ? g->fa_sparse : g->fa);
         run(b, fa, (NSUInteger)((T + QT - 1) / QT) * m->n_head_kv, 128);
@@ -324,7 +324,7 @@ static void encode_attention(pass *b, int il) {
 
 // MoE: cur -> blk. Router top-K, routed experts (SwiGLU), shared expert with its sigmoid gate, weighted sum.
 static void encode_moe(pass *b, int il) {
-    gpu *g = b->g; qwen4 *m = b->m; const layer *l = &m->L[il]; int T = b->T;
+    gpu *g = b->g; metalmoe *m = b->m; const layer *l = &m->L[il]; int T = b->T;
     uint32_t E = m->n_embd, K = m->n_expert_used, FF = m->n_ff_exp, NE = m->n_expert;
     // decode: four levels of independent matvecs instead of twelve serial dispatches; the shared expert hides under
     // the router and the routed experts
@@ -377,7 +377,7 @@ static void encode_moe(pass *b, int il) {
 // L[n_layer] (attention with its own caches, MoE), the hc_head mix and the shared output head: logits of the last entry
 // into mtp_logits. Uses the block scratch, so the target block's own head must be encoded before it.
 static void encode_mtp(pass *b, uint32_t h_off, int n, int pos0, uint32_t tok_off) {
-    gpu *g = b->g; qwen4 *m = b->m; int il = m->n_layer, T0 = b->T, P0 = b->pos0; const layer *l = &m->L[il];
+    gpu *g = b->g; metalmoe *m = b->m; int il = m->n_layer, T0 = b->T, P0 = b->pos0; const layer *l = &m->L[il];
     uint32_t E = m->n_embd, H = m->hc, res = g->res;
     b->T = n; b->pos0 = pos0; b->ckpt = 0;
     g->res = g->mres;   // the layer's own streams: the target's rows stay in res for later entries
@@ -408,7 +408,7 @@ static void encode_mtp(pass *b, uint32_t h_off, int n, int pos0, uint32_t tok_of
 
 // ---------------------------------------------------------------- one block of T tokens
 // ---------------------------------------------------------------- images
-int qwen4_add_image(qwen4 *m, float *embd, int nx, int ny) {
+int metalmoe_add_image(metalmoe *m, float *embd, int nx, int ny) {
     if (m->img_pad < 0 || nx < 1 || ny < 1) { free(embd); return -1; }
     struct qimage *a = realloc(m->img, (m->n_img + 1) * sizeof *a);
     if (!a) { free(embd); return -1; }
@@ -416,14 +416,14 @@ int qwen4_add_image(qwen4 *m, float *embd, int nx, int ny) {
     m->img[m->n_img++] = (struct qimage){ .embd = embd, .n = nx * ny, .nx = nx, .pos = -1 };
     return 0;
 }
-void qwen4_clear_images(qwen4 *m) {
+void metalmoe_clear_images(metalmoe *m) {
     int k = 0;
     for (int i = 0; i < m->n_img; i++)
         if (m->img[i].pos < 0) free(m->img[i].embd); else m->img[k++] = m->img[i];
     m->n_img = k;
 }
 // images evaluated at cells >= n: the caller is about to overwrite them
-static void drop_images(qwen4 *m, int n) {
+static void drop_images(metalmoe *m, int n) {
     int k = 0;
     for (int i = 0; i < m->n_img; i++)
         if (m->img[i].pos >= n) free(m->img[i].embd); else m->img[k++] = m->img[i];
@@ -431,7 +431,7 @@ static void drop_images(qwen4 *m, int n) {
 }
 // The image whose embedding cell p (token tok) takes: the one evaluated there before (a replay), else at the start of
 // a run of image_pad the next image not evaluated yet. NULL: a text cell.
-static struct qimage *image_at(qwen4 *m, int p, int32_t tok, int start, uint32_t t) {
+static struct qimage *image_at(metalmoe *m, int p, int32_t tok, int start, uint32_t t) {
     if (tok != m->img_pad) return NULL;
     for (int i = 0; i < m->n_img; i++) if (m->img[i].pos >= 0 && p >= m->img[i].pos && p < m->img[i].pos + m->img[i].n) return &m->img[i];
     if (!start) return NULL;
@@ -442,7 +442,7 @@ static struct qimage *image_at(qwen4 *m, int p, int32_t tok, int start, uint32_t
 // CPU side of a block starting at m->n_past: embedding rows and PLE gathers into stg[slot] (they only need token ids),
 // M-RoPE positions into mpos. Image cells take their image's rows and (t, t + y, t + x); a text cell continues one past
 // the largest component of the cell before it.
-static void gather_block(qwen4 *m, const int32_t *toks, int T, int slot) {
+static void gather_block(metalmoe *m, const int32_t *toks, int T, int slot) {
     gpu *g = m->gpu;
     const float **src = malloc((size_t)T * sizeof *src);
     uint32_t *mp = g->mpos.contents;
@@ -480,13 +480,13 @@ static void gather_block(qwen4 *m, const int32_t *toks, int T, int slot) {
     });
     free(rows); free(src);
     struct timespec t1_; clock_gettime(CLOCK_MONOTONIC, &t1_);
-    if (getenv("QWEN4_PROF")) fprintf(stderr, "gather T=%d: %.1f ms\n", T, (t1_.tv_sec - t0_.tv_sec) * 1e3 + (t1_.tv_nsec - t0_.tv_nsec) * 1e-6);
+    if (getenv("METALMOE_PROF")) fprintf(stderr, "gather T=%d: %.1f ms\n", T, (t1_.tv_sec - t0_.tv_sec) * 1e3 + (t1_.tv_nsec - t0_.tv_nsec) * 1e-6);
 }
 
 // Encodes the block into b (T, pos0, ckpt set by the caller) up to its logits, leaving the encoder open.
 // pend: first the MTP entry still pending for the previous block's last position, with token I[i_tok + 2 T_MAX]
 // (before the block overwrites the residual rows it reads), so plain decode keeps the MTP cache complete.
-static id<MTLCommandBuffer> encode_block_open(qwen4 *m, pass *bp, int slot, int n_logits, int pend) {
+static id<MTLCommandBuffer> encode_block_open(metalmoe *m, pass *bp, int slot, int n_logits, int pend) {
     gpu *g = m->gpu; pass b = *bp; int T = b.T;
     for (int t = 0; t < T; t++) {   // router record: margin +inf (min over the layers), empty route signature
         uint32_t *r = (uint32_t *)g->rmg.contents + 2 * (b.pos0 + t); r[0] = 0x7f800000; r[1] = 0;
@@ -530,7 +530,7 @@ static id<MTLCommandBuffer> encode_block_open(qwen4 *m, pass *bp, int slot, int 
 // GPU side: encode and commit the block gathered in stg[slot]; advances n_past. The caller waits on the returned buffer.
 // ckpt: see pass. n_logits: logits of the last n_logits tokens (<= MV_MAX_T), rows of logits.
 // n_mtp: then the MTP layer over entries 0..n_mtp-1 of the block, tokens I[i_tok + slot * T_MAX ..] (set by the caller).
-static id<MTLCommandBuffer> encode_block(qwen4 *m, int T, int slot, int ckpt, int n_logits, int n_mtp, int pend) {
+static id<MTLCommandBuffer> encode_block(metalmoe *m, int T, int slot, int ckpt, int n_logits, int n_mtp, int pend) {
     gpu *g = m->gpu;
     pass b = { .m = m, .g = g, .T = T, .pos0 = m->n_past, .ckpt = ckpt };
     encode_block_open(m, &b, slot, n_logits, pend);
@@ -543,7 +543,7 @@ static id<MTLCommandBuffer> encode_block(qwen4 *m, int T, int slot, int ckpt, in
 
 static int gpu_failed, fail_next;
 static gpu *cur_gpu;   // for finish(): the engine whose expert-cache handshakes to drop after a failure   // fail_next: test hook, the next finished command buffer counts as failed
-void qwen4_gpu_fail_next(void) { fail_next = 1; }
+void metalmoe_gpu_fail_next(void) { fail_next = 1; }
 static int finish(id<MTLCommandBuffer> cb) {
     [cb waitUntilCompleted];
     gpu_busy += cb.GPUEndTime - cb.GPUStartTime; n_blocks++;   // the whole block only when not profiling
@@ -555,14 +555,14 @@ static int finish(id<MTLCommandBuffer> cb) {
     return -1;
 }
 
-static void mtp_tokens(qwen4 *m, const int32_t *toks, int n, int slot) {
+static void mtp_tokens(metalmoe *m, const int32_t *toks, int n, int slot) {
     gpu *g = m->gpu;
     if (m->has_mtp && n > 0) memcpy((int32_t *)g->I.contents + g->i_tok + slot * T_MAX, toks, n * sizeof *toks);
 }
 
 // Evaluate n tokens in blocks of T_MAX; returns the logits after the last one.
 // Block i+1 is gathered on the CPU while the GPU runs block i; slot i % 2 is reused only after block i - 1 completed.
-static float *eval_once(qwen4 *m, const int32_t *toks, int n) {
+static float *eval_once(metalmoe *m, const int32_t *toks, int n) {
     if (n <= 0 || m->n_past + n > m->n_ctx) return NULL;
     for (int i = 0; i < n; i++) if (toks[i] < 0 || toks[i] >= m->n_vocab) return NULL;   // they index token_embd
     gpu *g = m->gpu;
@@ -594,26 +594,26 @@ static float *eval_once(qwen4 *m, const int32_t *toks, int n) {
 // A failed command buffer leaves the state half-updated (positions advanced, recurrent states partly written).
 // Rebuild it from the token history: reset, then prefill positions 0 .. p0. 0 on success; else the state is empty.
 // Image cells replay from their image: one restored from a snapshot has none here, and the state is dropped instead.
-static int recover(qwen4 *m, int p0) {
+static int recover(metalmoe *m, int p0) {
     for (int p = 0; p < p0; p++) {
         if (m->tokens[p] != m->img_pad) continue;
         int i = 0;
         while (i < m->n_img && !(m->img[i].pos >= 0 && p >= m->img[i].pos && p < m->img[i].pos + m->img[i].n)) i++;
-        if (i == m->n_img) { fprintf(stderr, "GPU recovery: image cells without their image, state dropped\n"); qwen4_gpu_reset(m); return -1; }
+        if (i == m->n_img) { fprintf(stderr, "GPU recovery: image cells without their image, state dropped\n"); metalmoe_gpu_reset(m); return -1; }
     }
     fprintf(stderr, "GPU recovery: replaying %d positions\n", p0);
     int32_t *hist = malloc((p0 + 1) * sizeof *hist);
-    if (!hist) { qwen4_gpu_reset(m); return -1; }
+    if (!hist) { metalmoe_gpu_reset(m); return -1; }
     memcpy(hist, m->tokens, p0 * sizeof *hist);
-    qwen4_gpu_reset(m);
+    metalmoe_gpu_reset(m);
     int ok = p0 == 0 || eval_once(m, hist, p0) != NULL;
     free(hist);
-    if (!ok) qwen4_gpu_reset(m);
+    if (!ok) metalmoe_gpu_reset(m);
     return ok ? 0 : -1;
 }
 
 // One retry after a recovery; a second failure returns NULL with the state back at the caller's position.
-float *qwen4_eval_gpu(qwen4 *m, const int32_t *toks, int n) {
+float *metalmoe_eval_gpu(metalmoe *m, const int32_t *toks, int n) {
     int p0 = m->n_past;
     drop_images(m, p0);
     cur_gpu = m->gpu;
@@ -625,16 +625,16 @@ float *qwen4_eval_gpu(qwen4 *m, const int32_t *toks, int n) {
     return NULL;
 }
 
-float *qwen4_step_gpu(qwen4 *m, int32_t token) { return qwen4_eval_gpu(m, &token, 1); }
+float *metalmoe_step_gpu(metalmoe *m, int32_t token) { return metalmoe_eval_gpu(m, &token, 1); }
 
-void qwen4_set_sampling(qwen4 *m, float temp, float min_p, int top_k, float top_p, uint64_t seed) {
+void metalmoe_set_sampling(metalmoe *m, float temp, float min_p, int top_k, float top_p, uint64_t seed) {
     gpu *g = m->gpu;
     if (g) g->temp = temp, g->min_p = min_p, g->top_k = top_k, g->top_p = top_p, g->seed = seed;
 }
 
 // MTP over the last n positions of the previous block (its residual rows are still in res): entry i takes token next[i].
 // Returns the logits of the last entry (its draft for the position after it).
-float *qwen4_mtp_eval(qwen4 *m, const int32_t *next, int n) {
+float *metalmoe_mtp_eval(metalmoe *m, const int32_t *next, int n) {
     gpu *g = m->gpu;
     if (!m->has_mtp || n < 1 || n > g->last_T) return NULL;
     for (int i = 0; i < n; i++) if (next[i] < 0 || next[i] >= m->n_vocab) return NULL;
@@ -648,7 +648,7 @@ float *qwen4_mtp_eval(qwen4 *m, const int32_t *next, int n) {
     return (float *)g->act.contents + g->mtp_logits;
 }
 
-// the token at position pos: greedy, or sampled as qwen4_sample does (qwen4_set_sampling)
+// the token at position pos: greedy, or sampled as metalmoe_sample does (metalmoe_set_sampling)
 static void argmax_gpu(pass *b, uint32_t x_off, uint32_t out_off, int pos) {
     gpu *g = b->g;
     AMX p = { .x_off = x_off, .n = (uint32_t)b->m->n_vocab, .out_off = out_off, .inv_temp = g->temp > 0 ? 1.0f / g->temp : 0,
@@ -660,7 +660,7 @@ static void argmax_gpu(pass *b, uint32_t x_off, uint32_t out_off, int pos) {
 }
 
 // the recurrent states back to the checkpoint the last verify block saved after its first token
-static void restore_ckpt(qwen4 *m, id<MTLCommandBuffer> cb) {
+static void restore_ckpt(metalmoe *m, id<MTLCommandBuffer> cb) {
     gpu *g = m->gpu;
     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
     for (int il = 0; il < m->n_layer; il++) if (m->L[il].recurrent) {
@@ -674,12 +674,12 @@ static void restore_ckpt(qwen4 *m, id<MTLCommandBuffer> cb) {
 // n-gram drafts: what followed the latest earlier occurrence of the last NGRAM_N tokens (tok last), up to kmax tokens,
 // ending at an end token. Text the model copies (code, files, earlier turns) is predicted many tokens ahead.
 enum { NGRAM_N = 3 };
-static int ngram_draft(qwen4 *m, int32_t tok, int32_t *d, int kmax) {
+static int ngram_draft(metalmoe *m, int32_t tok, int32_t *d, int kmax) {
     const int32_t *h = m->tokens; int n = m->n_past;
     for (int j = n - NGRAM_N; j >= 0; j--) {   // h[j ..] == h[n - N + 1 ..], tok
         if (h[j + NGRAM_N - 1] != tok || memcmp(h + j, h + n - NGRAM_N + 1, (NGRAM_N - 1) * sizeof *h)) continue;
         int k = 0;
-        while (k < kmax && j + NGRAM_N + k < n && !(k && tok_is_eog(qwen4_tok(m), d[k - 1]))) d[k] = h[j + NGRAM_N + k], k++;
+        while (k < kmax && j + NGRAM_N + k < n && !(k && tok_is_eog(metalmoe_tok(m), d[k - 1]))) d[k] = h[j + NGRAM_N + k], k++;
         if (k >= 2) return k;   // one draft: the MTP's does as well
     }
     return 0;
@@ -689,7 +689,7 @@ static int ngram_draft(qwen4 *m, int32_t tok, int32_t *d, int kmax) {
 // the MTP entries of rows 0..k-1 with the drafts. Keeps the drafts up to the first pick that differs, then that pick:
 // the same samples as plain decoding, as in spec_once. A partial acceptance rolls back to the checkpoint after tok and
 // replays the kept drafts. The MTP entry of the last kept row stays pending (spec_once or the next eval runs it).
-static int ngram_once(qwen4 *m, int32_t tok, const int32_t *d, int k, int32_t *out) {
+static int ngram_once(metalmoe *m, int32_t tok, const int32_t *d, int k, int32_t *out) {
     gpu *g = m->gpu; int V = m->n_vocab, T = k + 1;
     uint32_t so = g->i_tok + T_MAX;
     int32_t *sp = (int32_t *)g->I.contents + so, blk[MV_MAX_T] = { tok };
@@ -725,21 +725,21 @@ static int ngram_once(qwen4 *m, int32_t tok, const int32_t *d, int k, int32_t *o
 // Speculative step: verify [tok, draft] in one block, keep the draft if the target's pick agrees. With sampling the
 // picks are Gumbel-max samples keyed by position, the draft uses the same noise: the emitted token is always the
 // target's sample, so a draft d is kept with probability p(d) and a rejection yields p without d, as in
-// speculative sampling, and the tokens equal plain decoding with qwen4_sample and the same seed.
+// speculative sampling, and the tokens equal plain decoding with metalmoe_sample and the same seed.
 // One command buffer when the draft holds: the verify block, its greedy picks on the GPU, then the MTP entries
 // (row 0, draft) and (row 1, pick 1) assuming acceptance, and the next draft. A rejection rolls the recurrent state
 // back to the checkpoint after tok and reruns the MTP on (row 0, pick 0). Spec slots s = I + i_tok + T_MAX:
 // s[0] the draft, s[1] pick of row 1, s[2] pick of row 0, s[3] the next draft (the MTP reads its tokens from s[0..]).
-static int spec_once(qwen4 *m, int32_t tok, int32_t *out) {
+static int spec_once(metalmoe *m, int32_t tok, int32_t *out) {
     gpu *g = m->gpu; int V = m->n_vocab;
     if (!m->has_mtp || m->n_past + 2 > m->n_ctx || tok < 0 || tok >= m->n_vocab) return -1;
     int32_t d[MV_MAX_T - 1];
-    int k = m->n_past + MV_MAX_T <= m->n_ctx && !getenv("QWEN4_NO_NGRAM") ? ngram_draft(m, tok, d, MV_MAX_T - 1) : 0;
+    int k = m->n_past + MV_MAX_T <= m->n_ctx && !getenv("METALMOE_NO_NGRAM") ? ngram_draft(m, tok, d, MV_MAX_T - 1) : 0;
     if (k) return ngram_once(m, tok, d, k, out);
     if (g->mtp_pending) {   // the entry of the last evaluated position, with tok
-        float *lg = qwen4_mtp_eval(m, &tok, 1);
+        float *lg = metalmoe_mtp_eval(m, &tok, 1);
         if (!lg) return -1;
-        g->draft = qwen4_sample(lg, V, g->temp, g->min_p, g->top_k, g->top_p, g->seed, m->n_past + 1);
+        g->draft = metalmoe_sample(lg, V, g->temp, g->min_p, g->top_k, g->top_p, g->seed, m->n_past + 1);
     }
     uint32_t so = g->i_tok + T_MAX;
     int32_t *sp = (int32_t *)g->I.contents + so, blk[2] = { tok, g->draft };
@@ -771,8 +771,8 @@ static int spec_once(qwen4 *m, int32_t tok, int32_t *out) {
     return n;
 }
 
-// As qwen4_eval_gpu: after a GPU failure, rebuild the state up to tok's position and retry once.
-int qwen4_spec_next(qwen4 *m, int32_t tok, int32_t out[QWEN4_SPEC_MAX]) {
+// As metalmoe_eval_gpu: after a GPU failure, rebuild the state up to tok's position and retry once.
+int metalmoe_spec_next(metalmoe *m, int32_t tok, int32_t out[METALMOE_SPEC_MAX]) {
     int p0 = m->n_past;
     cur_gpu = m->gpu;
     for (int attempt = 0; attempt < 2; attempt++) {
@@ -783,7 +783,7 @@ int qwen4_spec_next(qwen4 *m, int32_t tok, int32_t out[QWEN4_SPEC_MAX]) {
     return -1;
 }
 
-float qwen4_gpu_router_margin(const qwen4 *m, int pos, uint32_t *route) {
+float metalmoe_gpu_router_margin(const metalmoe *m, int pos, uint32_t *route) {
     gpu *g = m->gpu;
     if (!g || pos < 0 || pos >= m->n_ctx) { if (route) *route = 0; return INFINITY; }
     const uint32_t *r = (const uint32_t *)g->rmg.contents + 2 * pos;
@@ -791,6 +791,6 @@ float qwen4_gpu_router_margin(const qwen4 *m, int pos, uint32_t *route) {
     return ((const float *)r)[0];
 }
 
-uint32_t *qwen4_gpu_expert_counts(qwen4 *m) { gpu *g = m->gpu; return g ? g->ecnt.contents : NULL; }
+uint32_t *metalmoe_gpu_expert_counts(metalmoe *m) { gpu *g = m->gpu; return g ? g->ecnt.contents : NULL; }
 
-void *qwen4_gpu_swap(qwen4 *m, void *g) { void *o = m->gpu; m->gpu = g; return o; }
+void *metalmoe_gpu_swap(metalmoe *m, void *g) { void *o = m->gpu; m->gpu = g; return o; }

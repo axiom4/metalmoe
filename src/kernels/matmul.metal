@@ -1,4 +1,4 @@
-// Matmuls over quantized weights: matvec (small T), simdgroup tiles (QWEN4_MM=simd), tensor-unit tiles (mh).
+// Matmuls over quantized weights: matvec (small T), simdgroup tiles (METALMOE_MM=simd), tensor-unit tiles (mh).
 // ---------------------------------------------------------------- matvec (T small): p.lanes threads per row
 // y[slot][row] = W_e[row] . x[slot], W_e = W + ids[slot]*e_stride when e_stride != 0 (MoE decode)
 // Each thread takes 32-element chunks lanes apart; short rows (lanes < 32) share a simdgroup, so every lane loads

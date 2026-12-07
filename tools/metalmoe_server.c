@@ -1,7 +1,7 @@
 // Anthropic Messages API on the Metal engine, for Claude Code: ANTHROPIC_BASE_URL=http://127.0.0.1:PORT.
-// usage: qwen4_server model-00001.gguf [mtp.gguf] [-p port] [-c n_ctx] [-t temp] [-e off|low|high|xhigh] [-w searxng_url]
+// usage: metalmoe_server model-00001.gguf [mtp.gguf] [-p port] [-c n_ctx] [-t temp] [-e off|low|high|xhigh] [-w searxng_url]
 //                    [-s snapshot_dir] [-k api_key] [-n workers] [-v mmproj.gguf]
-//        qwen4_server --selftest   (template rendering and tool-call parsing, no model)
+//        metalmoe_server --selftest   (template rendering and tool-call parsing, no model)
 // POST /v1/messages (stream or not) and /v1/messages/count_tokens. One request at a time: others wait in the listen
 // queue. The prompt follows the GGUF's chat template; tool calls use its XML format and come back as tool_use blocks.
 // The web search server tool (Claude Code's WebSearch) runs here, on a SearXNG instance (-w): the model calls it,
@@ -11,7 +11,7 @@
 // differently, or a history changed after them. The last NSTASH long prefixes are kept with their K/V rows:
 // conversations left for another one (Claude Code's short side requests do not cost the main one its prefill) and
 // the system prompt with the tools, also on disk with -s (a new session, even after a restart, starts after it).
-#include "qwen4.h"
+#include "metalmoe.h"
 #include "vision.h"
 #include <arpa/inet.h>
 #include <curl/curl.h>
@@ -616,7 +616,7 @@ static int web_search(const jv *tool, const char *query, sb *text, sb *results) 
         curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, curl_sink);
         curl_easy_setopt(c, CURLOPT_WRITEDATA, &body);
         curl_easy_setopt(c, CURLOPT_TIMEOUT, 20L);
-        curl_easy_setopt(c, CURLOPT_USERAGENT, "qwen4_server");
+        curl_easy_setopt(c, CURLOPT_USERAGENT, "metalmoe_server");
         CURLcode e = curl_easy_perform(c);
         curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
         if (e != CURLE_OK) sb_printf(text, "Search failed: %s.", curl_easy_strerror(e));
@@ -700,9 +700,9 @@ static void advance(gen_t *g, out_t *o, int final) {
 }
 
 // ---------- prompt cache ----------
-typedef struct { qwen4_snap *s; int32_t *t; int n; } slot;
-static qwen4 *M;
-static int32_t *hist; static int nh, hcap;   // the engine's token history (qwen4_n_past tokens)
+typedef struct { metalmoe_snap *s; int32_t *t; int n; } slot;
+static metalmoe *M;
+static int32_t *hist; static int nh, hcap;   // the engine's token history (metalmoe_n_past tokens)
 static slot ck[NCK], stash[NSTASH];          // ck[0..nck): checkpoints of the history, by position; stash: newest first
 static int nck;
 static double t_snap;   // seconds spent taking snapshots in this request (log)
@@ -714,8 +714,8 @@ static void hist_push(const int32_t *t, int n) {
     memcpy(hist + nh, t, n * sizeof *t); nh += n;
 }
 static int prefix(const int32_t *a, int na, const int32_t *b, int nb) { int i = 0; while (i < na && i < nb && a[i] == b[i]) i++; return i; }
-static void slot_free(slot *s) { qwen4_snap_free(s->s); free(s->t); memset(s, 0, sizeof *s); }
-static slot slot_new(qwen4_snap *s, const int32_t *t, int n) {
+static void slot_free(slot *s) { metalmoe_snap_free(s->s); free(s->t); memset(s, 0, sizeof *s); }
+static slot slot_new(metalmoe_snap *s, const int32_t *t, int n) {
     slot r = { s, malloc((n + 1) * sizeof *t), n };
     if (!r.t) abort();
     memcpy(r.t, t, n * sizeof *t);
@@ -727,14 +727,14 @@ static void ck_drop_from(int i) { while (nck > i) slot_free(&ck[--nck]); }
 static void drop_all(void) {
     ck_drop_from(0);
     for (int i = 0; i < NSTASH; i++) slot_free(&stash[i]);
-    qwen4_gpu_reset(M); nh = 0;
+    metalmoe_gpu_reset(M); nh = 0;
 }
 
 // a checkpoint at the end of the history; when full, the one closest to its predecessor leaves (the first stays)
 static void ck_add(void) {
     if (nck && ck[nck - 1].n >= nh) return;
     double t = now();
-    qwen4_snap *s = qwen4_gpu_snap(M, 0);
+    metalmoe_snap *s = metalmoe_gpu_snap(M, 0);
     t_snap += now() - t;
     if (!s) return;
     if (nck == NCK) {
@@ -754,20 +754,20 @@ static void stash_front(slot s) {
 // the current state, with its K/V rows, to the front of the stash
 static void stash_push(void) {
     double t = now();
-    qwen4_snap *k = qwen4_gpu_snap(M, 1);
+    metalmoe_snap *k = metalmoe_gpu_snap(M, 1);
     t_snap += now() - t;
     if (k) stash_front(slot_new(k, hist, nh));
 }
 // the current conversation, as of its last checkpoint, goes to the stash if long enough; the checkpoints go
 static void stash_current(void) {
-    if (nck && ck[nck - 1].n >= STASH_MIN && !qwen4_gpu_restore(M, ck[nck - 1].s)) {
+    if (nck && ck[nck - 1].n >= STASH_MIN && !metalmoe_gpu_restore(M, ck[nck - 1].s)) {
         nh = ck[nck - 1].n;
         stash_push();
     }
     ck_drop_from(0);
 }
 
-// ---- snapshots on disk (-s): file = magic, n, model key, the n tokens, then qwen4_snap_write's bytes
+// ---- snapshots on disk (-s): file = magic, n, model key, the n tokens, then metalmoe_snap_write's bytes
 typedef struct { uint32_t magic, n; uint64_t key; } dhead;
 #define DISK_MAGIC 0x31533451u
 static uint64_t fnv(const void *p, size_t n) {
@@ -804,7 +804,7 @@ static void disk_save(const slot *s) {
     FILE *f = fopen(tmp, "wb");
     if (!f) return;
     dhead h = { DISK_MAGIC, (uint32_t)s->n, g_model_key };
-    int ok = fwrite(&h, sizeof h, 1, f) == 1 && fwrite(s->t, sizeof *s->t, s->n, f) == (size_t)s->n && !qwen4_snap_write(s->s, f);
+    int ok = fwrite(&h, sizeof h, 1, f) == 1 && fwrite(s->t, sizeof *s->t, s->n, f) == (size_t)s->n && !metalmoe_snap_write(s->s, f);
     ok = !fclose(f) && ok;
     if (ok && !rename(tmp, path)) { fprintf(stderr, "saved %d positions to %s\n", s->n, path); disk_prune(); }
     else unlink(tmp);
@@ -834,9 +834,9 @@ static int disk_load(const int32_t *R, int n, int than) {
     if (d) closedir(d);
     if (!*best) return 0;
     FILE *f = fopen(best, "rb");
-    qwen4_snap *s = f && !fseek(f, sizeof(dhead) + bn * sizeof(int32_t), SEEK_SET) ? qwen4_snap_read(M, f) : NULL;
+    metalmoe_snap *s = f && !fseek(f, sizeof(dhead) + bn * sizeof(int32_t), SEEK_SET) ? metalmoe_snap_read(M, f) : NULL;
     if (f) fclose(f);
-    if (!s || qwen4_snap_n(s, NULL) != bn) { qwen4_snap_free(s); free(bt); return 0; }
+    if (!s || metalmoe_snap_n(s, NULL) != bn) { metalmoe_snap_free(s); free(bt); return 0; }
     utimes(best, NULL);   // recently used: pruned last
     stash_front(slot_new(s, bt, bn));
     free(bt);
@@ -855,7 +855,7 @@ static int plan(const int32_t *R, int n) {
     if (g_snapdir && disk_load(R, n, top > ext ? top : ext)) b = 0, bn = top = stash[0].n;
     if (ext >= top) return ext;
     if (c >= 0 && cn >= bn) {   // rewind; the checkpoints after it no longer match the K/V rows to come
-        if (qwen4_gpu_restore(M, ck[c].s)) { drop_all(); return 0; }
+        if (metalmoe_gpu_restore(M, ck[c].s)) { drop_all(); return 0; }
         ck_drop_from(c + 1);
         nh = 0; hist_push(ck[c].t, ck[c].n);
         return nh;
@@ -865,12 +865,12 @@ static int plan(const int32_t *R, int n) {
         memmove(stash + 1, stash, b * sizeof *stash);
         stash[0] = s;
         stash_current();
-        if (qwen4_gpu_restore(M, s.s)) { drop_all(); return 0; }
+        if (metalmoe_gpu_restore(M, s.s)) { drop_all(); return 0; }
         nh = 0; hist_push(s.t, s.n);
         return nh;
     }
     stash_current();
-    qwen4_gpu_reset(M); nh = 0;
+    metalmoe_gpu_reset(M); nh = 0;
     return 0;
 }
 
@@ -905,10 +905,10 @@ static const char *effort_of(const jv *req) {
 }
 
 static void messages(int fd, const jv *req) {
-    const tokenizer *t = qwen4_tok(M);
+    const tokenizer *t = metalmoe_tok(M);
     const jv *mt = jget(req, "max_tokens"), *tools = jget(req, "tools"), *st = jget(req, "stream");
     const char *model = jgets(req, "model"), *effort = effort_of(req);
-    int max = mt && mt->t == J_NUM ? atoi(mt->s) : 4096, V = qwen4_n_vocab(M);
+    int max = mt && mt->t == J_NUM ? atoi(mt->s) : 4096, V = metalmoe_n_vocab(M);
     out_t o = { .fd = fd, .stream = st && st->t == J_TRUE };
     rnd r = { .t = t, .special = -1 };
     sb d = {0}, ping = {0};
@@ -928,14 +928,14 @@ static void messages(int fd, const jv *req) {
     t_snap = 0;
     int reuse = plan(r.tok, n);
     et = eng_tokens(&r);
-    qwen4_clear_images(M);   // left by a request that ended before its image cells
-    for (int i = 0; i < r.nim; i++) {   // the images not in the reused prefix, encoded in order (qwen4_add_image binds them so)
+    metalmoe_clear_images(M);   // left by a request that ended before its image cells
+    for (int i = 0; i < r.nim; i++) {   // the images not in the reused prefix, encoded in order (metalmoe_add_image binds them so)
         rimg *im = &r.im[i];
         if (im->at < reuse) continue;
         int nx, ny;
         double ti = now();
         float *e = g_vis ? vision_encode(g_vis, im->rgb, im->w, im->h, &nx, &ny) : NULL;
-        if (!e || nx != im->nx || ny != im->ny || qwen4_add_image(M, e, nx, ny)) {
+        if (!e || nx != im->nx || ny != im->ny || metalmoe_add_image(M, e, nx, ny)) {
             reply_error(fd, 400, "invalid_request_error", g_vis ? "cannot encode an image" : "images need the encoder (-v mmproj.gguf)");
             goto out;
         }
@@ -963,7 +963,7 @@ static void messages(int fd, const jv *req) {
         int end = nb < r.nb && r.bnd[nb] < n - 1 ? r.bnd[nb] : n - 1;
         if (sys > p && sys < end) end = sys;
         int k = end - p < PREFILL_CHUNK ? end - p : PREFILL_CHUNK;
-        if (!qwen4_eval_gpu(M, et + p, k)) goto fail;
+        if (!metalmoe_eval_gpu(M, et + p, k)) goto fail;
         hist_push(r.tok + p, k); p += k;
         if (p == sys) { stash_push(); if (g_snapdir && stash[0].n == sys) disk_save(&stash[0]); }
         if (p == n - 1 || (p == end && p - (nck ? ck[nck - 1].n : 0) >= CK_GAP)) ck_add();
@@ -971,7 +971,7 @@ static void messages(int fd, const jv *req) {
     }
     if (o.err) goto out;
     if (reuse == n - 1) ck_add();
-    if (!(lg = qwen4_eval_gpu(M, et + n - 1, 1))) goto fail;
+    if (!(lg = metalmoe_eval_gpu(M, et + n - 1, 1))) goto fail;
     hist_push(r.tok + n - 1, 1);
     double t1 = now();
 
@@ -980,10 +980,10 @@ static void messages(int fd, const jv *req) {
     const jv *ws = web_tool(tools), *mu = jget(ws, "max_uses");
     int max_uses = mu && mu->t == J_NUM ? atoi(mu->s) : 8, nsearch = 0, over = 0, nclient = 0, nout = 0;
     uint64_t seed = (uint64_t)arc4random() << 32 | arc4random();
-    qwen4_set_sampling(M, temp, g_minp, top_k, top_p, seed);
+    metalmoe_set_sampling(M, temp, g_minp, top_k, top_p, seed);
     const char *stop = "end_turn";
     for (;;) {
-        int32_t pend[QWEN4_SPEC_MAX] = { qwen4_sample(lg, V, temp, g_minp, top_k, top_p, seed, qwen4_n_past(M)) };
+        int32_t pend[METALMOE_SPEC_MAX] = { metalmoe_sample(lg, V, temp, g_minp, top_k, top_p, seed, metalmoe_n_past(M)) };
         int np = 1, eog = 0;   // the end token: 1 met, 2 met and already evaluated (an accepted draft)
         for (;;) {
             for (int i = 0; i < np; i++) {
@@ -995,17 +995,17 @@ static void messages(int fd, const jv *req) {
             advance(&g, &o, 0);
             if (o.err) goto round_end;
             if (g.stop) { stop = "stop_sequence"; goto round_end; }
-            if (qwen4_n_past(M) + QWEN4_SPEC_MAX + 1 > g_ctx) { stop = "max_tokens"; goto round_end; }
-            int32_t last = pend[np - 1], nx[QWEN4_SPEC_MAX];
+            if (metalmoe_n_past(M) + METALMOE_SPEC_MAX + 1 > g_ctx) { stop = "max_tokens"; goto round_end; }
+            int32_t last = pend[np - 1], nx[METALMOE_SPEC_MAX];
             hist_push(&last, 1);
             if (g_mtp) {
-                int k = qwen4_spec_next(M, last, nx);
+                int k = metalmoe_spec_next(M, last, nx);
                 if (k < 0) goto fail;
                 hist_push(nx, k - 1);   // all but the last are evaluated
                 memcpy(pend, nx, k * sizeof *nx); np = k;
             } else {
-                if (!(lg = qwen4_step_gpu(M, last))) goto fail;
-                pend[0] = qwen4_sample(lg, V, temp, g_minp, top_k, top_p, seed, qwen4_n_past(M)); np = 1;
+                if (!(lg = metalmoe_step_gpu(M, last))) goto fail;
+                pend[0] = metalmoe_sample(lg, V, temp, g_minp, top_k, top_p, seed, metalmoe_n_past(M)); np = 1;
             }
         }
     round_end:
@@ -1043,8 +1043,8 @@ static void messages(int fd, const jv *req) {
         if (!strcmp(effort, "off")) ctl(&c, "</think>");
         flush(&c);
         int go = searched && !nclient && eog && !o.err && over < 2;
-        if (go && qwen4_n_past(M) + c.n + 3 > g_ctx) { stop = "max_tokens"; go = 0; }
-        if (go && (lg = qwen4_eval_gpu(M, c.tok, c.n))) hist_push(c.tok, c.n);
+        if (go && metalmoe_n_past(M) + c.n + 3 > g_ctx) { stop = "max_tokens"; go = 0; }
+        if (go && (lg = metalmoe_eval_gpu(M, c.tok, c.n))) hist_push(c.tok, c.n);
         free(c.text.p); free(c.pend.p); free(c.tok);
         if (!go) break;
         if (!lg) goto fail;
@@ -1086,7 +1086,7 @@ out:
 }
 
 static void count_tokens(int fd, const jv *req) {
-    rnd r = { .t = qwen4_tok(M), .special = -1 };
+    rnd r = { .t = metalmoe_tok(M), .special = -1 };
     render(&r, req, effort_of(req));
     sb b = {0}; sb_printf(&b, "{\"input_tokens\": %d}", r.n);
     reply(fd, 200, "application/json", &b);
@@ -1410,9 +1410,9 @@ int main(int argc, char **argv) {
         else mtp = argv[i], g_mtp = 1;
     }
     if (!path || g_nw < 0 || g_nw > MAX_WORKERS || (strcmp(g_effort, "off") && strcmp(g_effort, "low") && strcmp(g_effort, "high") && strcmp(g_effort, "xhigh"))) {
-        fprintf(stderr, "usage: qwen4_server model-00001.gguf [mtp.gguf] [-p port] [-c n_ctx] [-t temp] [-e off|low|high|xhigh] [-w searxng_url]\n"
+        fprintf(stderr, "usage: metalmoe_server model-00001.gguf [mtp.gguf] [-p port] [-c n_ctx] [-t temp] [-e off|low|high|xhigh] [-w searxng_url]\n"
                         "                    [-s snapshot_dir] [-k api_key] [-n workers (<= 8)] [-v mmproj.gguf]\n"
-                        "       qwen4_server --selftest\n");
+                        "       metalmoe_server --selftest\n");
         return 1;
     }
     if (g_nw == 1) g_nw = 0;
@@ -1426,13 +1426,13 @@ int main(int argc, char **argv) {
         pthread_create(&th, NULL, watch_parent, NULL);
     }
     // the front only renders and tokenizes (count_tokens): the model is mapped, the GPU is not set up
-    if (!(M = qwen4_load(path, g_nw ? 4096 : g_ctx)) || (!g_nw && ((mtp && qwen4_load_mtp(M, mtp)) || qwen4_gpu_init(M)))) {
+    if (!(M = metalmoe_load(path, g_nw ? 4096 : g_ctx)) || (!g_nw && ((mtp && metalmoe_load_mtp(M, mtp)) || metalmoe_gpu_init(M)))) {
         fprintf(stderr, "cannot load the model\n"); return 1;
     }
     if (g_mmproj && !g_nw && !(g_vis = vision_load(g_mmproj))) { fprintf(stderr, "cannot load %s\n", g_mmproj); return 1; }
     struct stat st;   // disk snapshots belong to this model file
     if (g_snapdir && (stat(path, &st) || (mkdir(g_snapdir, 0700) && errno != EEXIST))) { perror(g_snapdir); return 1; }
-    if (g_snapdir) { uint64_t k[4] = { (uint64_t)st.st_size, (uint64_t)st.st_mtime, (uint64_t)!!mtp, qwen4_weights_key(M) }; g_model_key = fnv(k, sizeof k); }
+    if (g_snapdir) { uint64_t k[4] = { (uint64_t)st.st_size, (uint64_t)st.st_mtime, (uint64_t)!!mtp, metalmoe_weights_key(M) }; g_model_key = fnv(k, sizeof k); }
     signal(SIGPIPE, SIG_IGN);
     int s = socket(AF_INET, SOCK_STREAM, 0), one = 1;
     struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };

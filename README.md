@@ -1,4 +1,4 @@
-# Qwen4 inference engine
+# MetalMoE
 
 A from-scratch inference engine for **Qwen4-35B-A3B** (GGUF architecture `qwen4exp`) in C and Metal, for Apple Silicon.
 It has two forward passes. A plain C one, token by token, is the reference. A Metal one does blocked prefill, decode
@@ -41,61 +41,61 @@ models/mtp-Qwen4-35B-A3B-Q8_0.gguf                 # optional: the MTP (nextn) l
 
 ## API
 
-All in [include/qwen4.h](include/qwen4.h).
+All in [include/metalmoe.h](include/metalmoe.h).
 
 ```c
-qwen4 *m = qwen4_load("models/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf", 4096);   // n_ctx: max positions
-qwen4_load_mtp(m, "models/mtp-Qwen4-35B-A3B-Q8_0.gguf");   // optional, before qwen4_gpu_init
-qwen4_gpu_init(m);
+metalmoe *m = metalmoe_load("models/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf", 4096);   // n_ctx: max positions
+metalmoe_load_mtp(m, "models/mtp-Qwen4-35B-A3B-Q8_0.gguf");   // optional, before metalmoe_gpu_init
+metalmoe_gpu_init(m);
 
 int32_t toks[512];
-int n = tok_encode(qwen4_tok(m), prompt, strlen(prompt), toks, 512, 1);
-float *logits = qwen4_eval_gpu(m, toks, n);          // prefill
-int32_t t = argmax(logits, qwen4_n_vocab(m));
+int n = tok_encode(metalmoe_tok(m), prompt, strlen(prompt), toks, 512, 1);
+float *logits = metalmoe_eval_gpu(m, toks, n);          // prefill
+int32_t t = argmax(logits, metalmoe_n_vocab(m));
 
 // plain greedy decode
-for (;;) t = argmax(qwen4_step_gpu(m, t), qwen4_n_vocab(m));
+for (;;) t = argmax(metalmoe_step_gpu(m, t), metalmoe_n_vocab(m));
 
-// or speculative: 1-QWEN4_SPEC_MAX (4) tokens per call, identical to greedy
-int32_t out[QWEN4_SPEC_MAX];
-for (;;) { int k = qwen4_spec_next(m, t, out); /* emit out[0..k) */ t = out[k - 1]; }
+// or speculative: 1-METALMOE_SPEC_MAX (4) tokens per call, identical to greedy
+int32_t out[METALMOE_SPEC_MAX];
+for (;;) { int k = metalmoe_spec_next(m, t, out); /* emit out[0..k) */ t = out[k - 1]; }
 
-// sampling: temperature 0.6, min-p 0.05, top-k 20, top-p 0.95, seed 1. Plain decode samples with qwen4_sample at
-// position qwen4_n_past(m); qwen4_spec_next then returns the same tokens (top-p sums exp on CPU and GPU: a token whose
+// sampling: temperature 0.6, min-p 0.05, top-k 20, top-p 0.95, seed 1. Plain decode samples with metalmoe_sample at
+// position metalmoe_n_past(m); metalmoe_spec_next then returns the same tokens (top-p sums exp on CPU and GPU: a token whose
 // cumulative probability falls within rounding of top_p could differ)
-qwen4_set_sampling(m, 0.6f, 0.05f, 20, 0.95f, 1);
-t = qwen4_sample(qwen4_step_gpu(m, t), qwen4_n_vocab(m), 0.6f, 0.05f, 20, 0.95f, 1, qwen4_n_past(m));
+metalmoe_set_sampling(m, 0.6f, 0.05f, 20, 0.95f, 1);
+t = metalmoe_sample(metalmoe_step_gpu(m, t), metalmoe_n_vocab(m), 0.6f, 0.05f, 20, 0.95f, 1, metalmoe_n_past(m));
 
 // snapshots: back to an earlier position (kv 0: same history only; kv 1: also after a reset or another history)
-qwen4_snap *s = qwen4_gpu_snap(m, 1);
-qwen4_gpu_restore(m, s);
-qwen4_snap_write(s, f);   // and qwen4_snap_read(m, f): to a file and back
-qwen4_snap_free(s);
+metalmoe_snap *s = metalmoe_gpu_snap(m, 1);
+metalmoe_gpu_restore(m, s);
+metalmoe_snap_write(s, f);   // and metalmoe_snap_read(m, f): to a file and back
+metalmoe_snap_free(s);
 ```
 
-`qwen4_step` is the CPU reference with the same contract as `qwen4_step_gpu`. CPU and GPU keep separate state.
+`metalmoe_step` is the CPU reference with the same contract as `metalmoe_step_gpu`. CPU and GPU keep separate state.
 
-Diagnostics: `qwen4_router_margin` / `qwen4_gpu_router_margin` give, per position, the smallest router margin and a
-signature of the experts chosen (see Known limits). `qwen4_gpu_fail_next` makes the next command buffer count as
+Diagnostics: `metalmoe_router_margin` / `metalmoe_gpu_router_margin` give, per position, the smallest router margin and a
+signature of the experts chosen (see Known limits). `metalmoe_gpu_fail_next` makes the next command buffer count as
 failed, to test recovery.
 
 ## Claude Code
 
-`build/qwen4_server` serves the Anthropic Messages API (`POST /v1/messages`, streaming or not, and
+`build/metalmoe_server` serves the Anthropic Messages API (`POST /v1/messages`, streaming or not, and
 `/v1/messages/count_tokens`) on 127.0.0.1, so Claude Code can run on the local model:
 
 ```sh
-QWEN4_EXPERT_CACHE_GB=8 ./build/qwen4_server models/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf \
-    models/mtp-Qwen4-35B-A3B-Q8_0.gguf -c 131072 -s ~/.cache/qwen4 -k "$QWEN4_KEY"
+METALMOE_EXPERT_CACHE_GB=8 ./build/metalmoe_server models/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf \
+    models/mtp-Qwen4-35B-A3B-Q8_0.gguf -c 131072 -s ~/.cache/metalmoe -k "$METALMOE_KEY"
 
-ANTHROPIC_BASE_URL=http://127.0.0.1:8090 ANTHROPIC_AUTH_TOKEN="$QWEN4_KEY" ANTHROPIC_MODEL=qwen4 \
+ANTHROPIC_BASE_URL=http://127.0.0.1:8090 ANTHROPIC_AUTH_TOKEN="$METALMOE_KEY" ANTHROPIC_MODEL=qwen4 \
 ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen4 CLAUDE_CODE_MAX_CONTEXT_TOKENS=131072 CLAUDE_CODE_MAX_OUTPUT_TOKENS=16000 \
 API_TIMEOUT_MS=1800000 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 claude
 ```
 
 Recommended settings, on a 36 GB machine:
 
-- `QWEN4_EXPERT_CACHE_GB=8`: the experts live in an 8 GB pool (see [Expert cache](#expert-cache)) instead of the
+- `METALMOE_EXPERT_CACHE_GB=8`: the experts live in an 8 GB pool (see [Expert cache](#expert-cache)) instead of the
   whole mapped file. Measured: swap in use fell from 15.1 GB to 2.5 GB. With a full swap a turn takes minutes and
   Claude Code reports `API Error: The operation timed out`.
 - `-c 131072` with `CLAUDE_CODE_MAX_CONTEXT_TOKENS=131072`: Claude Code compacts at about the window minus its
@@ -117,14 +117,14 @@ Recommended settings, on a 36 GB machine:
 | `-v mmproj` | none | the image encoder GGUF (`mmproj-Qwen4-35B-A3B-BF16.gguf`, 0.9 GB, from the same repository as the model): `image` blocks with a base64 source, in user messages and tool results (Claude Code's Read of a picture), go to the model; without it they become a placeholder |
 | `-n workers` | 1 | up to 8 engine processes on ports `port + 1 ..`, so subagents and side requests run beside the main conversation; each conversation (system prompt and first message) goes back to the worker holding its prompt cache. Weights are shared (one mmap); each worker adds its own K/V, scratch and cache (lower `-c`). A worker that has exited is started again by the next request sent to it |
 
-- **Prompt**: the GGUF's chat template, written in C (`qwen4_server --selftest` checks it byte for byte against
+- **Prompt**: the GGUF's chat template, written in C (`metalmoe_server --selftest` checks it byte for byte against
   a Jinja rendering, and the tool-call parser). Tools become the template's function list; `tool_use` blocks its
   `<tool_call><function=…><parameter=…>` XML, `tool_result` blocks tool turns. Message text is tokenized without
   control tokens, so a file that contains `<|im_end|>` stays text. Images (with `-v`) become
   `<|vision_start|>`, one `<|image_pad|>` per 32x32-pixel cell, `<|vision_end|>`, as the template writes them;
   documents and images without `-v` become a placeholder.
 - **Images**: decoded with ImageIO (any format it reads, over white when transparent), resized as Qwen-VL does
-  (sides multiples of 32, aspect kept, 8 to 1024 cells: `QWEN4_IMG_MIN_TOKENS`, `QWEN4_IMG_MAX_TOKENS`) and encoded
+  (sides multiples of 32, aspect kept, 8 to 1024 cells: `METALMOE_IMG_MIN_TOKENS`, `METALMOE_IMG_MAX_TOKENS`) and encoded
   on the CPU ([src/vision.c](src/vision.c), about 2.5 s for 300 cells) only when the prompt cache does not already
   hold them. Their rows replace the token embeddings of the cells, which take M-RoPE positions (t, t + row,
   t + column); the text after the image continues at t + max(columns, rows). The prompt cache keys each cell by the
@@ -147,7 +147,7 @@ Recommended settings, on a 36 GB machine:
   ```sh
   docker run -d --name searxng -p 127.0.0.1:8888:8080 -e SEARXNG_SECRET=$(openssl rand -hex 32) \
     -v "$PWD/tools/searxng/settings.yml:/etc/searxng/settings.yml:ro" searxng/searxng
-  ./build/qwen4_server … -w http://127.0.0.1:8888
+  ./build/metalmoe_server … -w http://127.0.0.1:8888
   ```
 - One request at a time per worker (`-n`); the others wait. Other server tools (web fetch, code execution) are not offered.
 
@@ -163,13 +163,13 @@ flowchart LR
         gguf["gguf.c<br/>mmap + parse"]
         tok["tokenizer.c<br/>byte-level BPE"]
         quant["quant.c<br/>dequant, CPU dot"]
-        cpu["qwen4.c<br/>load + CPU forward"]
+        cpu["metalmoe.c<br/>load + CPU forward"]
         setup["metal_setup.m<br/>pipelines, buffers"]
-        enc["qwen4_metal.m<br/>encode blocks, spec step"]
+        enc["metalmoe_metal.m<br/>encode blocks, spec step"]
     end
     subgraph gpu["GPU kernels (src/kernels/*.metal)"]
         mm["matmul<br/>matvec, simd, tensor"]
-        hc["norm_hc<br/>hyper-connections"]
+        hc["norm_hc<br/>hyper-connections, ablation"]
         dn["deltanet<br/>conv, delta rule"]
         att["attention<br/>split-K, flash"]
         idx["indexer<br/>QSA pools"]
@@ -188,16 +188,17 @@ flowchart LR
 |---|---|
 | [src/gguf.c](src/gguf.c) | maps a GGUF file, reads keys and tensor descriptors, bounds-checks all of it |
 | [src/tokenizer.c](src/tokenizer.c) | Qwen pre-tokenizer regex and BPE merges, special tokens |
-| [src/quant.c](src/quant.c) | row dequantization and CPU dot products (f32, f16, bf16, q8_0, q3_K, q4_K, q5_K, q6_K, iq4_nl) |
-| [src/qwen4.c](src/qwen4.c) | model loading and validation, MTP loading, CPU reference forward (with the QSA indexer), sampler |
+| [src/quant.c](src/quant.c) | row dequantization and CPU dot products (f32, f16, bf16, q8_0, q2_K, q3_K, q4_K, q5_K, q6_K, iq4_nl) |
+| [src/metalmoe.c](src/metalmoe.c) | model loading and validation, MTP loading, `METALMOE_ABLATE` edit, CPU reference forward (with the QSA indexer), sampler |
 | [src/metal_setup.m](src/metal_setup.m) | compiles the kernels at runtime, wraps weights, allocates scratch and state |
-| [src/qwen4_metal.m](src/qwen4_metal.m) | encodes a block of tokens as one command buffer; prefill, decode, MTP, speculative step |
+| [src/metalmoe_metal.m](src/metalmoe_metal.m) | encodes a block of tokens as one command buffer; prefill, decode, MTP, speculative step |
 | [include/gpu_params.h](include/gpu_params.h) | parameter structs shared by host and kernels; route hash and Gumbel noise, same on both |
 | [src/vision.c](src/vision.c) | image encoder (mmproj GGUF): decode, bicubic resize as mtmd (Pillow fixed point), ViT and merger on the CPU with Accelerate |
-| [src/expert_cache.m](src/expert_cache.m) | optional expert cache: slot pool, per-layer handshake, loader thread |
+| [src/expert_cache.m](src/expert_cache.m) | optional expert cache: slot pool, per-layer handshake, loader thread, shadow experts |
 | [tools/gguf_dump.c](tools/gguf_dump.c) | prints a GGUF's keys and tensors |
 | [tools/expert_stats.c](tools/expert_stats.c) | expert usage over a text: concentration per layer, resident expert bytes |
-| [tools/qwen4_server.c](tools/qwen4_server.c) | Anthropic Messages API for Claude Code: chat template, tool calls, SSE, prompt cache |
+| [tools/ppl.c](tools/ppl.c) | perplexity of a text (prefill, then teacher-forced decode), speeds, expert cache counters |
+| [tools/metalmoe_server.c](tools/metalmoe_server.c) | Anthropic Messages API for Claude Code: chat template, tool calls, SSE, prompt cache |
 
 The kernels are concatenated into `build/kernels_src.h` at build time and compiled by Metal when the program starts.
 
@@ -232,7 +233,7 @@ flowchart TB
 - **Gated DeltaNet** (linear attention): 16 key heads, 32 value heads of 128. A causal conv of width 4, then a
   recurrent state per value head (128x128) updated by the delta rule. Constant memory per token.
 - **Full attention**: 16 query heads, 2 KV heads of 256, rope on 64 dims, output gate. K/V cache in half, or with
-  `QWEN4_KV=q8` in q8_0 (544 instead of 1024 bytes per position and layer: about 20 -> 11 KB per position over the 10
+  `METALMOE_KV=q8` in q8_0 (544 instead of 1024 bytes per position and layer: about 20 -> 11 KB per position over the 10
   layers; perplexity 2.489 -> 2.507 on 1000 tokens of C, prefill and decode speed unchanged at 24k tokens).
 - **QSA indexer**: keys are pooled in groups of 4 positions. Once a token sees more than 512 pools (2048 positions),
   it attends only its top 512 pools by indexer score, plus its own incomplete pool.
@@ -266,7 +267,7 @@ Two regimes, picked by block size (`MV_MAX_T` = 4):
 
 | | T <= 4 (decode, MTP verify) | T > 4 (prefill) |
 |---|---|---|
-| dense matmul | matvec: each weight chunk dequantized once into registers, dotted with every token | tensor-unit matmul on half activations (`QWEN4_MM=simd`: simdgroup matmul) |
+| dense matmul | matvec: each weight chunk dequantized once into registers, dotted with every token | tensor-unit matmul on half activations (`METALMOE_MM=simd`: simdgroup matmul) |
 | MoE | matvec over the T*8 selected experts | per-expert entry lists, matmul per expert |
 | DeltaNet | token by token in registers | chunked over 64 tokens on the tensor units |
 | attention | split-K: keys split over threadgroups, partial softmaxes merged | flash attention on the tensor units; sparse gather past ~8k tokens |
@@ -288,7 +289,7 @@ By default the 10240 routed experts of the main layers (18.1 GB) sit in no-copy 
 Metal keeps all of them resident. Routing is concentrated but depends on the text: over 8000 tokens, 99% of the
 routings go to 6060 experts on prose and 7350 on code, and 5-12% are never used.
 
-`QWEN4_EXPERT_CACHE_GB=n` keeps them out of the GPU buffers and in a pool of n GB of slots (at least one layer's 256
+`METALMOE_EXPERT_CACHE_GB=n` keeps them out of the GPU buffers and in a pool of n GB of slots (at least one layer's 256
 experts), least recently used out. After each layer's router the command buffer signals a shared event and waits.
 A loader thread reads the picks, `pread`s the missing experts into free slots, writes the slot table and releases
 the GPU. The expert matmuls read their weights through the table, so the output is bit-identical (`ecache_test`).
@@ -329,7 +330,7 @@ the wired buffers. `tools/expert_stats` measures usage on your own text.
 
 ### Shadow experts
 
-`QWEN4_SHADOW=file.gguf` (with the cache on) also maps a low-bit copy of all the routed experts (q2_K: 10.6 GB,
+`METALMOE_SHADOW=file.gguf` (with the cache on) also maps a low-bit copy of all the routed experts (q2_K: 10.6 GB,
 any of q2_K / q3_K / q4_K with the same shapes). Prefill is unchanged: every pick gets a slot, so the prompt is
 exact. In decode (handshakes of up to 64 picks) the GPU does not wait for the disk: each expert matmul runs once for
 the picks with a usable slot (from the pool, Q4) and once for the others (from the shadow), while their loads go on
@@ -356,7 +357,7 @@ cache: 1.8385; cache alone gives the same).
 
 Repeated runs give the same perplexity to the last digit. On this machine (36 GB, swap nearly full) the shadow did
 not make decode faster: the extra 10.6 GB compete for RAM and decode loses the prefetch. It is worth trying only
-with free memory. `QWEN4_SHADOW=self` uses the model's own experts as the shadow; `ecache_test` then requires
+with free memory. `METALMOE_SHADOW=self` uses the model's own experts as the shadow; `ecache_test` then requires
 identical logits. The first decode reads the touched parts of the shadow file from disk.
 
 ## Uncensored edit
@@ -364,7 +365,7 @@ identical logits. The first decode reads the touched parts of the shadow file fr
 [OpenUncensored/Qwen4-35B-A3B-Uncensored](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored) removes
 refusals by directional ablation: on layers 8 to 33, each residual writer (DeltaNet `ssm_out` or attention
 `attn_output`, routed and shared expert `down`) becomes `W' = W - s B Bᵀ W`, with one rank-2 basis `B` and `s = 1.5`
-per layer. Its `edit.safetensors` (1.3 MB) holds `B` and `s`. `QWEN4_ABLATE=edit.safetensors` applies the edit to
+per layer. Its `edit.safetensors` (1.3 MB) holds `B` and `s`. `METALMOE_ABLATE=edit.safetensors` applies the edit to
 the block outputs, `y -= s B (Bᵀ y)` after the attention and the MoE of those layers. That equals the edited weights,
 because a layer's writers share `B` and `s` and their outputs are summed linearly. The Q4_K_M model, the shadow
 experts and the MTP file stay as they are; no 70 GB conversion.
@@ -372,7 +373,7 @@ experts and the MTP file stay as they are; no 70 GB conversion.
 ```sh
 curl -L -o models/uncensored-edit.safetensors \
   https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored/resolve/main/edit.safetensors
-QWEN4_ABLATE=models/uncensored-edit.safetensors QWEN4_EXPERT_CACHE_GB=8 ./build/qwen4_server …
+METALMOE_ABLATE=models/uncensored-edit.safetensors METALMOE_EXPERT_CACHE_GB=8 ./build/metalmoe_server …
 ```
 
 The loader refuses a file that edits other tensors, only some writers of a layer, or a layer's writers differently.
@@ -418,7 +419,7 @@ token. One command buffer verifies [tok, d1, d2, d3] with a pick on every row an
 The drafts are kept up to the first pick that differs, then that pick is emitted. A partial acceptance restores the
 checkpoint after tok and replays the kept drafts; the MTP entry of the last kept row waits for the next step. Copied
 text (code being edited, files quoted back, earlier turns) is where this pays: 3.7 tokens per step there. Elsewhere
-the MTP step runs as before. `QWEN4_NO_NGRAM=1` turns it off.
+the MTP step runs as before. `METALMOE_NO_NGRAM=1` turns it off.
 
 The output is bit-identical to plain greedy decoding. The verify block computes each row exactly as a block of 1
 would: the split-K partition of the attention depends only on the number of keys, and the matvec sums each token in the
@@ -442,15 +443,15 @@ Most tests take the first model shard; the ones marked llama.cpp need it install
 | `qsa_test model` | CPU QSA indexer vs GPU, with top_k lowered so pool selection runs from position 11 |
 | `recover_test model [mtp]` | injected GPU failures mid-decode (plain, speculative, first prefill): identical tokens |
 | `ctx_test model file` | the same logits at n_ctx 8192 and 140000 |
-| `ecache_test model file [mtp]` | expert cache (`QWEN4_EXPERT_CACHE_GB`, 0.6 GB when not set: constant eviction) vs every expert wired: bit-identical logits and speculative tokens |
+| `ecache_test model file [mtp]` | expert cache (`METALMOE_EXPERT_CACHE_GB`, 0.6 GB when not set: constant eviction) vs every expert wired: bit-identical logits and speculative tokens |
 | `gguf_test` | GGUF parser on a synthetic file: truncations and corruptions are rejected, no model |
-| `sample_test` | `qwen4_sample`: frequencies follow softmax(logits / t) (chi-square), determinism, min-p, top-k and top-p cuts, no model |
+| `sample_test` | `metalmoe_sample`: frequencies follow softmax(logits / t) (chi-square), determinism, min-p, top-k and top-p cuts, no model |
 | `snap_test model [mtp]` | snapshot restore without and with K/V rows and through a file: bit-identical logits; a truncated file is refused |
-| `qwen4_server --selftest` | chat template rendering vs Jinja, tool-call, thinking and stop-sequence stream parsing, domain filter, no model |
+| `metalmoe_server --selftest` | chat template rendering vs Jinja, tool-call, thinking and stop-sequence stream parsing, domain filter, no model |
 | `gpu_bench model [n]` | decode speed and GPU time per token |
 | `split_bench model file` | decode attention split-K settings at long context |
 | `tok_test model [files]` | tokenizer vs llama.cpp (llama.cpp) |
-| `logits_test model [prompt]` | CPU path vs llama.cpp per position; `QWEN4_GPU=1`: Metal path (llama.cpp) |
+| `logits_test model [prompt]` | CPU path vs llama.cpp per position; `METALMOE_GPU=1`: Metal path (llama.cpp) |
 | `ref_prefill_test model file` | blocked prefill vs llama.cpp batched, last-token logits (llama.cpp) |
 | `vision_test model mmproj image [prompt]` | image embeddings vs mtmd on the same pixels, then the logits after a prompt with the image (llama.cpp); a prompt without `<__media__>` gives the text-only baseline. Measured on a 640x488 photo: embeddings corr 0.9994, logits corr 0.961 and the same top token, as the 405-token text-only baseline (0.961) |
 
@@ -458,40 +459,40 @@ Environment variables:
 
 | variable | effect |
 |---|---|
-| `QWEN4_PROF=1` | splits each block at stage boundaries and prints GPU time per stage (slower; for relative numbers) |
-| `QWEN4_MM=simd` | prefill matmuls on simdgroup tiles instead of the tensor units |
-| `QWEN4_FA_DENSE=1` | prefill attention always walks every key with the QSA mask |
-| `QWEN4_GPU=1` | `logits_test` checks the Metal path |
+| `METALMOE_PROF=1` | splits each block at stage boundaries and prints GPU time per stage (slower; for relative numbers) |
+| `METALMOE_MM=simd` | prefill matmuls on simdgroup tiles instead of the tensor units |
+| `METALMOE_FA_DENSE=1` | prefill attention always walks every key with the QSA mask |
+| `METALMOE_GPU=1` | `logits_test` checks the Metal path |
 | `REF_CPU=1` | `logits_test` runs llama.cpp on the CPU; `vision_test` its image encoder (bf16 activations there: further from ours than its Metal one) |
 | `REF_EMB=1` | `vision_test` feeds llama.cpp's image rows to our language model, to separate the encoder from the M-RoPE path |
-| `QWEN4_IMG_MAX_TOKENS=n` | cells per image at most (1024; llama.cpp allows 4096, but the CPU encoder's attention grows as the square) |
+| `METALMOE_IMG_MAX_TOKENS=n` | cells per image at most (1024; llama.cpp allows 4096, but the CPU encoder's attention grows as the square) |
 | `SPEC_DIFF=1` | `spec_test` prints the per-row logit difference between verify rows and plain decode |
 | `SPEC_TEMP=t` | `spec_test` samples at temperature t (seed 1, min-p 0.05) on both paths; `SPEC_TOPK` (20) and `SPEC_TOPP` (0.95) set top-k and top-p |
-| `QWEN4_EXPERT_CACHE_GB=n` | keep the routed experts in an n GB cache instead of wiring all 18.1 GB (see Expert cache); needs gate, up and down of the same size (not Q5_K_M's q6_K down) |
-| `QWEN4_SHADOW=file` | with the cache: run cache misses on a low-bit copy of the experts instead of waiting for the disk (see Shadow experts); `self` for the test |
-| `QWEN4_ABLATE=file` | apply a directional-ablation edit (`edit.safetensors`) to the block outputs (see Uncensored edit) |
-| `QWEN4_KV=q8` | K/V cache in q8_0 instead of half (disk snapshots of the other format are refused) |
-| `QWEN4_NO_NGRAM=1` | speculative steps use only the MTP draft |
+| `METALMOE_EXPERT_CACHE_GB=n` | keep the routed experts in an n GB cache instead of wiring all 18.1 GB (see Expert cache); needs gate, up and down of the same size (not Q5_K_M's q6_K down) |
+| `METALMOE_SHADOW=file` | with the cache: run cache misses on a low-bit copy of the experts instead of waiting for the disk (see Shadow experts); `self` for the test |
+| `METALMOE_ABLATE=file` | apply a directional-ablation edit (`edit.safetensors`) to the block outputs (see Uncensored edit) |
+| `METALMOE_KV=q8` | K/V cache in q8_0 instead of half (disk snapshots of the other format are refused) |
+| `METALMOE_NO_NGRAM=1` | speculative steps use only the MTP draft |
 
 ## Known limits
 
 - **Router near ties**: two experts can have router probabilities within ~1e-6. Different but valid f32 summation
   orders (CPU, GPU, llama.cpp) then pick different experts, and the logits drift for the rest of the sequence. Both
   paths record, per position, the smallest router margin and a signature of the experts chosen
-  (`qwen4_router_margin`, `qwen4_gpu_router_margin`). `gpu_test`, `qsa_test` and `prefill_test` find the first
+  (`metalmoe_router_margin`, `metalmoe_gpu_router_margin`). `gpu_test`, `qsa_test` and `prefill_test` find the first
   position where the routes differ: later differences are reported, not failed, and a split where the margin is not
-  below `QWEN4_ROUTER_TIE` fails as a bug. `logits_test` cannot see llama.cpp's routes, so any near tie on our side
+  below `METALMOE_ROUTER_TIE` fails as a bug. `logits_test` cannot see llama.cpp's routes, so any near tie on our side
   excuses the positions after it, and near ties are common (about one position in ten).
 - **MTP**: with the MTP layer loaded, every plain decode step also runs the pending MTP entry (about 2 ms), so drafts
   stay good after mixing plain and speculative steps. One MTP draft per step: a second draft measured slower, since the
   verify block grows while acceptance drops.
-- **GPU errors**: after a failed command buffer, `qwen4_eval_gpu` and `qwen4_spec_next` rebuild the state by
+- **GPU errors**: after a failed command buffer, `metalmoe_eval_gpu` and `metalmoe_spec_next` rebuild the state by
   replaying the token history (one prefill of everything so far) and retry once. A second failure returns NULL (or
   -1) with the state reset to empty.
 - **Memory**: the weights (20 GB, mapped from the file) and the server's own 4-5 GB (K/V for 65k positions, scratch,
-  snapshots) do not fit next to an editor, a browser and Docker in 36 GB: macOS then evicts weight pages and reads
+  snapshots; about 2 GB more at 131k) do not fit next to an editor, a browser and Docker in 36 GB: macOS then evicts weight pages and reads
   them back, and one token can take seconds (measured: 33 s of prefill for 1 token, 0.6-4 tok/s decode, at 15 GB of
-  swap). Lower `-c`, `QWEN4_EXPERT_CACHE_GB` or fewer open apps help; the code cannot.
+  swap). Lower `-c`, `METALMOE_EXPERT_CACHE_GB` or fewer open apps help; the code cannot.
 - **Claude Code**: its quality as a coding agent is that of Qwen4-35B-A3B at Q4_K_M, below Claude. The server already
   uses what costs no memory: thinking on by default and Qwen's sampling settings. Q5_K_M or Q6_K files run (q5_K and
   q6_K kernels) but take 5-9 GB more RAM, which this 36 GB machine does not have to spare; Q3_K files take about 4 GB
@@ -510,7 +511,11 @@ Environment variables:
   yahoo and Google CSE failed TLS checks from the container). Queries leave the machine through those engines.
 - **GGUF input**: the parser checks every size, offset, type and shape against the file and the hyperparameters
   against the kernels' limits. Weights themselves are not checked: NaNs in a tensor give NaN logits.
-- **Expert cache**: a miss stalls the GPU for one disk read per layer that has one. The prefetch guesses the next
+- **Expert cache**: a miss stalls the GPU for one disk read per layer that has one (in decode with `METALMOE_SHADOW`, it
+  runs on the low-bit copy instead). The prefetch guesses the next
   layer's experts with one layer of lead, too short to hide a read in decode. The MTP layer's experts stay wired.
+- **Uncensored edit**: `METALMOE_ABLATE` takes only edits of the form OpenUncensored publishes (rank up to 8, one basis
+  per layer for all its residual writers). The MTP layer is not edited, as in that model. The safetensors parser has
+  no test of its own; a file it rejects stops the load.
 - **CPU reference** runs the QSA indexer, but with f32 KV and serial sums: about 0.4 s per token, so long-context
   checks use the GPU paths against each other (`ctx_test`, `decode_long`, `sparse_cmp`).

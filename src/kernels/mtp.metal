@@ -58,7 +58,7 @@ kernel void argmax_row(device const float *A [[buffer(0)]], device int *I [[buff
     }
     uint kk = p.top_k && p.top_k < p.n ? p.top_k : p.n;
     if (p.top_p < 1) kk = min(kk, (uint)TOPP_MAX);
-    if (p.inv_temp > 0 && (kk < p.n || p.top_p < 1)) {   // top-k, then top-p over those, as qwen4_sample
+    if (p.inv_temp > 0 && (kk < p.n || p.top_p < 1)) {   // top-k, then top-p over those, as metalmoe_sample
         uint t = kth_key(A, p, kk, hist, sh, tid, ntid);
         if (p.top_p >= 1) lo = max(lo, as_type<float>(fkey_inv(t)) * p.inv_temp);
         else {

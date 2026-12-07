@@ -1,6 +1,6 @@
-// Model structures shared by the CPU path (qwen4.c) and the Metal path (qwen4_metal.m).
+// Model structures shared by the CPU path (metalmoe.c) and the Metal path (metalmoe_metal.m).
 #pragma once
-#include "qwen4.h"
+#include "metalmoe.h"
 
 #define MAX_LAYERS 64
 #define MAX_SHARDS 8
@@ -21,7 +21,7 @@ typedef struct {
     W gate_inp, gate_exps, up_exps, down_exps, gate_inp_shexp, gate_shexp, up_shexp, down_shexp;
 } layer;
 
-struct qwen4 {
+struct metalmoe {
     gguf shard[MAX_SHARDS]; int n_shards;
     tokenizer *tok;
     // hparams
@@ -36,9 +36,9 @@ struct qwen4 {
     int n_vocab, n_ctx;
     W tok_embd, output, out_hc_norm, out_hc_down, out_hc_up, ple_table;
     layer L[MAX_LAYERS];
-    int has_mtp;   // qwen4_load_mtp: the nextn layer is L[n_layer]
+    int has_mtp;   // metalmoe_load_mtp: the nextn layer is L[n_layer]
     W mtp_eh, mtp_enorm, mtp_hnorm, mtp_head_norm, mtp_head_down, mtp_head_up;
-    // QWEN4_ABLATE: per layer the basis B [n_embd][abl_k] and strength of a directional-ablation edit (NULL: none)
+    // METALMOE_ABLATE: per layer the basis B [n_embd][abl_k] and strength of a directional-ablation edit (NULL: none)
     float *abl[MAX_LAYERS], abl_s[MAX_LAYERS]; int abl_k; uint64_t abl_key;
     // state
     int n_past;
@@ -50,15 +50,15 @@ struct qwen4 {
     uint32_t *route;                  // per position: route signature (route_hash xor over layers and chosen experts)
     float **ikr, **ikp;               // QSA indexer: raw keys of the open pool [kpool][idx_dim], pooled keys [n_ctx/kpool][idx_dim]
     float *logits;
-    // images (qwen4_add_image): embeddings of the image_pad cells from pos (-1: not evaluated yet), grid nx x ny, M-RoPE t
+    // images (metalmoe_add_image): embeddings of the image_pad cells from pos (-1: not evaluated yet), grid nx x ny, M-RoPE t
     struct qimage { float *embd; int n, nx, pos, t; } *img; int n_img, img_pad;
-    void *gpu;                        // Metal state, NULL until qwen4_gpu_init
+    void *gpu;                        // Metal state, NULL until metalmoe_gpu_init
 };
 
 // PLE: hash the n-gram ending at position m->n_past and gather its rows into emb [ple_n_heads * ple_head_dim]
-void ple_gather(qwen4 *m, int pos, float *emb);   // n-gram rows ending at m->tokens[pos]
+void ple_gather(metalmoe *m, int pos, float *emb);   // n-gram rows ending at m->tokens[pos]
 // the same in two steps: the table row of each head, then one head's row (a page fault when cold: fetch them in parallel)
-void ple_rows(const qwen4 *m, int pos, uint64_t *rows);   // rows[ple_n_heads]
-void ple_head(const qwen4 *m, uint64_t row, float *out);  // out[ple_head_dim]
+void ple_rows(const metalmoe *m, int pos, uint64_t *rows);   // rows[ple_n_heads]
+void ple_head(const metalmoe *m, uint64_t row, float *out);  // out[ple_head_dim]
 
 

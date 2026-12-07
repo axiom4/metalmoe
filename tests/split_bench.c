@@ -2,7 +2,7 @@
 // Prefill once, cool down, then per round time each setting over the same positions (n_past is rewound: the
 // recurrent state drifts, the timing does not). Median of the rounds.
 // usage: split_bench model-00001.gguf text-file [cooldown_s]
-#include "qwen4_internal.h"
+#include "metalmoe_internal.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,11 +22,11 @@ int main(int argc, char **argv) {
     fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
     char *text = malloc(n + 1); fread(text, 1, n, f); text[n] = 0;
     int cool = argc > 3 ? atoi(argv[3]) : 60;
-    qwen4 *m = qwen4_load(argv[1], 32768);
-    if (!m || qwen4_gpu_init(m)) return 1;
+    metalmoe *m = metalmoe_load(argv[1], 32768);
+    if (!m || metalmoe_gpu_init(m)) return 1;
     int32_t *toks = malloc((n + 16) * 4);
-    int nt = tok_encode(qwen4_tok(m), text, (int)n, toks, (int)n + 16, 1), N = nt - STEPS;
-    qwen4_eval_gpu(m, toks, N);
+    int nt = tok_encode(metalmoe_tok(m), text, (int)n, toks, (int)n + 16, 1), N = nt - STEPS;
+    metalmoe_eval_gpu(m, toks, N);
     sleep(cool);
     double t[NCFG][ROUNDS];
     for (int r = 0; r < ROUNDS; r++)
@@ -34,7 +34,7 @@ int main(int argc, char **argv) {
             att_split_keys = cfg[c][0]; att_split_max = cfg[c][1];
             m->n_past = N;
             double t0 = now();
-            for (int i = 0; i < STEPS; i++) qwen4_step_gpu(m, toks[N + i]);
+            for (int i = 0; i < STEPS; i++) metalmoe_step_gpu(m, toks[N + i]);
             t[c][r] = now() - t0;
             sleep(2);
         }
