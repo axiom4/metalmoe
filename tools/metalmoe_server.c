@@ -293,6 +293,18 @@ static void content_text(const jv *c, sb *out) {
     }
 }
 
+// the system prompt's text, blocks joined by a blank line; Claude Code's billing header changes per request: it would
+// break the prompt cache
+static void sys_text(const jv *sys, sb *s) {
+    if (!sys || sys->t != J_ARR) { content_text(sys, s); return; }
+    for (int i = 0; i < sys->n; i++) {
+        const char *x = jgets(&sys->a[i], "text");
+        if (!x || !*x || !strncmp(x, "x-anthropic-billing-header", 26)) continue;
+        if (s->n) sb_puts(s, "\n\n");
+        sb_puts(s, x);
+    }
+}
+
 static void user_turn(rnd *r, sb *u, int *open) {
     if (!u->n && !*open) return;
     if (!*open) ctl(r, "<|im_start|>user\n");
@@ -404,14 +416,7 @@ static void render(rnd *r, const jv *req, const char *effort) {
                    "<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>");
     ctl(r, "<|im_end|>\n");
     sb s = {0};
-    if (sys && sys->t == J_ARR) {   // Claude Code's billing header changes per request: it would break the prompt cache
-        for (int i = 0; i < sys->n; i++) {
-            const char *x = jgets(&sys->a[i], "text");
-            if (!x || !*x || !strncmp(x, "x-anthropic-billing-header", 26)) continue;
-            if (s.n) sb_puts(&s, "\n\n");
-            sb_puts(&s, x);
-        }
-    } else content_text(sys, &s);
+    sys_text(sys, &s);
     if (s.n) { ctl(r, "<|im_start|>system\n"); dat(r, s.p, s.n); ctl(r, "<|im_end|>\n"); }
     free(s.p);
     flush(r); r->sys_end = r->n;
@@ -538,14 +543,7 @@ static void render_ink(rnd *r, const jv *req, const char *effort) {
     if (nt) { sb_puts(&js, "]"); ctl(r, "<|message_system|>"); dat(r, "tool_declare", 12); ctl(r, "<|content_xml|>"); dat(r, js.p, js.n); ctl(r, "<|end_message|>"); }
     free(js.p);
     sb s = {0};
-    if (sys && sys->t == J_ARR) {   // Claude Code's billing header changes per request: it would break the prompt cache
-        for (int i = 0; i < sys->n; i++) {
-            const char *x = jgets(&sys->a[i], "text");
-            if (!x || !*x || !strncmp(x, "x-anthropic-billing-header", 26)) continue;
-            if (s.n) sb_puts(&s, "\n\n");
-            sb_puts(&s, x);
-        }
-    } else content_text(sys, &s);
+    sys_text(sys, &s);
     if (s.n) ink_part(r, "<|message_system|>", NULL, "<|content_text|>", s.p, s.n);
     free(s.p);
     flush(r); r->sys_end = r->n;
