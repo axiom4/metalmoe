@@ -1,5 +1,6 @@
 #include "quant.h"
 #include <dispatch/dispatch.h>
+#include <math.h>
 #include <string.h>
 
 static inline float f16(const uint8_t *p) { _Float16 h; memcpy(&h, p, 2); return (float)h; }
@@ -18,9 +19,18 @@ size_t row_bytes(uint32_t t, int64_t n) {
     case T_Q4_K: return n / 256 * 144;
     case T_Q5_K: return n / 256 * 176;
     case T_Q6_K: return n / 256 * 210;
+    case T_NVFP4: return n / 64 * 36;
     }
     return 0;
 }
+
+// NVFP4 scale: unsigned E4M3, halved because the E2M1 table below is doubled (as in ggml)
+static inline float ue4m3(uint8_t x) {
+    if (x == 0 || x == 0x7F) return 0;
+    int e = (x >> 3) & 15, m = x & 7;
+    return (e ? ldexpf(1.0f + m / 8.0f, e - 7) : ldexpf((float)m, -9)) * 0.5f;
+}
+static const int8_t FP4[16] = { 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
 
 static inline void scale_min_k4(int j, const uint8_t *q, uint8_t *d, uint8_t *m) {
     if (j < 4) { *d = q[j] & 63; *m = q[j + 4] & 63; }
@@ -37,6 +47,14 @@ void dequant_row(uint32_t t, const void *src, float *y, int64_t n) {
         for (int64_t b = 0; b < n / 32; b++, p += 34) {
             float d = f16(p); const int8_t *q = (const int8_t *)(p + 2);
             for (int j = 0; j < 32; j++) *y++ = d * q[j];
+        }
+        return;
+    case T_NVFP4:   // 64 values: 4 E4M3 scales (one per 16), then 32 bytes of E2M1 pairs (j, j + 8) per 16
+        for (int64_t b = 0; b < n / 64; b++, p += 36) {
+            for (int s = 0; s < 4; s++, y += 16) {
+                float d = ue4m3(p[s]); const uint8_t *q = p + 4 + 8 * s;
+                for (int j = 0; j < 8; j++) { y[j] = d * FP4[q[j] & 15]; y[j + 8] = d * FP4[q[j] >> 4]; }
+            }
         }
         return;
     case T_IQ4_NL:
@@ -144,7 +162,7 @@ float dot_row(uint32_t t, const void *row, const float *x, int64_t n) {
         }
         return s;
     default: {
-        float tmp[256];   // f16 / bf16 / iq4_nl: dequant in 256-element chunks (n is a multiple of 32)
+        float tmp[256];   // f16 / bf16 / iq4_nl / nvfp4 / q2_K-q6_K: dequant in 256-element chunks (rows are whole blocks)
         for (int64_t i = 0; i < n; i += 256) {
             int64_t c = n - i < 256 ? n - i : 256;
             dequant_row(t, p + row_bytes(t, i), tmp, c);

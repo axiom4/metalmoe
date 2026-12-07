@@ -1,4 +1,4 @@
-// Byte-level BPE tokenizer (Qwen 3.5/4 pre-tokenizer), loaded from GGUF metadata.
+// Byte-level BPE tokenizer (Qwen 3.5/4 or, for tokenizer.ggml.pre "inkling2", GPT-4o pre-tokenizer), loaded from GGUF metadata.
 #pragma once
 #include "gguf.h"
 #include <stdint.h>

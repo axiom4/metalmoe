@@ -13,6 +13,7 @@ struct tokenizer {
     htab vocab, merges;
     int32_t *special; int n_special;              // control + user-defined ids, longest first
     int32_t eos, im_end, endoftext;
+    int gpt4o;                                    // tokenizer.ggml.pre "inkling2": GPT-4o pre-tokenizer, whole pre-tokens first
     uint32_t byte2cp[256];
     int16_t cp2byte[512];                         // mapped codepoints are all < 512
 };
@@ -106,6 +107,8 @@ tokenizer *tok_load(const gguf *g) {
     for (int i = 0; i < n; i++) if (t->type[i] == 3 || t->type[i] == 4) t->special[t->n_special++] = i;
     qsort_r(t->special, t->n_special, sizeof(int32_t), t, cmp_len_desc);
     t->eos = ke ? (int32_t)ke->v.u : -1;
+    const gkv *kp = gguf_find(g, "tokenizer.ggml.pre");
+    t->gpt4o = kp && kp->type == GT_STR && kp->v.s.n == 8 && !memcmp(kp->v.s.s, "inkling2", 8);
     t->im_end = tok_find(t, "<|im_end|>");
     t->endoftext = tok_find(t, "<|endoftext|>");
     // GPT-2 bytes_to_unicode
@@ -131,6 +134,10 @@ static int bpe_word(const tokenizer *t, const unsigned char *w, int wn, int32_t 
         return bpe_word(t, w + 1000, wn - 1000, out, cap, k);
     }
     for (int i = 0; i < wn; i++) { so[ns] = ml; sl[ns] = utf8_enc(t->byte2cp[w[i]], m + ml); ml += sl[ns++]; }
+    if (t->gpt4o) {                         // ignore_merges: a pre-token in the vocabulary is one token
+        int id = ht_get(&t->vocab, m, ml);
+        if (id >= 0) { if (n < cap) out[n] = id; return n + 1; }
+    }
     char key[512];
     for (;;) {
         int best = -1, br = 1 << 30;
@@ -191,6 +198,50 @@ static int pre_match(const uint32_t *c, int n, int i) {
     return e;
 }
 
+// GPT-4o regex as llama.cpp runs it ("upper" = a letter or mark other than a-z, "lower" = other than A-Z):
+// [^\r\n\p{L}\p{N}]?U*W+C?|[^\r\n\p{L}\p{N}]?U+W*C?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+
+// with C = (?i:'s|'t|'re|'ve|'m|'ll|'d)
+static int is_U(uint32_t c) { return is_LM(c) && !(c >= 'a' && c <= 'z'); }
+static int is_W(uint32_t c) { return is_LM(c) && !(c >= 'A' && c <= 'Z'); }
+static int contraction(const uint32_t *c, int n, int j) {
+    if (j + 1 >= n || c[j] != '\'') return j;
+    uint32_t a = c[j + 1] | 32, b = j + 2 < n ? c[j + 2] | 32 : 0;
+    if (a == 's' || a == 't' || a == 'm' || a == 'd') return j + 2;
+    if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l')) return j + 3;
+    return j;
+}
+static int letters(const uint32_t *c, int n, int s, int alt) {   // one of the two letter alternatives at s, or -1
+    int a = s; while (a < n && is_U(c[a])) a++;                   // U run [s, a)
+    if (alt == 2) { if (a == s) return -1; while (a < n && is_W(c[a])) a++; return contraction(c, n, a); }
+    for (int k = a; k >= s; k--) {                                // U* backs off until W+ matches
+        if (k < n && is_W(c[k])) { int j = k; while (j < n && is_W(c[j])) j++; return contraction(c, n, j); }
+    }
+    return -1;
+}
+static int pre_match_gpt4o(const uint32_t *c, int n, int i) {
+    int pre = !is_nl(c[i]) && !is_L(c[i]) && !is_N(c[i]) && i + 1 < n;
+    for (int alt = 1; alt <= 2; alt++) {
+        int j = pre ? letters(c, n, i + 1, alt) : -1;
+        if (j < 0) j = letters(c, n, i, alt);
+        if (j > i) return j;
+    }
+    if (is_N(c[i])) { int j = i; while (j < n && j < i + 3 && is_N(c[j])) j++; return j; }
+    {
+        int s = c[i] == ' ' && i + 1 < n && !is_WS(c[i + 1]) && !is_L(c[i + 1]) && !is_N(c[i + 1]) ? i + 1 : i;
+        if (!is_WS(c[s]) && !is_L(c[s]) && !is_N(c[s])) {
+            int j = s; while (j < n && !is_WS(c[j]) && !is_L(c[j]) && !is_N(c[j])) j++;
+            while (j < n && (is_nl(c[j]) || c[j] == '/')) j++;
+            return j;
+        }
+    }
+    int e = i; while (e < n && is_WS(c[e])) e++;
+    int last_nl = -1; for (int j = i; j < e; j++) if (is_nl(c[j])) last_nl = j;
+    if (last_nl >= 0) return last_nl + 1;
+    if (e == n) return e;
+    if (e - i >= 2) return e - 1;
+    return e;
+}
+
 static int encode_text(const tokenizer *t, const unsigned char *s, int len, int32_t *out, int cap, int n) {
     if (len <= 0) return n;
     uint32_t *cp = malloc((len + 1) * sizeof *cp);
@@ -198,7 +249,7 @@ static int encode_text(const tokenizer *t, const unsigned char *s, int len, int3
     for (int i = 0; i < len;) { off[nc] = i; i += utf8_dec(s + i, len - i, &cp[nc]); nc++; }
     off[nc] = len;
     for (int i = 0; i < nc;) {
-        int j = pre_match(cp, nc, i);
+        int j = t->gpt4o ? pre_match_gpt4o(cp, nc, i) : pre_match(cp, nc, i);
         n = bpe_word(t, s + off[i], off[j] - off[i], out, cap, n);
         i = j;
     }

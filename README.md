@@ -197,6 +197,7 @@ flowchart LR
 | [src/expert_cache.m](src/expert_cache.m) | optional expert cache: slot pool, per-layer handshake, loader thread, shadow experts |
 | [tools/gguf_dump.c](tools/gguf_dump.c) | prints a GGUF's keys and tensors |
 | [tools/expert_stats.c](tools/expert_stats.c) | expert usage over a text: concentration per layer, resident expert bytes |
+| [src/inkling2.c](src/inkling2.c) | Inkling 2 (`inkling2_loop`): loading and CPU reference forward (see Inkling 2) |
 | [tools/ppl.c](tools/ppl.c) | perplexity of a text (prefill, then teacher-forced decode), speeds, expert cache counters |
 | [tools/metalmoe_server.c](tools/metalmoe_server.c) | Anthropic Messages API for Claude Code: chat template, tool calls, SSE, prompt cache |
 
@@ -381,6 +382,48 @@ Measured: `gpu_test` with the edit matches the CPU path (corr 1.000000); `ppl` 1
 Disk snapshots (`-s`) are keyed by the edit too. The GGUF builds of the same model mix q6_K and q4_K experts (no
 expert cache) and use q5_0, which this engine does not read.
 
+## Inkling 2
+
+Second model, in progress: [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)
+(GGUF architecture `inkling2_loop`, 128 experts, 8 used), API in [include/inkling2.h](include/inkling2.h). Done: the
+loader, the GPT-4o pre-tokenizer (`tokenizer.ggml.pre` `inkling2`, whole pre-tokens first), NVFP4 weights (the
+experts, with a scale per expert) and the CPU reference forward. Not yet: the Metal path, the server, the DSpark MTP
+and images.
+
+What differs from Qwen4: no RoPE (a learned bias per relative distance, rank 16, and a sink logit per query); short
+causal convolutions (kernel 4) after K, V, the attention output and the MoE output, with input-dependent taps on the
+full-attention layers; a new residual stream every 6 layers, each block input mixed from the earlier stream starts by
+attention over depth; layers 6-17 run three times (48 layer visits), each later pass restarting from the prelude with
+gated messages from the previous pass; sigmoid router with a selection bias and SITU activation; final logits
+soft-capped at 30.
+
+```sh
+curl -L -o models/Inkling-2-Mini-UD-Q4_K_M.gguf \
+  https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-Q4_K_M.gguf
+./build/ink2_logits_test models/Inkling-2-Mini-UD-Q4_K_M.gguf
+```
+
+Measured: 50 tokens (chat markup, code, digits, accented capitals), tokens identical to llama.cpp, logits corr 1.00000
+at every position, 0.49 s per token on the CPU. Not yet checked past 1024 tokens (the sliding window and the
+relative-bias extent).
+
+Uncensored: [OpenUncensored/Inkling-2-Mini-Uncensored](https://huggingface.co/OpenUncensored/Inkling-2-Mini-Uncensored)
+edits only the attention output projections of layers 4-23, `W' = W - s Q Qᵀ W` with one rank-2 `Q` (s = 4.0, and
+2.5 on the loop core, which runs three times). [tools/ink2_edit.py](tools/ink2_edit.py) turns its `edit.pt` into a
+safetensors file (a restricted unpickler: it builds tensors and nothing else); `METALMOE_ABLATE` then applies it to
+the projection outputs, before the post-attention convolution (per channel, so it does not commute with the edit):
+
+```sh
+curl -L -o models/inkling-uncensored-edit.pt \
+  https://huggingface.co/OpenUncensored/Inkling-2-Mini-Uncensored/resolve/main/edit.pt
+python3 tools/ink2_edit.py models/inkling-uncensored-edit.pt models/inkling-uncensored-edit.safetensors
+METALMOE_ABLATE=models/inkling-uncensored-edit.safetensors ./build/ink2_logits_test models/Inkling-2-Mini-UD-Q4_K_M.gguf
+```
+
+With the edit the logits move away from the stock model's (corr 0.94-0.99 over the 50 test tokens, the top token
+mostly the same); there is no GGUF of the edited model to compare against exactly. A Qwen4 edit file is refused by
+the Inkling loader and the other way round.
+
 ## Speculative decoding with MTP
 
 The MTP layer is one extra transformer layer (attention + MoE) with its own caches. From the target's residual streams
@@ -451,6 +494,7 @@ Most tests take the first model shard; the ones marked llama.cpp need it install
 | `gpu_bench model [n]` | decode speed and GPU time per token |
 | `split_bench model file` | decode attention split-K settings at long context |
 | `tok_test model [files]` | tokenizer vs llama.cpp (llama.cpp) |
+| `ink2_logits_test model [prompt]` | Inkling 2: tokens vs `llama_tokenize`, CPU path vs llama.cpp per position (llama.cpp) |
 | `logits_test model [prompt]` | CPU path vs llama.cpp per position; `METALMOE_GPU=1`: Metal path (llama.cpp) |
 | `ref_prefill_test model file` | blocked prefill vs llama.cpp batched, last-token logits (llama.cpp) |
 | `vision_test model mmproj image [prompt]` | image embeddings vs mtmd on the same pixels, then the logits after a prompt with the image (llama.cpp); a prompt without `<__media__>` gives the text-only baseline. Measured on a 640x488 photo: embeddings corr 0.9994, logits corr 0.961 and the same top token, as the 405-token text-only baseline (0.961) |
@@ -470,7 +514,7 @@ Environment variables:
 | `SPEC_TEMP=t` | `spec_test` samples at temperature t (seed 1, min-p 0.05) on both paths; `SPEC_TOPK` (20) and `SPEC_TOPP` (0.95) set top-k and top-p |
 | `METALMOE_EXPERT_CACHE_GB=n` | keep the routed experts in an n GB cache instead of wiring all 18.1 GB (see Expert cache); needs gate, up and down of the same size (not Q5_K_M's q6_K down) |
 | `METALMOE_SHADOW=file` | with the cache: run cache misses on a low-bit copy of the experts instead of waiting for the disk (see Shadow experts); `self` for the test |
-| `METALMOE_ABLATE=file` | apply a directional-ablation edit (`edit.safetensors`) to the block outputs (see Uncensored edit) |
+| `METALMOE_ABLATE=file` | apply a directional-ablation edit to the block outputs: Qwen4 `edit.safetensors` (see Uncensored edit), Inkling 2 via `tools/ink2_edit.py` (see Inkling 2) |
 | `METALMOE_KV=q8` | K/V cache in q8_0 instead of half (disk snapshots of the other format are refused) |
 | `METALMOE_NO_NGRAM=1` | speculative steps use only the MTP draft |
 

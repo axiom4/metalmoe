@@ -108,6 +108,21 @@ int main(void) {
                sqrt(qe / qr), dd, e_mv, e_mm, e_64, e_128, b ? "FAILED" : "ok");
         bad |= b;
     }
+    {   // nvfp4 (Inkling experts): dequant only, no Metal matmul yet
+        size_t rb = row_bytes(T_NVFP4, N_IN);
+        uint8_t *W = malloc(rb * N_OUT);
+        int b = rb != ggml_row_size((enum ggml_type)T_NVFP4, N_IN);
+        double dd = 0, qe = 0, qr = 0;
+        if (!b) {
+            ggml_quantize_chunk((enum ggml_type)T_NVFP4, w, W, 0, N_OUT, N_IN, NULL);
+            ggml_get_type_traits((enum ggml_type)T_NVFP4)->to_float(W, gg, (int64_t)N_IN * N_OUT);
+            for (int r = 0; r < N_OUT; r++) dequant_row(T_NVFP4, W + r * rb, dq + r * N_IN, N_IN);
+            for (int i = 0; i < N_IN * N_OUT; i++) { dd = fmax(dd, fabs(dq[i] - gg[i])); qe += (dq[i] - w[i]) * (dq[i] - w[i]); qr += w[i] * w[i]; }
+            b = dd > 0 || !(qe < qr * 0.05);
+        }
+        printf("nvfp4 rms quant error %.4f | dequant vs ggml %.1e %s\n", sqrt(qe / qr), dd, b ? "FAILED" : "ok");
+        bad |= b; free(W);
+    }
     free(w); free(x); free(dq); free(gg); free(ref);
     }
     printf("%s\n", bad ? "FAILED" : "OK");

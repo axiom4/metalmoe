@@ -17,7 +17,7 @@ KERNELS := src/kernels/common.metal include/gpu_params.h src/kernels/matmul.meta
 # engine tests: GPU vs CPU, blocked vs token-by-token, small blocks, long-context decode, sparse vs masked attention
 ENGINE_TESTS := gpu_test gpu_bench prefill_test block_test decode_long sparse_cmp split_bench mtp_test spec_test ctx_test recover_test qsa_test sample_test ecache_test snap_test
 # tests against llama.cpp
-REF_TESTS := tok_test logits_test ref_prefill_test vision_test
+REF_TESTS := tok_test logits_test ref_prefill_test vision_test ink2_logits_test
 
 all: $(B)/gguf_dump $(B)/expert_stats $(B)/ppl $(B)/metalmoe_server $(B)/gguf_test $(B)/attn_kernel_test $(B)/quant_test $(addprefix $(B)/,$(ENGINE_TESTS) $(REF_TESTS))
 
@@ -56,6 +56,11 @@ $(B)/quant_test: tests/quant_test.m src/quant.c include/quant.h include/gpu_para
 
 $(B)/logits_test $(B)/ref_prefill_test: $(B)/%: tests/%.c $(ENGINE) $(HEADERS)
 	cc $(CFLAGS) $(ENGINE) $< $(REF) $(METAL) -o $@
+
+# Inkling 2: CPU reference vs llama.cpp (tokens and logits)
+INK2 := src/gguf.c src/tokenizer.c src/quant.c src/inkling2.c
+$(B)/ink2_logits_test: tests/ink2_logits_test.c $(INK2) $(HEADERS)
+	cc $(CFLAGS) $(INK2) $< $(REF) -o $@
 
 # image input vs llama.cpp mtmd: embeddings and logits
 $(B)/vision_test: tests/vision_test.c $(ENGINE) $(HEADERS)
