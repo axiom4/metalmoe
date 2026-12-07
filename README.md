@@ -85,8 +85,9 @@ failed, to test recovery.
 `/v1/messages/count_tokens`) on 127.0.0.1, so Claude Code can run on the local model:
 
 ```sh
+export METALMOE_KEY=$(openssl rand -hex 16)   # the API key: the server reads it, Claude Code sends it
 METALMOE_EXPERT_CACHE_GB=8 ./build/metalmoe_server models/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf \
-    models/mtp-Qwen4-35B-A3B-Q8_0.gguf -c 131072 -s ~/.cache/metalmoe -k "$METALMOE_KEY"
+    models/mtp-Qwen4-35B-A3B-Q8_0.gguf -c 131072 -s ~/.cache/metalmoe
 
 ANTHROPIC_BASE_URL=http://127.0.0.1:8090 ANTHROPIC_AUTH_TOKEN="$METALMOE_KEY" ANTHROPIC_MODEL=qwen4 \
 ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen4 CLAUDE_CODE_MAX_CONTEXT_TOKENS=131072 CLAUDE_CODE_MAX_OUTPUT_TOKENS=16000 \
@@ -113,7 +114,7 @@ Recommended settings, on a 36 GB machine:
 | `-e effort` | high | `off`, `low`, `high` or `xhigh`: the model reasons first, streamed as thinking blocks, when the request asks for thinking, or says nothing and offers tools with a model name other than a haiku (Claude Code's agent turns, not its titles and summaries); `off` never |
 | `-w url` | none | SearXNG instance for the web search server tool (Claude Code's WebSearch); without it the tool is not offered |
 | `-s dir` | none | keeps the system-prompt prefixes on disk (about 0.54 GB each, the 4 most recently used), so a new session after a restart starts after them |
-| `-k key` | none | requests must carry it in `x-api-key` or `Authorization: Bearer` (else 401), on the workers' ports too. Without a key or with one, requests from web pages (an `Origin` header, or a `Host` other than `127.0.0.1` / `localhost` / `[::1]`) get 403 |
+| `-k key` | `$METALMOE_KEY` | requests must carry it in `x-api-key` or `Authorization: Bearer` (else 401), on the workers' ports too. Without a key or with one, requests from web pages (an `Origin` header, or a `Host` other than `127.0.0.1` / `localhost` / `[::1]`) get 403. Prefer the environment variable: `ps` shows a key given with `-k` to every user of the machine |
 | `-v mmproj` | none | the image encoder GGUF (`mmproj-Qwen4-35B-A3B-BF16.gguf`, 0.9 GB, from the same repository as the model): `image` blocks with a base64 source, in user messages and tool results (Claude Code's Read of a picture), go to the model; without it they become a placeholder |
 | `-n workers` | 1 | up to 8 engine processes on ports `port + 1 ..`, so subagents and side requests run beside the main conversation; each conversation (system prompt and first message) goes back to the worker holding its prompt cache. Weights are shared (one mmap); each worker adds its own K/V, scratch and cache (lower `-c`). A worker that has exited is started again by the next request sent to it |
 
@@ -160,7 +161,7 @@ The log line of each request splits its prefill into cache work (restores, disk)
 The same server runs [Inkling 2 Mini](#inkling-2) when given its GGUF (it reads the architecture from the file):
 
 ```sh
-./build/metalmoe_server models/Inkling-2-Mini-UD-Q4_K_M.gguf -c 131072 -s ~/.cache/metalmoe-inkling -k "$METALMOE_KEY"
+./build/metalmoe_server models/Inkling-2-Mini-UD-Q4_K_M.gguf -c 131072 -s ~/.cache/metalmoe-inkling
 
 ANTHROPIC_BASE_URL=http://127.0.0.1:8090 ANTHROPIC_AUTH_TOKEN="$METALMOE_KEY" ANTHROPIC_MODEL=inkling \
 ANTHROPIC_DEFAULT_HAIKU_MODEL=inkling CLAUDE_CODE_MAX_CONTEXT_TOKENS=131072 CLAUDE_CODE_MAX_OUTPUT_TOKENS=16000 \

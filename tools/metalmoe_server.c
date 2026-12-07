@@ -1,6 +1,6 @@
 // Anthropic Messages API on the Metal engine, for Claude Code: ANTHROPIC_BASE_URL=http://127.0.0.1:PORT.
 // usage: metalmoe_server model-00001.gguf [mtp.gguf] [-p port] [-c n_ctx] [-t temp] [-e off|low|high|xhigh] [-w searxng_url]
-//                    [-s snapshot_dir] [-k api_key] [-n workers] [-v mmproj.gguf]
+//                    [-s snapshot_dir] [-k api_key (default $METALMOE_KEY)] [-n workers] [-v mmproj.gguf]
 //        metalmoe_server --selftest   (template rendering and tool-call parsing, no model)
 // POST /v1/messages (stream or not) and /v1/messages/count_tokens. One request at a time: others wait in the listen
 // queue. The prompt follows the GGUF's chat template; tool calls use its XML format and come back as tool_use blocks.
@@ -798,7 +798,7 @@ static int web_search(const jv *tool, const char *query, sb *text, sb *results) 
     }
     jv r = {0}, *list;
     if (code == 200 && !jparse_all(body.p ? body.p : "", body.n, &r) && (list = jget(&r, "results")) && list->t == J_ARR) {
-        sb_printf(text, "Web search results for \"%s\":\n", query);
+        sb_puts(text, "Web search results for \""); sb_puts(text, query); sb_puts(text, "\":\n");   // sb_printf cuts at 512 bytes
         sb_puts(results, "[");
         int k = 0;
         for (int i = 0; i < list->n && k < 8; i++) {
@@ -1379,7 +1379,7 @@ static struct { int port, busy; uint64_t key; double last; pid_t pid; } g_w[MAX_
 static int g_nw, g_argc;
 static char **g_argv;
 
-// worker i: this program again on its port, without -n, with -k; it exits when this one does (EOF on its fd 0)
+// worker i: this program again on its port, without -n, with the same key (argv or environment); it exits when this one does (EOF on its fd 0)
 static int spawn_worker(int i) {
     int pp[2]; char pt[16]; char *av[64]; int n = 0;
     if (pipe(pp) || fcntl(pp[1], F_SETFD, FD_CLOEXEC)) { perror("pipe"); return -1; }   // later workers must not hold it
@@ -1747,9 +1747,10 @@ int main(int argc, char **argv) {
         else if (!path) path = argv[i];
         else mtp = argv[i], g_mtp = 1;
     }
+    if (!g_key || !*g_key) { const char *e = getenv("METALMOE_KEY"); g_key = e && *e ? e : NULL; }   // not in argv: ps shows it
     if (!path || g_nw < 0 || g_nw > MAX_WORKERS || (strcmp(g_effort, "off") && strcmp(g_effort, "low") && strcmp(g_effort, "high") && strcmp(g_effort, "xhigh"))) {
         fprintf(stderr, "usage: metalmoe_server model-00001.gguf [mtp.gguf] [-p port] [-c n_ctx] [-t temp] [-e off|low|high|xhigh] [-w searxng_url]\n"
-                        "                    [-s snapshot_dir] [-k api_key] [-n workers (<= 8)] [-v mmproj.gguf]\n"
+                        "                    [-s snapshot_dir] [-k api_key (default $METALMOE_KEY)] [-n workers (<= 8)] [-v mmproj.gguf]\n"
                         "       metalmoe_server --selftest\n");
         return 1;
     }
