@@ -14,9 +14,10 @@ extern int att_split_keys, att_split_max;   // about this many keys per split, a
     X(ssm_conv) X(l2_heads) X(delta_rule) X(gdn_prep) X(gdn_chunk) X(gdn_norm) \
     X(attn_prep) X(attn) X(attn_merge) X(fa) X(fa_sparse) X(idx_prep) X(idx_pool) X(idx_select) \
     X(router_topk) X(moe_lists) X(moe_offs) X(swiglu) X(moe_sum) X(ple_gate) X(ple_conv) \
-    X(embed_q8_0) X(mtp_concat) X(argmax_row) X(attn_prep_q8) X(attn_q8) X(fa_q8) X(fa_sparse_q8)
+    X(embed_q8_0) X(mtp_concat) X(argmax_row) X(attn_prep_q8) X(attn_q8) X(fa_q8) X(fa_sparse_q8) \
+    X(ink_rms) X(ink_mix) X(ink_ctrl) X(ink_conv) X(ink_qk) X(ink_attn) X(ink_fa) X(ink_resid) X(ink_copy) X(ink_router) X(ink_situ) X(ink_moe_sum)
 
-enum { WT_Q8_0, WT_Q4_K, WT_BF16, WT_F32, WT_Q3_K, WT_Q5_K, WT_Q6_K, WT_Q2_K, WT_N };   // weight types with GPU matmuls: index into the pipeline arrays
+enum { WT_Q8_0, WT_Q4_K, WT_BF16, WT_F32, WT_Q3_K, WT_Q5_K, WT_Q6_K, WT_Q2_K, WT_NVFP4, WT_N };   // weight types with GPU matmuls: index into the pipeline arrays
 
 typedef id<MTLComputePipelineState> kpipe;
 typedef struct { id<MTLBuffer> buf; const uint8_t *base; size_t len; } wchunk;   // no-copy window of the GGUF mmap
@@ -73,6 +74,13 @@ typedef struct {
     id<MTLBuffer> pool;       // its slots: [slot][gate, up, down]
     uint32_t i_tbl, i_pred;   // its table in I: [layer][expert] -> slot; the next layer's guessed picks [T][K]
 } gpu;
+
+// shared with the Inkling 2 host (inkling2_metal.m)
+int load_pipelines(gpu *g);                                  // compile the kernels, every pipeline
+void map_tensors(gpu *g, gguf *f, const gtensor **ts, int n);   // no-copy chunks over the tensors' mmap ranges
+int wtype(int t);                                            // GGUF type -> WT_* (exits when there is no GPU matmul)
+wchunk *chunk_of(gpu *g, const W *w);                        // the chunk holding w
+uint32_t mv_lanes(uint32_t n_in);                            // threads per matvec row
 
 typedef struct ecache ecache;
 #define SHADOW_LOAD_MAX 64   // picks per handshake up to which shadow mode runs misses on the shadow (decode)

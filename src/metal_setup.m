@@ -18,7 +18,7 @@ static kpipe mkpipe(gpu *g, id<MTLLibrary> lib, const char *name) {
     return p;
 }
 
-static int load_pipelines(gpu *g) {
+int load_pipelines(gpu *g) {
     NSError *err = nil;
     NSString *src = [[NSString alloc] initWithBytes:kernels_metal length:kernels_metal_len encoding:NSUTF8StringEncoding];
     MTLCompileOptions *opt = [MTLCompileOptions new];
@@ -28,7 +28,7 @@ static int load_pipelines(gpu *g) {
 #define X(name) g->name = mkpipe(g, lib, #name);
     PIPELINES(X)
 #undef X
-    static const char *wt[WT_N] = { "q8_0", "q4_K", "bf16", "f32", "q3_K", "q5_K", "q6_K", "q2_K" };
+    static const char *wt[WT_N] = { "q8_0", "q4_K", "bf16", "f32", "q3_K", "q5_K", "q6_K", "q2_K", "nvfp4" };
     for (int i = 0; i < WT_N; i++) {
         char nm[32];
         snprintf(nm, sizeof nm, "mv_%s", wt[i]);    g->mv[i] = mkpipe(g, lib, nm);
@@ -50,7 +50,7 @@ static int cmp_tensor_off(const void *a, const void *b) {
 
 // Wrap the mmap ranges that hold tensors ts[n] of f in no-copy buffers of at most CHUNK_MAX; a gap over 256 MB (the
 // PLE table) splits a chunk.
-static void map_tensors(gpu *g, gguf *f, const gtensor **ts, int n) {
+void map_tensors(gpu *g, gguf *f, const gtensor **ts, int n) {
     qsort(ts, n, sizeof *ts, cmp_tensor_off);
     int i = 0;
     while (i < n) {

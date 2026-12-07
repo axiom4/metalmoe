@@ -198,6 +198,7 @@ flowchart LR
 | [tools/gguf_dump.c](tools/gguf_dump.c) | prints a GGUF's keys and tensors |
 | [tools/expert_stats.c](tools/expert_stats.c) | expert usage over a text: concentration per layer, resident expert bytes |
 | [src/inkling2.c](src/inkling2.c) | Inkling 2 (`inkling2_loop`): loading and CPU reference forward (see Inkling 2) |
+| [src/inkling2_metal.m](src/inkling2_metal.m), [src/kernels/inkling2.metal](src/kernels/inkling2.metal) | Inkling 2 Metal path: host (blocks of 512 tokens, shared matmuls and expert lists) and kernels (depth mix, loop control, short conv, relative-bias attention and its flash-attention prefill, sigmoid router, SITU) |
 | [tools/ppl.c](tools/ppl.c) | perplexity of a text (prefill, then teacher-forced decode), speeds, expert cache counters |
 | [tools/metalmoe_server.c](tools/metalmoe_server.c) | Anthropic Messages API for Claude Code: chat template, tool calls, SSE, prompt cache |
 
@@ -494,7 +495,8 @@ Most tests take the first model shard; the ones marked llama.cpp need it install
 | `gpu_bench model [n]` | decode speed and GPU time per token |
 | `split_bench model file` | decode attention split-K settings at long context |
 | `tok_test model [files]` | tokenizer vs llama.cpp (llama.cpp) |
-| `ink2_logits_test model [prompt]` | Inkling 2: tokens vs `llama_tokenize`, CPU path vs llama.cpp per position (llama.cpp) |
+| `ink2_logits_test model [prompt]` | Inkling 2: tokens vs `llama_tokenize`, CPU path vs llama.cpp per position; `INK2_GPU=1`: Metal path on a 2610-token prompt, one block call then 8 decode steps (llama.cpp) |
+| `ink2_gpu_test model [n]` | Inkling 2: Metal vs CPU path, prompt block then n decode steps; `bench`: GPU only, 2048-token prefill and 64 decode steps |
 | `logits_test model [prompt]` | CPU path vs llama.cpp per position; `METALMOE_GPU=1`: Metal path (llama.cpp) |
 | `ref_prefill_test model file` | blocked prefill vs llama.cpp batched, last-token logits (llama.cpp) |
 | `vision_test model mmproj image [prompt]` | image embeddings vs mtmd on the same pixels, then the logits after a prompt with the image (llama.cpp); a prompt without `<__media__>` gives the text-only baseline. Measured on a 640x488 photo: embeddings corr 0.9994, logits corr 0.961 and the same top token, as the 405-token text-only baseline (0.961) |

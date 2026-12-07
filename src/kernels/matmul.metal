@@ -41,6 +41,7 @@ MV_KERNEL(mv_q5_K, chunk_q5_K, (p.n_in / 256) * 176)
 MV_KERNEL(mv_q6_K, chunk_q6_K, (p.n_in / 256) * 210)
 MV_KERNEL(mv_bf16, chunk_bf16, p.n_in * 2)
 MV_KERNEL(mv_f32,  chunk_f32,  p.n_in * 4)
+MV_KERNEL(mv_nvfp4, chunk_nvfp4, (p.n_in / 64) * 36)
 
 // ---------------------------------------------------------------- matmul (T large): 64 rows x 32 columns per threadgroup
 // Columns are tokens, or (MoE) the entries of expert e's list: entry v -> x row v / x_div, y row v.
@@ -102,6 +103,7 @@ MM_KERNEL(mm_q5_K, dq_q5_K)
 MM_KERNEL(mm_q6_K, dq_q6_K)
 MM_KERNEL(mm_bf16, dq_bf16)
 MM_KERNEL(mm_f32,  dq_f32)
+MM_KERNEL(mm_nvfp4, dq_nvfp4)
 
 // ---------------------------------------------------------------- matmul, half activations read from device (Metal 4 matmul2d)
 // X: half rows of n_in, packed: dense row t = column t; list mode: expert e's entries are rows I[offs_off + e] + c.
@@ -141,6 +143,7 @@ kernel void mh(device const uchar *W [[buffer(0)]], device float *A [[buffer(1)]
             else if (QT == 13) dq_q5_K(row, k0 / 32, ah, y);
             else if (QT == 14) dq_q6_K(row, k0 / 32, ah, y);
             else if (QT == 30) dq_bf16(row, k0 / 32, ah, y);
+            else if (QT == 40) dq_nvfp4(row, k0 / 32, ah, y);
             else dq_f32(row, k0 / 32, ah, y);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -161,6 +164,7 @@ MH(64, 10, "mh64_q2_K") MH(128, 10, "mh128_q2_K") MH(64, 11, "mh64_q3_K") MH(64,
 MH(128, 11, "mh128_q3_K") MH(128, 13, "mh128_q5_K") MH(128, 14, "mh128_q6_K")
 MH(64, 8, "mh64_q8_0")  MH(64, 12, "mh64_q4_K")  MH(64, 30, "mh64_bf16")  MH(64, 0, "mh64_f32")
 MH(128, 8, "mh128_q8_0") MH(128, 12, "mh128_q4_K") MH(128, 30, "mh128_bf16") MH(128, 0, "mh128_f32")
+MH(64, 40, "mh64_nvfp4") MH(128, 40, "mh128_nvfp4")
 
 // X[r][k] = half(A[x_off + src(r) * x_stride + k]), src(r) = r (dense) or I[prow_off + r] / x_div (MoE packed rows)
 kernel void pack_half(device const float *A [[buffer(0)]], device const int *I [[buffer(1)]], constant PK &p [[buffer(2)]],

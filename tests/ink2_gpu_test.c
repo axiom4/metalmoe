@@ -1,0 +1,77 @@
+// Inkling 2: Metal path vs the CPU reference. The prompt as one block (tiled matmuls), then greedy decode one token at
+// a time (matvecs), logits compared at each step: max |gpu - cpu| over the max |cpu|, and the argmax.
+// usage: ink2_gpu_test model.gguf [n_decode]
+//        ink2_gpu_test model.gguf bench   (GPU only: 2048-token prefill, then 64 decode steps)
+#include "inkling2.h"
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static int argmax(const float *x, int n) { int b = 0; for (int i = 1; i < n; i++) if (x[i] > x[b]) b = i; return b; }
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
+
+// 1 when the GPU logits are off: relative error over 3% or a different argmax with a clear CPU margin
+static int compare(const char *what, const float *c, const float *gl, int n) {
+    double md = 0, mr = 0;
+    for (int i = 0; i < n; i++) { md = fmax(md, fabs(gl[i] - c[i])); mr = fmax(mr, fabs(c[i])); }
+    int ac = argmax(c, n), ag = argmax(gl, n);
+    float second = -INFINITY;
+    for (int i = 0; i < n; i++) if (i != ac && c[i] > second) second = c[i];
+    int bad = md / mr > 0.03 || (ac != ag && c[ac] - second > 0.5f);
+    printf("%-12s rel err %.4f argmax cpu %6d gpu %6d %s\n", what, md / mr, ac, ag, bad ? "FAILED" : "ok");
+    return bad;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) { fprintf(stderr, "usage: ink2_gpu_test model.gguf [n_decode]\n"); return 2; }
+    if (argc > 2 && !strcmp(argv[2], "bench")) {
+        ink2 *m = ink2_load(argv[1], 4096);
+        if (!m || ink2_gpu_init(m)) return 1;
+        int32_t *tk = malloc(sizeof(int32_t) * 2048);
+        for (int i = 0; i < 2048; i++) tk[i] = 1000 + (i * 7919) % 50000;
+        ink2_eval_gpu(m, tk, 16);   // warm up: page in the dense weights
+        ink2_reset(m);
+        if (getenv("METALMOE_PROF")) { fprintf(stderr, "warm-up:\n"); ink2_prof_dump(); }
+        double a = now();
+        const float *l = ink2_eval_gpu(m, tk, 2048);
+        double b = now();
+        if (getenv("METALMOE_PROF")) { fprintf(stderr, "prefill:\n"); ink2_prof_dump(); }
+        int32_t nx = argmax(l, ink2_n_vocab(m));
+        for (int s = 0; s < 64; s++) { l = ink2_eval_gpu(m, &nx, 1); nx = argmax(l, ink2_n_vocab(m)); }
+        if (getenv("METALMOE_PROF")) { fprintf(stderr, "decode:\n"); ink2_prof_dump(); }
+        printf("prefill %.0f tok/s, decode %.1f ms/token\n", 2048 / (b - a), (now() - b) * 1e3 / 64);
+        return 0;
+    }
+    int n_dec = argc > 2 ? atoi(argv[2]) : 8;
+    const char *prompt = "<|message_user|>Write a short poem about the sea, then list three prime numbers.<|end_message|><|message_model|>";
+    ink2 *cm = ink2_load(argv[1], 512), *gm = ink2_load(argv[1], 512);
+    if (!cm || !gm || ink2_gpu_init(gm)) { fprintf(stderr, "load failed\n"); return 1; }
+    int32_t toks[512];
+    int n = tok_encode(ink2_tok(cm), prompt, (int)strlen(prompt), toks, 256, 1), V = ink2_n_vocab(cm), bad = 0;
+    float *c = NULL, *gl = malloc(sizeof(float) * V);
+    double t0 = now();
+    for (int i = 0; i < n; i++) c = ink2_step(cm, toks[i]);
+    double t1 = now();
+    const float *g = ink2_eval_gpu(gm, toks, n);
+    double t2 = now();
+    if (!c || !g) { fprintf(stderr, "eval failed\n"); return 1; }
+    printf("prompt %d tokens: cpu %.1f s, gpu %.3f s\n", n, t1 - t0, t2 - t1);
+    memcpy(gl, g, sizeof(float) * V);
+    bad |= compare("prompt", c, gl, V);
+    double tg = 0;
+    for (int s = 0; s < n_dec; s++) {
+        int32_t nx = argmax(c, V);
+        c = ink2_step(cm, nx);
+        double a = now();
+        g = ink2_eval_gpu(gm, &nx, 1);
+        tg += now() - a;
+        if (!c || !g) { fprintf(stderr, "eval failed\n"); return 1; }
+        char what[32]; snprintf(what, sizeof what, "decode %d", s);
+        bad |= compare(what, c, g, V);
+    }
+    if (n_dec) printf("gpu decode %.1f ms/token\n", tg * 1e3 / n_dec);
+    printf("%s\n", bad ? "FAILED" : "OK");
+    return bad;
+}

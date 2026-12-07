@@ -1,4 +1,5 @@
-// Inkling 2 (GGUF architecture "inkling2_loop", e.g. Inkling-2-Mini): CPU reference forward, one token at a time.
+// Inkling 2 (GGUF architecture "inkling2_loop", e.g. Inkling-2-Mini): CPU reference forward, one token at a time,
+// and the Metal path (inkling2_metal.m), blocks of tokens.
 // Reference: llama.cpp src/models/inkling2.cpp and inkling2-loop.cpp (graph), llama-graph.cpp (MoE, attention bias).
 #pragma once
 #include "tokenizer.h"
@@ -12,3 +13,8 @@ void ink2_reset(ink2 *m);                       // back to an empty context
 const tokenizer *ink2_tok(const ink2 *m);
 int ink2_n_vocab(const ink2 *m);                // the unpadded vocabulary (the logits past it are dropped)
 int ink2_n_past(const ink2 *m);
+
+// Metal. After ink2_gpu_init, use ink2_eval_gpu instead of ink2_step (one model, one path; ink2_reset for both).
+int ink2_gpu_init(ink2 *m);                                // 0 when ready
+float *ink2_eval_gpu(ink2 *m, const int32_t *tok, int n);  // n tokens at ink2_n_past; logits of the last, NULL on error
+void ink2_prof_dump(void);                                 // METALMOE_PROF=1: GPU time per stage since the last dump

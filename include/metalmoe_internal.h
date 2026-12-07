@@ -5,7 +5,10 @@
 #define MAX_LAYERS 64
 #define MAX_SHARDS 8
 
+#ifndef WEIGHT_VIEW   // also in inkling2_internal.h
+#define WEIGHT_VIEW
 typedef struct { const void *d; uint32_t type; int64_t ne0, ne1, ne2; } W;   // weight view into mmap
+#endif
 
 typedef struct {
     int recurrent, ple, compress;

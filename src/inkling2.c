@@ -7,43 +7,13 @@
 // each block input is mixed from the earlier stream starts by attention over depth. Layers [loop_start, loop_end) run
 // loop_count times; every pass after the first restarts from the prelude output, with its own K/V and conv state per
 // cache slot, and gated messages mixed from the previous pass enter the Q, K, V and FFN inputs.
-#include "inkling2.h"
+#include "inkling2_internal.h"
 #include "gguf.h"
 #include "quant.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#define MAX_PHYS 64
-#define MAX_SLOT 128
-#define MAX_BLOCKS 32
-
-typedef struct { const void *d; uint32_t type; int64_t ne0, ne1, ne2; } W;
-
-typedef struct {
-    int swa;
-    W wq, wk, wv, wo, gate, q_clip, sink, rel, rel_bias, rel_clip, k_conv, v_conv, post_conv, ffn_post_conv;
-    W attn_norm, q_norm, k_norm, v_norm, k_conv_proj, v_conv_proj;   // SWA: attn_norm; full: the others
-    W attn_res_query, ffn_res_query, ffn_norm, gate_inp, probs_b, gate_up, gate_up_s, down, down_s;
-    W msg_query, ctrl_down[4], ctrl_gain[4], ctrl_forget[4];         // loop core only
-} layer;
-
-struct ink2 {
-    gguf g;
-    tokenizer *tok;
-    int n_phys, E, n_head, n_kv, D, n_rel, rel_extent, n_swa, conv_k, block, n_expert, n_used, n_ff, n_vocab, n_vocab_pad;
-    int loop_start, loop_end, n_pass, rank, n_slot;
-    float eps, qk_clip, rel_clip_t, log_alpha, log_floor, w_scale, situ_b, situ_lb, softcap;
-    W tok_embd, tok_norm, output, output_norm, output_res_query;
-    layer L[MAX_PHYS];
-    float *abl[MAX_PHYS], abl_s[MAX_PHYS]; int abl_k;   // METALMOE_ABLATE: basis [E][abl_k] and strength per layer
-    // state
-    int n_ctx, n_past;
-    float **kc, **vc;   // per cache slot [n_ctx][n_kv * D], after the convolution, clip and norm
-    float **conv;       // per cache slot: the last conv_k - 1 inputs of K, V, attention output, FFN output
-    float *logits;
-};
 
 static void need(int ok, const char *what) { if (!ok) { fprintf(stderr, "bad inkling2 model: %s\n", what); exit(1); } }
 static float *falloc(size_t n) { float *p = calloc(n, sizeof(float)); need(p != NULL, "out of memory"); return p; }
@@ -178,7 +148,7 @@ ink2 *ink2_load(const char *path, int n_ctx) {
     m->output_res_query = get(m, "output_res_query.weight", E, 1, 1);
     int QD = H * D, KD = KV * D, FF = m->n_ff, NE = m->n_expert;
     for (int il = 0; il < m->n_phys; il++) {
-        layer *l = &m->L[il];
+        ink2_layer *l = &m->L[il];
         l->swa = karr(m, A "attention.sliding_window_pattern", il) != 0;
         int ext = l->swa ? m->n_swa : m->rel_extent;
         l->wq = getl(m, il, "attn_q.weight", E, QD, 1); l->wk = getl(m, il, "attn_k.weight", E, KD, 1);
@@ -221,11 +191,7 @@ ink2 *ink2_load(const char *path, int n_ctx) {
     need(n_ctx > 0, "n_ctx");
     m->n_ctx = n_ctx;
     m->kc = calloc(m->n_slot, sizeof(float *)); m->vc = calloc(m->n_slot, sizeof(float *)); m->conv = calloc(m->n_slot, sizeof(float *));
-    for (int s = 0; s < m->n_slot; s++) {
-        // shortcut: f32 K/V for every position, SWA layers included (n_ctx * 8 KB per slot); this is the reference path
-        m->kc[s] = falloc((size_t)n_ctx * KD); m->vc[s] = falloc((size_t)n_ctx * KD);
-        m->conv[s] = falloc((size_t)(K - 1) * (2 * KD + 2 * E));
-    }
+    for (int s = 0; s < m->n_slot; s++) m->conv[s] = falloc((size_t)(K - 1) * (2 * KD + 2 * E));   // K/V: at the first ink2_step
     m->logits = falloc(m->n_vocab_pad);
     return m;
 }
@@ -304,7 +270,7 @@ static void convolve(ink2 *m, float *x, const W *w, const float *dyn, int heads,
 }
 
 // (1 - forget) * x + gain * msg, both gated on [norm(x); norm(msg)] through a rank-r bottleneck
-static void control(ink2 *m, const layer *l, int c, float *x, const float *msg) {
+static void control(ink2 *m, const ink2_layer *l, int c, float *x, const float *msg) {
     int E = m->E;
     float *g = falloc(2 * (size_t)E), *z = falloc(m->rank), *gain = falloc(E), *fg = falloc(E);
     rms(g, x, NULL, E, 1e-6f); rms(g + E, msg, NULL, E, 1e-6f);
@@ -314,7 +280,7 @@ static void control(ink2 *m, const layer *l, int c, float *x, const float *msg) 
     free(g); free(z); free(gain); free(fg);
 }
 
-static void moe(ink2 *m, const layer *l, const float *x, float *out) {
+static void moe(ink2 *m, const ink2_layer *l, const float *x, float *out) {
     int E = m->E, NE = m->n_expert, FF = m->n_ff, K = m->n_used;
     float *lg = falloc(NE), *sel = falloc(NE), *gu = falloc(2 * (size_t)FF), *h = falloc(FF), *y = falloc(E);
     float *bias = falloc(NE), *s_gu = falloc(NE), *s_dn = falloc(NE);
@@ -351,7 +317,7 @@ static void moe(ink2 *m, const layer *l, const float *x, float *out) {
 
 // one layer visit: physical layer il at depth position ip, cache slot s; msgs [4][E] on loop passes after the first
 static void layer_fwd(ink2 *m, int il, int ip, int s, float *cur, float **blocks, int *nb, const float *msgs) {
-    const layer *l = &m->L[il];
+    const ink2_layer *l = &m->L[il];
     int E = m->E, D = m->D, H = m->n_head, KV = m->n_kv, R = m->n_rel, K = m->conv_k, QD = H * D, KD = KV * D;
     int pos = m->n_past, ext = l->swa ? m->n_swa : m->rel_extent;
     float *inp = falloc(3 * (size_t)E), *x[3] = { inp, inp + E, inp + 2 * E };
@@ -446,6 +412,10 @@ static void layer_fwd(ink2 *m, int il, int ip, int s, float *cur, float **blocks
 float *ink2_step(ink2 *m, int32_t token) {
     if (m->n_past >= m->n_ctx || token < 0 || token >= m->n_vocab) return NULL;
     int E = m->E, S = m->loop_start, End = m->loop_end, nb = 0, nbank = 0;
+    // shortcut: f32 K/V for every position, SWA layers included (n_ctx * 8 KB per slot); this is the reference path
+    for (int s = 0; s < m->n_slot && !m->kc[s]; s++) {
+        m->kc[s] = falloc((size_t)m->n_ctx * m->n_kv * m->D); m->vc[s] = falloc((size_t)m->n_ctx * m->n_kv * m->D);
+    }
     float *cur = falloc(E), *blocks[MAX_BLOCKS], *bank[MAX_BLOCKS];
     dequant_row(m->tok_embd.type, (const uint8_t *)m->tok_embd.d + (size_t)token * row_bytes(m->tok_embd.type, E), cur, E);
     rms_w(m, &m->tok_norm, cur, cur);

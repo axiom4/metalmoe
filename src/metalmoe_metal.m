@@ -59,7 +59,7 @@ void metalmoe_gpu_prof_dump(void) {
 }
 
 // ---------------------------------------------------------------- matmuls
-static int wtype(int t) {
+int wtype(int t) {
     switch (t) {
     case T_Q8_0: return WT_Q8_0;
     case T_Q4_K: return WT_Q4_K;
@@ -69,11 +69,12 @@ static int wtype(int t) {
     case T_Q5_K: return WT_Q5_K;
     case T_Q6_K: return WT_Q6_K;
     case T_Q2_K: return WT_Q2_K;
+    case T_NVFP4: return WT_NVFP4;
     }
     fprintf(stderr, "no GPU matmul for type %d\n", t); exit(1);
 }
 
-static wchunk *chunk_of(gpu *g, const W *w) {
+wchunk *chunk_of(gpu *g, const W *w) {
     // the whole tensor: neighbouring chunks share a page, and one starting in it belongs to the next chunk
     const uint8_t *p = w->d; size_t n = row_bytes(w->type, w->ne0) * w->ne1 * w->ne2;
     for (int i = 0; i < g->nch; i++) if (p >= g->ch[i].base && p + n <= g->ch[i].base + g->ch[i].len) return &g->ch[i];
@@ -81,7 +82,7 @@ static wchunk *chunk_of(gpu *g, const W *w) {
 }
 
 // threads per matvec row, as mv_lanes in matmul.metal: 32, or fewer for short rows (n_in < 1024)
-static uint32_t mv_lanes(uint32_t n_in) {
+uint32_t mv_lanes(uint32_t n_in) {
     uint32_t n = n_in / 32, L = 32;
     while (L > n && L > 1) L >>= 1;
     return L;

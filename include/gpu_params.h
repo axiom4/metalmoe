@@ -108,4 +108,28 @@ static inline float exp_p(float x) {
 #endif
 }
 
+// Inkling 2 (src/kernels/inkling2.metal, host src/inkling2_metal.m). *_off: floats into A, or into S for weights.
+#define INK_MAXB 12   // stored residual-stream starts (attention over depth) per token
+// mix: query j (< nq weight rows; outputs j >= nq reuse row nq - 1) of q [nq][E] at S + q_off mixes the nb stored
+// normalized states blk[] and norm(cur); out row t of query j at out_off + j * out_js + t * E
+typedef struct { uint32_t T, E, nb, nq, cur_off, q_off, out_off, out_js; uint32_t blk[INK_MAXB]; } IMIX;
+// y[t] = x[t] / rms(x[t]) * g (g_off ~0u: no gamma)
+typedef struct { uint32_t n, x_off, xs, y_off, ys, g_off; float eps; } IRMS;
+// x = x - tanh(fg) x + tanh(gain) msg, T rows of E
+typedef struct { uint32_t T, E, x_off, m_off, gain_off, fg_off; } ICTL;
+// causal conv over T tokens, C channels, width K, dyn taps per head (dyn_off ~0u: none); history at st_off in buffer 2
+typedef struct { uint32_t T, C, K, heads, x_off, dyn_off, w_off, st_off; } ICONV;
+// attention: cells: K/V cache rows per slot (a ring when n_swa != 0); ext: rows of the relative-bias table
+typedef struct {
+    uint32_t T, pos0, H, KV, D, R, ext, n_swa, cells, q_off, k_off, v_off, r_off, sink_off, gt_off, att_off, qc_off, rc_off, rb_off;
+    uint32_t log_tau; float qk_clip, rel_t, alpha, log_floor, eps;
+} IATT;
+// residual: push: blk[t] = norm(cur[t]), cur = a; else cur += a (T rows of E)
+typedef struct { uint32_t T, E, cur_off, a_off, blk_off, push; } IRES;
+// MoE: sigmoid router with selection bias, SITU, weighted sum with per-expert scales (S offsets, ~0u: none)
+typedef struct {
+    uint32_t T, NE, K, E, FF, lg_off, ids_off, w_off, b_off, gus_off, ds_off, gu_off, h_off, eo_off, y_off;
+    float w_scale, beta, lbeta;
+} IMOE;
+
 #endif

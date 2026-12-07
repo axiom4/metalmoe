@@ -178,6 +178,29 @@ template <typename TY> static inline void dq_f32(device const uchar *row, uint c
     device const float *w = (device const float *)row + c * 32 + h * 16;
     for (int i = 0; i < 16; i++) y[i] = TY(w[i]);
 }
+// nvfp4: blocks of 64 values, 36 bytes: 4 unsigned E4M3 scales (one per 16 values), then per 16 values 8 bytes of
+// E2M1 pairs (value j low nibble, value j + 8 high). The table is doubled and the scale halved, as in ggml.
+constant float FP4_T[16] = { 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
+static inline float ue4m3(uchar x) {
+    if (x == 0 || x == 0x7F) return 0;
+    int e = (x >> 3) & 15, m = x & 7;
+    return (e ? ldexp(1.0f + m / 8.0f, e - 7) : ldexp((float)m, -9)) * 0.5f;
+}
+static inline void chunk_nvfp4(device const uchar *row, uint c, thread float4 *w) {
+    device const uchar *b = row + (c >> 1) * 36;
+    for (uint k = 0; k < 2; k++) {
+        uint s = (c & 1) * 2 + k;
+        float d = ue4m3(b[s]); device const uchar *q = b + 4 + 8 * s;
+        thread float *y = (thread float *)(w + 4 * k);
+        for (int j = 0; j < 8; j++) { y[j] = d * FP4_T[q[j] & 15]; y[j + 8] = d * FP4_T[q[j] >> 4]; }
+    }
+}
+template <typename TY> static inline void dq_nvfp4(device const uchar *row, uint c, uint h, threadgroup TY *y) {
+    device const uchar *b = row + (c >> 1) * 36;
+    uint s = (c & 1) * 2 + h;
+    float d = ue4m3(b[s]); device const uchar *q = b + 4 + 8 * s;
+    for (int j = 0; j < 8; j++) { y[j] = TY(d * FP4_T[q[j] & 15]); y[j + 8] = TY(d * FP4_T[q[j] >> 4]); }
+}
 // Interleaved M-RoPE (rope sections 11/11/10 over 32 pairs): pair i turns by the cell's t (i % 3 == 0), h (1) or w (2)
 // position; mp[cell] = (t, h, w, 0). Text cells have t = h = w: plain rope at t.
 static inline float mrope_pos(device const uint4 *mp, uint cell, uint i) {
