@@ -16,6 +16,7 @@
 #include "metalmoe.h"
 #include "inkling2.h"
 #include "vision.h"
+#include "json.h"
 #include <arpa/inet.h>
 #include <curl/curl.h>
 #include <dirent.h>
@@ -38,208 +39,6 @@
 #include <unistd.h>
 
 enum { NSTASH = 3, STASH_MIN = 4096, PREFILL_CHUNK = 8192, NCK = 6, CK_GAP = 2048, DISK_KEEP = 4, MAX_CALLS = 64 };
-
-// ---------- growable buffer ----------
-typedef struct { char *p; size_t n, cap; } sb;
-static void sb_put(sb *b, const char *s, size_t n) {
-    if (b->n + n + 1 > b->cap) { b->cap = (b->n + n + 1) * 2; if (!(b->p = realloc(b->p, b->cap))) abort(); }
-    memcpy(b->p + b->n, s, n); b->n += n; b->p[b->n] = 0;
-}
-static void sb_puts(sb *b, const char *s) { sb_put(b, s, strlen(s)); }
-static void sb_printf(sb *b, const char *f, ...) {
-    char t[512]; va_list a; va_start(a, f); int n = vsnprintf(t, sizeof t, f, a); va_end(a);
-    sb_put(b, t, n < (int)sizeof t ? (size_t)n : sizeof t - 1);
-}
-
-// ---------- JSON ----------
-enum { J_NULL, J_FALSE, J_TRUE, J_NUM, J_STR, J_ARR, J_OBJ };
-// s: a string's bytes (NUL-terminated, len) or a number's text. a[n]: items or values, k[n]: object keys, in order.
-typedef struct jv { int t, n, cap; char *s; size_t len; struct jv *a; char **k; } jv;
-typedef struct { const char *p, *e; } jp;
-
-static void jfree(jv *v) {
-    for (int i = 0; i < v->n; i++) { jfree(&v->a[i]); if (v->k) free(v->k[i]); }
-    free(v->a); free(v->k); free(v->s); memset(v, 0, sizeof *v);
-}
-static void ws(jp *j) { while (j->p < j->e && (*j->p == ' ' || *j->p == '\t' || *j->p == '\n' || *j->p == '\r')) j->p++; }
-static int hex4(const char *p) {
-    int v = 0;
-    for (int i = 0; i < 4; i++) {
-        int c = p[i] | 32, d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
-        if (d < 0) return -1;
-        v = v * 16 + d;
-    }
-    return v;
-}
-static void utf8(sb *b, unsigned c) {
-    char o[4]; int n;
-    if (c < 0x80) o[0] = c, n = 1;
-    else if (c < 0x800) o[0] = 0xC0 | c >> 6, o[1] = 0x80 | (c & 63), n = 2;
-    else if (c < 0x10000) o[0] = 0xE0 | c >> 12, o[1] = 0x80 | (c >> 6 & 63), o[2] = 0x80 | (c & 63), n = 3;
-    else o[0] = 0xF0 | c >> 18, o[1] = 0x80 | (c >> 12 & 63), o[2] = 0x80 | (c >> 6 & 63), o[3] = 0x80 | (c & 63), n = 4;
-    sb_put(b, o, n);
-}
-static int jstr(jp *j, sb *b) {   // at the opening quote
-    j->p++;
-    while (j->p < j->e && *j->p != '"') {
-        const char *r = j->p;
-        while (j->p < j->e && *j->p != '"' && *j->p != '\\') j->p++;
-        sb_put(b, r, j->p - r);
-        if (j->p >= j->e || *j->p == '"') break;
-        if (++j->p >= j->e) return -1;
-        char c = *j->p++, o = c;
-        if (c == 'u') {
-            if (j->e - j->p < 4) return -1;
-            int u = hex4(j->p), l;
-            if (u < 0) return -1;
-            j->p += 4;
-            if (u >= 0xD800 && u < 0xDC00 && j->e - j->p >= 6 && j->p[0] == '\\' && j->p[1] == 'u' &&
-                (l = hex4(j->p + 2)) >= 0xDC00 && l < 0xE000) u = 0x10000 + ((u - 0xD800) << 10) + (l - 0xDC00), j->p += 6;
-            utf8(b, u); continue;
-        }
-        switch (c) {
-        case 'n': o = '\n'; break; case 't': o = '\t'; break; case 'r': o = '\r'; break;
-        case 'b': o = '\b'; break; case 'f': o = '\f'; break;
-        case '"': case '\\': case '/': break;
-        default: return -1;
-        }
-        sb_put(b, &o, 1);
-    }
-    if (j->p >= j->e) return -1;
-    j->p++;
-    if (!b->p) sb_put(b, "", 0);
-    return 0;
-}
-// the end of the JSON number at p (-?(0|[1-9]d*)(.d+)?([eE][+-]?d+)?), NULL if there is none: "1.2.3" or a date
-// is then not a whole value, and a tool parameter stays a string instead of going out as invalid JSON
-static const char *jnum(const char *p, const char *e) {
-#define DIG(p) ((p) < e && *(p) >= '0' && *(p) <= '9')
-    if (p < e && *p == '-') p++;
-    if (!DIG(p)) return NULL;
-    if (*p == '0') p++; else while (DIG(p)) p++;
-    if (p < e && *p == '.') { if (!DIG(p + 1)) return NULL; p++; while (DIG(p)) p++; }
-    if (p < e && (*p == 'e' || *p == 'E')) {
-        p++;
-        if (p < e && (*p == '+' || *p == '-')) p++;
-        if (!DIG(p)) return NULL;
-        while (DIG(p)) p++;
-    }
-    return p;
-#undef DIG
-}
-static jv *jpush(jv *v) {
-    if (v->n == v->cap) {
-        v->cap = v->cap ? 2 * v->cap : 4;
-        if (!(v->a = realloc(v->a, v->cap * sizeof *v->a))) abort();
-        if (v->t == J_OBJ && !(v->k = realloc(v->k, v->cap * sizeof *v->k))) abort();
-    }
-    memset(&v->a[v->n], 0, sizeof *v->a);
-    if (v->k) v->k[v->n] = NULL;
-    return &v->a[v->n++];
-}
-static int jparse(jp *j, jv *v, int depth) {
-    ws(j);
-    if (j->p >= j->e || depth > 256) return -1;
-    char c = *j->p;
-    if (c == '{' || c == '[') {
-        int obj = c == '{'; char close = obj ? '}' : ']';
-        v->t = obj ? J_OBJ : J_ARR; j->p++; ws(j);
-        if (j->p < j->e && *j->p == close) { j->p++; return 0; }
-        for (;;) {
-            ws(j);
-            sb key = {0};
-            if (obj && (j->p >= j->e || *j->p != '"' || jstr(j, &key))) { free(key.p); return -1; }
-            jv *x = jpush(v);
-            if (obj) {
-                v->k[v->n - 1] = key.p; ws(j);
-                if (j->p >= j->e || *j->p++ != ':') return -1;
-            }
-            if (jparse(j, x, depth + 1)) return -1;
-            ws(j);
-            if (j->p < j->e && *j->p == ',') { j->p++; continue; }
-            if (j->p < j->e && *j->p == close) { j->p++; return 0; }
-            return -1;
-        }
-    }
-    if (c == '"') { sb s = {0}; v->t = J_STR; if (jstr(j, &s)) { free(s.p); return -1; } v->s = s.p; v->len = s.n; return 0; }
-    static const char *lit[] = { "null", "false", "true" };
-    for (int i = 0; i < 3; i++) {
-        size_t n = strlen(lit[i]);
-        if ((size_t)(j->e - j->p) >= n && !memcmp(j->p, lit[i], n)) { v->t = i; j->p += n; return 0; }
-    }
-    const char *s = j->p;
-    if (!(j->p = jnum(s, j->e))) return -1;
-    v->t = J_NUM; v->s = strndup(s, j->p - s); v->len = j->p - s;
-    return 0;
-}
-// the whole text is one JSON value
-static int jparse_all(const char *s, size_t n, jv *v) {
-    jp j = { s, s + n };
-    memset(v, 0, sizeof *v);
-    if (jparse(&j, v, 0)) { jfree(v); return -1; }
-    ws(&j);
-    if (j.p != j.e) { jfree(v); return -1; }
-    return 0;
-}
-static jv *jget(const jv *o, const char *key) {
-    if (!o || o->t != J_OBJ) return NULL;
-    for (int i = 0; i < o->n; i++) if (!strcmp(o->k[i], key)) return &o->a[i];
-    return NULL;
-}
-static const char *jgets(const jv *o, const char *key) { jv *v = jget(o, key); return v && v->t == J_STR ? v->s : NULL; }
-
-// written as Python's json.dumps writes it (the template's tojson): ", " and ": ", non-ASCII kept
-static void jw_str(sb *b, const char *s, size_t n) {
-    sb_put(b, "\"", 1);
-    size_t r = 0;
-    for (size_t i = 0; i < n; i++) {
-        unsigned char c = s[i]; const char *e = NULL; char u[8];
-        switch (c) {
-        case '"': e = "\\\""; break; case '\\': e = "\\\\"; break; case '\n': e = "\\n"; break;
-        case '\r': e = "\\r"; break; case '\t': e = "\\t"; break; case '\b': e = "\\b"; break; case '\f': e = "\\f"; break;
-        default: if (c < 0x20) snprintf(u, sizeof u, "\\u%04x", c), e = u;
-        }
-        if (!e) continue;
-        sb_put(b, s + r, i - r); sb_puts(b, e); r = i + 1;
-    }
-    sb_put(b, s + r, n - r);
-    sb_put(b, "\"", 1);
-}
-static void jw(sb *b, const jv *v) {
-    switch (v->t) {
-    case J_NULL: sb_puts(b, "null"); break;
-    case J_FALSE: sb_puts(b, "false"); break;
-    case J_TRUE: sb_puts(b, "true"); break;
-    case J_NUM: sb_puts(b, v->s); break;
-    case J_STR: jw_str(b, v->s, v->len); break;
-    default:
-        sb_puts(b, v->t == J_OBJ ? "{" : "[");
-        for (int i = 0; i < v->n; i++) {
-            if (i) sb_puts(b, ", ");
-            if (v->t == J_OBJ) { jw_str(b, v->k[i], strlen(v->k[i])); sb_puts(b, ": "); }
-            jw(b, &v->a[i]);
-        }
-        sb_puts(b, v->t == J_OBJ ? "}" : "]");
-    }
-}
-
-// compact (",", ":"), keys sorted by code point when sorted (recursively): Inkling's tojson(sort_keys=true)
-static void jw_c(sb *b, const jv *v, int sorted) {
-    if (v->t != J_OBJ && v->t != J_ARR) { jw(b, v); return; }
-    int *ix = malloc((v->n + 1) * sizeof *ix);
-    if (!ix) abort();
-    for (int i = 0; i < v->n; i++) ix[i] = i;
-    for (int i = 1; sorted && v->t == J_OBJ && i < v->n; i++)   // insertion sort: few keys
-        for (int j = i; j > 0 && strcmp(v->k[ix[j - 1]], v->k[ix[j]]) > 0; j--) { int x = ix[j]; ix[j] = ix[j - 1]; ix[j - 1] = x; }
-    sb_puts(b, v->t == J_OBJ ? "{" : "[");
-    for (int i = 0; i < v->n; i++) {
-        if (i) sb_puts(b, ",");
-        if (v->t == J_OBJ) { jw_str(b, v->k[ix[i]], strlen(v->k[ix[i]])); sb_puts(b, ":"); }
-        jw_c(b, &v->a[ix[i]], sorted);
-    }
-    sb_puts(b, v->t == J_OBJ ? "}" : "]");
-    free(ix);
-}
 
 // ---------- prompt: the chat template, as tokens ----------
 // Template text is tokenized with control tokens recognized, message data without (a file that contains <|im_end|>
@@ -1788,6 +1587,37 @@ static int is_inkling(const char *path) {
     return r;
 }
 
+// the model, its GPU state, the image encoder and the disk snapshots' key; 0 ok
+static int engine_init(const char *path, const char *mtp) {
+    // the front only renders and tokenizes (count_tokens): the model is mapped, the GPU is not set up
+    g_ink = is_inkling(path);
+    if (g_ink && (mtp || g_mmproj)) { fprintf(stderr, "Inkling 2: no MTP file or image encoder (-v)\n"); return 1; }
+    if (g_ink ? !(I2 = ink2_load(path, g_nw ? 4096 : g_ctx)) || (!g_nw && ink2_gpu_init(I2))
+              : !(M = metalmoe_load(path, g_nw ? 4096 : g_ctx)) || (!g_nw && ((mtp && metalmoe_load_mtp(M, mtp)) || metalmoe_gpu_init(M)))) {
+        fprintf(stderr, "cannot load the model\n"); return 1;
+    }
+    if (g_mmproj && !g_nw && !(g_vis = vision_load(g_mmproj))) { fprintf(stderr, "cannot load %s\n", g_mmproj); return 1; }
+    struct stat st;   // disk snapshots belong to this model file
+    if (g_snapdir && (stat(path, &st) || (mkdir(g_snapdir, 0700) && errno != EEXIST))) { perror(g_snapdir); return 1; }
+    if (g_snapdir) { uint64_t k[4] = { (uint64_t)st.st_size, (uint64_t)st.st_mtime, (uint64_t)!!mtp, I2 ? ink2_weights_key(I2) : metalmoe_weights_key(M) }; g_model_key = fnv(k, sizeof k); }
+    signal(SIGPIPE, SIG_IGN);
+    return 0;
+}
+
+#ifdef METALMOE_EMBED
+// The engine inside another program (metalmoe_agent): no listening socket. A request's reply (HTTP status line,
+// headers, then SSE events or a JSON body) is written to fd, one request at a time; closing the other end stops it.
+int metalmoe_engine_load(const char *path, const char *mtp, int n_ctx, const char *snapdir, const char *searx) {
+    g_ctx = n_ctx; g_snapdir = snapdir; g_searx = searx; g_mtp = mtp != NULL;
+    return engine_init(path, mtp);
+}
+void metalmoe_engine_request(int fd, const char *body, size_t n) {
+    jv req;
+    if (jparse_all(body, n, &req) || req.t != J_OBJ) { reply_error(fd, 400, "invalid_request_error", "invalid JSON"); return; }
+    messages(fd, &req);
+    jfree(&req);
+}
+#else
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--selftest")) return selftest();
     const char *path = NULL, *mtp = NULL;
@@ -1823,18 +1653,7 @@ int main(int argc, char **argv) {
         pthread_t th;
         pthread_create(&th, NULL, watch_parent, NULL);
     }
-    // the front only renders and tokenizes (count_tokens): the model is mapped, the GPU is not set up
-    g_ink = is_inkling(path);
-    if (g_ink && (mtp || g_mmproj)) { fprintf(stderr, "Inkling 2: no MTP file or image encoder (-v)\n"); return 1; }
-    if (g_ink ? !(I2 = ink2_load(path, g_nw ? 4096 : g_ctx)) || (!g_nw && ink2_gpu_init(I2))
-              : !(M = metalmoe_load(path, g_nw ? 4096 : g_ctx)) || (!g_nw && ((mtp && metalmoe_load_mtp(M, mtp)) || metalmoe_gpu_init(M)))) {
-        fprintf(stderr, "cannot load the model\n"); return 1;
-    }
-    if (g_mmproj && !g_nw && !(g_vis = vision_load(g_mmproj))) { fprintf(stderr, "cannot load %s\n", g_mmproj); return 1; }
-    struct stat st;   // disk snapshots belong to this model file
-    if (g_snapdir && (stat(path, &st) || (mkdir(g_snapdir, 0700) && errno != EEXIST))) { perror(g_snapdir); return 1; }
-    if (g_snapdir) { uint64_t k[4] = { (uint64_t)st.st_size, (uint64_t)st.st_mtime, (uint64_t)!!mtp, I2 ? ink2_weights_key(I2) : metalmoe_weights_key(M) }; g_model_key = fnv(k, sizeof k); }
-    signal(SIGPIPE, SIG_IGN);
+    if (engine_init(path, mtp)) return 1;
     int s = socket(AF_INET, SOCK_STREAM, 0), one = 1;
     struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
@@ -1852,3 +1671,4 @@ int main(int argc, char **argv) {
         pthread_detach(th);
     }
 }
+#endif

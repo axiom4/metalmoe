@@ -19,7 +19,7 @@ ENGINE_TESTS := gpu_test gpu_bench prefill_test block_test decode_long sparse_cm
 # tests against llama.cpp
 REF_TESTS := tok_test logits_test ref_prefill_test vision_test ink2_logits_test
 
-all: $(B)/gguf_dump $(B)/expert_stats $(B)/ppl $(B)/metalmoe_server $(B)/gguf_test $(B)/attn_kernel_test $(B)/quant_test $(B)/ink2_gpu_test $(addprefix $(B)/,$(ENGINE_TESTS) $(REF_TESTS))
+all: $(B)/gguf_dump $(B)/expert_stats $(B)/ppl $(B)/metalmoe_server $(B)/metalmoe_agent $(B)/gguf_test $(B)/attn_kernel_test $(B)/quant_test $(B)/ink2_gpu_test $(addprefix $(B)/,$(ENGINE_TESTS) $(REF_TESTS))
 
 $(B)/kernels_src.h: $(KERNELS) | $(B)
 	for f in $(KERNELS); do echo "#line 1 \"$$f\""; cat $$f; done | xxd -i -n kernels_metal > $@
@@ -65,6 +65,12 @@ $(B)/ink2_gpu_test: tests/ink2_gpu_test.c $(INK2_GPU) $(HEADERS)
 # Anthropic Messages API for Claude Code, Qwen4 or Inkling 2 (metalmoe_server --selftest: no model)
 $(B)/metalmoe_server: tools/metalmoe_server.c $(INK2_GPU) $(HEADERS)
 	cc $(CFLAGS) $(INK2_GPU) $< $(METAL) -o $@ -lcurl
+
+# coding agent in the terminal with the model in the same process (metalmoe_agent --selftest: no model)
+AGENT := $(wildcard tools/agent/*.c)
+# the engine is linked in: metalmoe_server's request path without its listening socket (METALMOE_EMBED)
+$(B)/metalmoe_agent: $(AGENT) tools/agent/agent.h tools/metalmoe_server.c $(INK2_GPU) $(HEADERS)
+	cc $(CFLAGS) -DMETALMOE_EMBED -Wno-unused-function $(INK2_GPU) tools/metalmoe_server.c $(AGENT) $(METAL) -o $@ -lcurl
 
 # image input vs llama.cpp mtmd: embeddings and logits
 $(B)/vision_test: tests/vision_test.c $(ENGINE) $(HEADERS)

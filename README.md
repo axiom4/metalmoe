@@ -197,6 +197,67 @@ What differs from Qwen4:
 - Checked with requests in Claude Code's format (a `Bash` tool call, then the tool result: the second turn hits the
   cache up to its last token), not yet over a long session; Web search runs as for Qwen4 (`-w`), untested here.
 
+## Terminal agent
+
+`build/metalmoe_agent` is a coding agent in the terminal, written in C ([tools/agent/](tools/agent/)), with the model in
+the same process: it links metalmoe_server's request path (template, tool-call parsing, prompt cache, disk snapshots)
+built with `METALMOE_EMBED`, without the listening socket, and runs each request on a thread that writes its events to
+a socketpair. No server, no port: the model loads when the agent starts (the screen is up meanwhile) and goes away
+with it. Its system prompt and tools take about 2.2k tokens instead of Claude Code's 16-20k: the first prompt of a
+session prefills in about 5 s.
+
+```sh
+cd ~/my-project && ~/Developer/Inference/build/metalmoe_agent             # Qwen4, interactive, full screen
+metalmoe_agent -m inkling                     # or qwen-ablated, inkling-ablated, a .gguf path
+metalmoe_agent -p "what does main.c do?"      # one answer on stdout
+metalmoe_agent -c                             # continue the last session here;  -r [id]: resume one
+```
+
+- **Model**: `-m`, else `$METALMOE_AGENT_MODEL`, else qwen (with the MTP file and `METALMOE_EXPERT_CACHE_GB=8`);
+  the context is `CLAUDE_CODE_MAX_CONTEXT_TOKENS` (131072), the output limit `CLAUDE_CODE_MAX_OUTPUT_TOKENS`
+  (16000), snapshots in `~/.cache/metalmoe` or `~/.cache/metalmoe-inkling`, web search with `METALMOE_SEARXNG=url`.
+  It refuses to start while a `metalmoe_server` runs (two models do not fit in 36 GB). The engine's log lines go to
+  `~/.metalmoe/logs/engine.log`. `--url http://127.0.0.1:8090` uses a running server instead.
+- **Screen**: the alternate screen with a scrollable transcript (PgUp/PgDn, mouse wheel; select text with Option-drag
+  in iTerm2), streamed text with light markdown, thinking and long tool results folded (Ctrl+O expands), a spinner,
+  the todo list, a multi-line input (Alt+Enter, Ctrl+J or `\` at the end for a new line, bracketed paste, history,
+  Tab completes commands) and a status line with the mode and the context use. Esc interrupts the reply or the tool;
+  a message typed meanwhile is queued.
+- **Tools**: Read, Write, Edit (a Read first, and refused when the file changed since), Bash (the directory persists;
+  `run_in_background` with BashOutput and KillShell), Glob and Grep (ripgrep), WebFetch (the page as text, then a
+  short question to the model), the server's web search, TodoWrite, Task (subagents, `general-purpose` or
+  custom), AskUserQuestion, ExitPlanMode, and MCP tools.
+- **Autonomous**: tool calls run without asking (mode bypassPermissions, "auto"); `permissions.deny` rules stop them,
+  e.g. `"deny": ["Bash(npm publish:*)", "WebFetch"]`. Shift+Tab cycles auto, plan (read-only until the plan is
+  approved), ask before each change, accept edits; `defaultMode` in the settings changes the start. Rules:
+  `Bash(npm test:*)`, `Edit(src/**)`, `WebFetch(domain:x.com)`, `mcp__server`; a compound command is denied when any
+  part is.
+- **Confinement**, in every mode: Read, Write, Edit, Glob and Grep refuse paths outside the working directory
+  (symlinks resolved). Bash runs under `sandbox-exec`: it writes only in the working directory and `$TMPDIR` (not
+  `/tmp`, not `~`: tools that keep a cache in `~` need it moved, e.g. `"env": {"npm_config_cache": ".npm-cache"}`),
+  cannot read keys and credentials (`~/.ssh`, `~/.aws`, `~/.gnupg`, keychains, `~/.config/gh`…), and the directory a
+  command `cd`s to outside is reset. The sandbox failing to start stops the command.
+- **Harmful commands** are refused before any rule: sudo, su, doas; rm of `/`, `~`, `.`, `..` or `*`; piping into a
+  shell (`curl … | sh`, `bash <(…)`); git push --force/--delete, reset --hard, clean -f; kill -1, killall, pkill;
+  launchctl, crontab, osascript, security, defaults, diskutil, mkfs, dd to a device, shutdown and the like; a fork
+  bomb. The model gets the reason and looks for another way.
+- **One model at a time**: a second agent with the engine (or one beside a `metalmoe_server`) refuses to start.
+- **Settings**: its own, not Claude Code's: `~/.metalmoe/settings.json` (user), `.metalmoe/settings.json` and
+  `.metalmoe/settings.local.json` (project): `permissions`, `hooks`, `env`, `mcpServers`. Nothing under `.claude/`,
+  nor `.mcp.json`, is read. Project settings can run hooks and MCP servers: open only projects you trust.
+- **Hooks**: PreToolUse, PostToolUse, UserPromptSubmit, Stop, SubagentStop, PreCompact, SessionStart, SessionEnd;
+  commands get the event as JSON on stdin; exit 2 blocks (stderr goes to the model), and JSON output with
+  `decision`, `continue`, `hookSpecificOutput.permissionDecision` or `additionalContext` is honored.
+- **MCP**: stdio and streamable HTTP servers (no OAuth), from `mcpServers` in the settings; `/mcp` lists them.
+- **Memory and commands**: `AGENTS.md`, `CLAUDE.md` and `.metalmoe/AGENTS.md` from the root down to the working
+  directory, and `~/.metalmoe/AGENTS.md`; custom slash commands from `.metalmoe/commands/*.md` and
+  `~/.metalmoe/commands/*.md` (`$ARGUMENTS`), subagents from `.metalmoe/agents/*.md` and `~/.metalmoe/agents/*.md`.
+  Built in: `/help /clear /compact /resume /model /mode /permissions /mcp /hooks /agents /memory /context /todos
+  /init /status /exit`.
+- **Sessions**: saved after each turn in `~/.metalmoe/sessions/<directory>/<id>.json`. Near the window's end
+  (window − output limit − 13k) the conversation is summarized with the request the server recognizes as a compaction.
+- Not done: images and PDFs in Read, notebooks, the `/rewind` of edits, `@file` mentions, OAuth for MCP servers.
+
 ## Source map
 
 ```mermaid
@@ -243,6 +304,7 @@ flowchart LR
 | [src/inkling2_metal.m](src/inkling2_metal.m), [src/kernels/inkling2.metal](src/kernels/inkling2.metal) | Inkling 2 Metal path: host (blocks of 512 tokens, shared matmuls and expert lists) and kernels (depth mix, loop control, short conv, relative-bias attention and its flash-attention prefill, sigmoid router, SITU) |
 | [tools/ppl.c](tools/ppl.c) | perplexity of a text (prefill, then teacher-forced decode), speeds, expert cache counters |
 | [tools/metalmoe_server.c](tools/metalmoe_server.c) | Anthropic Messages API for Claude Code: chat template, tool calls, SSE, prompt cache |
+| [tools/agent/](tools/agent/) | metalmoe_agent: terminal UI, agent loop, tools, permissions, hooks, MCP, sessions |
 
 The kernels are concatenated into `build/kernels_src.h` at build time and compiled by Metal when the program starts.
 
@@ -555,6 +617,7 @@ Most tests take the first model shard; the ones marked llama.cpp need it install
 | `sample_test` | `metalmoe_sample`: frequencies follow softmax(logits / t) (chi-square), determinism, min-p, top-k and top-p cuts, no model |
 | `snap_test model [mtp]` | snapshot restore without and with K/V rows and through a file: bit-identical logits; a truncated file is refused |
 | `metalmoe_server --selftest` | chat template rendering vs Jinja, tool-call, thinking and stop-sequence stream parsing, domain filter, no model |
+| `metalmoe_agent --selftest` | SSE parsing, permission rules, file tools, Bash directory, Glob, Grep, a blocking hook, no server |
 | `gpu_bench model [n]` | decode speed and GPU time per token |
 | `split_bench model file` | decode attention split-K settings at long context |
 | `tok_test model [files]` | tokenizer vs llama.cpp (llama.cpp) |
