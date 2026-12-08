@@ -456,7 +456,7 @@ compared, corr 0.994-0.998. Compared at every position on that repetitive prompt
 stable reference: its logits leave ours (corr down to 0.71) from position 1 on its CPU backend, from 47 or 87 on
 Metal depending on its context size, while our CPU and Metal paths agree (router near ties, see Known limits, are a
 likely cause). Speed (M5 Max, `ink2_gpu_test bench`): prefill 1200
-tok/s at 2048 tokens, decode 22 ms per token (48 layer visits); at 32768 tokens (`INK2_BENCH_N=32768`) prefill 920
+tok/s at 2048 tokens, decode 21 ms per token (48 layer visits); at 32768 tokens (`INK2_BENCH_N=32768`) prefill 920
 tok/s, decode 25 ms per token (decode attention split over the keys, one load per key for the 3 heads of a KV head). In the server: tool calls and the prompt cache work
 with Claude Code's request format (a reply re-rendered as the next prompt hits the cache to its last token).
 

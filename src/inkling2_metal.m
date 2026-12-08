@@ -101,7 +101,7 @@ static void matmul_exp(pass *b, const W *w, uint32_t x, uint32_t y, uint32_t xs,
     bind(b, 0, c->buf); bind(b, 1, g->act); bind(b, 2, g->I);
     if (T <= MV_MAX_T) {
         MV p = { .n_in = n_in, .n_out = no, .w_off = off, .e_stride = es, .x_off = x, .x_stride = xs, .y_off = y,
-                 .y_stride = no, .lanes = mv_lanes(n_in), .n_tok = 1, .x_div = x_div };
+                 .y_stride = no, .lanes = wt == WT_NVFP4 ? 16 : mv_lanes(n_in), .n_tok = 1, .x_div = x_div };   // nvfp4: 16 measured +20-30%
         ARGS(b, 3, p);
         run3(b, g->mv[wt], (no + 256 / p.lanes - 1) / (256 / p.lanes), (NSUInteger)T * K, 1, 256);
         return;

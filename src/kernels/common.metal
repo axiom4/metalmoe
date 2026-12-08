@@ -186,13 +186,23 @@ static inline float ue4m3(uchar x) {
     int e = (x >> 3) & 15, m = x & 7;
     return (e ? ldexp(1.0f + m / 8.0f, e - 7) : ldexp((float)m, -9)) * 0.5f;
 }
+// E2M1 nibbles of bytes 0 and 2 of u (bits 0-3, 16-19) as half: sign to bit 15, exponent and mantissa to bits 9-11,
+// so a half holds the doubled table value times 2^-15 (subnormal 0.5 included)
+static inline half2 e2m1_h2(uint u) { return as_type<half2>(((u & 0x00070007u) << 9) | ((u & 0x00080008u) << 12)); }
+// low nibbles of the 4 bytes of x, in byte order
+static inline float4 e2m1_lo4(uint x) {
+    return float4(float2(e2m1_h2((x & 0xFu) | ((x >> 8 & 0xFu) << 16))), float2(e2m1_h2((x >> 16 & 0xFu) | ((x >> 24 & 0xFu) << 16))));
+}
 static inline void chunk_nvfp4(device const uchar *row, uint c, thread float4 *w) {
-    device const uchar *b = row + (c >> 1) * 36;
+    device const uchar *b = row + (c >> 1) * 36;   // 36-byte blocks: 4-byte aligned
+    uint sc = *(device const uint *)b;
     for (uint k = 0; k < 2; k++) {
         uint s = (c & 1) * 2 + k;
-        float d = ue4m3(b[s]); device const uchar *q = b + 4 + 8 * s;
-        thread float *y = (thread float *)(w + 4 * k);
-        for (int j = 0; j < 8; j++) { y[j] = d * FP4_T[q[j] & 15]; y[j + 8] = d * FP4_T[q[j] >> 4]; }
+        float d = ue4m3(sc >> (8 * s) & 0xFF) * 32768.0f;
+        device const uint *q = (device const uint *)(b + 4 + 8 * s);
+        uint q0 = q[0], q1 = q[1];
+        w[4 * k] = e2m1_lo4(q0) * d; w[4 * k + 1] = e2m1_lo4(q1) * d;
+        w[4 * k + 2] = e2m1_lo4(q0 >> 4) * d; w[4 * k + 3] = e2m1_lo4(q1 >> 4) * d;
     }
 }
 template <typename TY> static inline void dq_nvfp4(device const uchar *row, uint c, uint h, threadgroup TY *y) {
