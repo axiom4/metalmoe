@@ -1,7 +1,7 @@
 // Inkling 2: Metal path vs the CPU reference. The prompt as one block (tiled matmuls), then greedy decode one token at
 // a time (matvecs), logits compared at each step: max |gpu - cpu| over the max |cpu|, and the argmax.
 // usage: ink2_gpu_test model.gguf [n_decode]
-//        ink2_gpu_test model.gguf bench   (GPU only: 2048-token prefill, then 64 decode steps)
+//        ink2_gpu_test model.gguf bench   (GPU only: 2048-token prefill, then 64 decode steps; INK2_BENCH_N=n tokens)
 //        ink2_gpu_test model.gguf snap    (GPU only: snapshot restores after 1300 more tokens, or another sequence,
 //                                          give bit-identical logits)
 #include "inkling2.h"
@@ -29,21 +29,22 @@ static int compare(const char *what, const float *c, const float *gl, int n) {
 int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "usage: ink2_gpu_test model.gguf [n_decode]\n"); return 2; }
     if (argc > 2 && !strcmp(argv[2], "bench")) {
-        ink2 *m = ink2_load(argv[1], 4096);
+        int N = getenv("INK2_BENCH_N") ? atoi(getenv("INK2_BENCH_N")) : 2048;
+        ink2 *m = ink2_load(argv[1], N + 128);
         if (!m || ink2_gpu_init(m)) return 1;
-        int32_t *tk = malloc(sizeof(int32_t) * 2048);
-        for (int i = 0; i < 2048; i++) tk[i] = 1000 + (i * 7919) % 50000;
+        int32_t *tk = malloc(sizeof(int32_t) * N);
+        for (int i = 0; i < N; i++) tk[i] = 1000 + (i * 7919) % 50000;
         ink2_eval_gpu(m, tk, 16);   // warm up: page in the dense weights
         ink2_reset(m);
         if (getenv("METALMOE_PROF")) { fprintf(stderr, "warm-up:\n"); ink2_prof_dump(); }
         double a = now();
-        const float *l = ink2_eval_gpu(m, tk, 2048);
+        const float *l = ink2_eval_gpu(m, tk, N);
         double b = now();
         if (getenv("METALMOE_PROF")) { fprintf(stderr, "prefill:\n"); ink2_prof_dump(); }
         int32_t nx = argmax(l, ink2_n_vocab(m));
         for (int s = 0; s < 64; s++) { l = ink2_eval_gpu(m, &nx, 1); nx = argmax(l, ink2_n_vocab(m)); }
         if (getenv("METALMOE_PROF")) { fprintf(stderr, "decode:\n"); ink2_prof_dump(); }
-        printf("prefill %.0f tok/s, decode %.1f ms/token\n", 2048 / (b - a), (now() - b) * 1e3 / 64);
+        printf("%d tokens: prefill %.0f tok/s, decode %.1f ms/token\n", N, N / (b - a), (now() - b) * 1e3 / 64);
         return 0;
     }
     if (argc > 2 && !strcmp(argv[2], "snap")) {

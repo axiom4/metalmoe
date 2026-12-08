@@ -154,6 +154,72 @@ kernel void ink_attn(device float *A [[buffer(0)]], device const float *S [[buff
     }
 }
 
+// Decode (T == 1), split over the keys: threadgroup (kv head g, split s) runs the G <= IDG query heads of g on the
+// positions [p0 + s * chunk, +chunk) of the window, each key loaded once for all of them. A simdgroup takes 4 keys at a
+// time, 8 lanes each (lane li holds dims 4 li + 32 i, i < 4, and relative dims 2 li, 2 li + 1), so a logit is a 3-step
+// reduction; the 4 x simdgroups partials merge into one (m, l, o[D]) per (head, split) at part_off. ink_attn_comb
+// merges the splits with the sink (m = sink, l = 1) and applies the gate. D == 128, R <= 16.
+#define IDG 3
+kernel void ink_attn_dec(device float *A [[buffer(0)]], device const float *S [[buffer(1)]], device const half *kc [[buffer(2)]],
+                         device const half *vc [[buffer(3)]], constant IATT &p [[buffer(4)]],
+                         uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                         uint ns [[simdgroups_per_threadgroup]]) {
+    threadgroup float sm[32], sl[32], so[32][128];
+    uint g = tg.x, G = p.H / p.KV, pos = p.pos0, kq = lane / 8, li = lane % 8, nr = ns * 4, row = sg * 4 + kq;
+    uint p0 = p.n_swa && pos + 1 > p.n_swa ? pos + 1 - p.n_swa : 0, a = p0 + tg.y * p.chunk, e = min(a + p.chunk, pos + 1);
+    float4 qv[IDG][4], acc[IDG][4];
+    float2 rv[IDG];
+    float m[IDG], l[IDG], sc = rsqrt(128.0f);
+    for (uint j = 0; j < IDG; j++) {
+        uint h = g * G + min(j, G - 1);
+        device const float *q = A + p.q_off + h * 128, *r = A + p.r_off + h * p.R;
+        for (uint i = 0; i < 4; i++) { qv[j][i] = float4(q[4 * li + 32 * i], q[4 * li + 32 * i + 1], q[4 * li + 32 * i + 2], q[4 * li + 32 * i + 3]) * sc; acc[j][i] = 0; }
+        rv[j] = float2(2 * li < p.R ? r[2 * li] : 0, 2 * li + 1 < p.R ? r[2 * li + 1] : 0);
+        m[j] = -INFINITY; l[j] = 0;
+    }
+    for (uint ps = a + sg * 4 + kq; ps < e; ps += nr) {   // a lane group whose key is past e idles (no shuffle crosses groups)
+        ulong cell = ((ulong)(ps % p.cells) * p.KV + g) * 128 + 4 * li;
+        float4 kv[4], vv[4];
+        for (uint i = 0; i < 4; i++) { kv[i] = float4(*(device const half4 *)(kc + cell + 32 * i)); vv[i] = float4(*(device const half4 *)(vc + cell + 32 * i)); }
+        uint dist = pos - ps;
+        float2 rb = dist < p.ext ? float2(2 * li < p.R ? S[p.rb_off + dist * p.R + 2 * li] : 0, 2 * li + 1 < p.R ? S[p.rb_off + dist * p.R + 2 * li + 1] : 0) : 0;
+        for (uint j = 0; j < IDG; j++) {
+            if (j >= G) break;
+            float d = dot(rb, rv[j]);
+            for (uint i = 0; i < 4; i++) d += dot(qv[j][i], kv[i]);
+            d += simd_shuffle_xor(d, 1); d += simd_shuffle_xor(d, 2); d += simd_shuffle_xor(d, 4);
+            float mn = max(m[j], d), c = exp(m[j] - mn), x = exp(d - mn);
+            for (uint i = 0; i < 4; i++) acc[j][i] = acc[j][i] * c + x * vv[i];
+            l[j] = l[j] * c + x; m[j] = mn;
+        }
+    }
+    for (uint j = 0; j < G; j++) {
+        if (li == 0) { sm[row] = m[j]; sl[row] = l[j]; }
+        for (uint i = 0; i < 4; i++) for (uint c = 0; c < 4; c++) so[row][4 * li + 32 * i + c] = acc[j][i][c];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 128) {
+            float M = -INFINITY, L = 0, o = 0;
+            for (uint s = 0; s < nr; s++) M = max(M, sm[s]);   // the split has a key: row 0 saw it
+            for (uint s = 0; s < nr; s++) if (sm[s] > -INFINITY) { float c = exp(sm[s] - M); L += sl[s] * c; o += so[s][tid] * c; }
+            device float *pt = A + p.part_off + ((g * G + j) * p.nsplit + tg.y) * 130;
+            pt[2 + tid] = o;
+            if (tid == 0) { pt[0] = M; pt[1] = L; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+kernel void ink_attn_comb(device float *A [[buffer(0)]], constant IATT &p [[buffer(1)]],
+                          uint h [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    uint D = p.D;   // 128
+    device const float *pt = A + p.part_off + h * p.nsplit * (D + 2);
+    float M = A[p.sink_off + h];
+    for (uint s = 0; s < p.nsplit; s++) M = max(M, pt[s * (D + 2)]);
+    float L = exp(A[p.sink_off + h] - M), o = 0;
+    for (uint s = 0; s < p.nsplit; s++) { float c = exp(pt[s * (D + 2)] - M); L += pt[s * (D + 2) + 1] * c; o += pt[s * (D + 2) + 2 + tid] * c; }
+    A[p.att_off + h * D + tid] = o / L * sigm(A[p.gt_off + h * D + tid]);
+}
+
 // Flash attention on the tensor units (prefill), after fa_t in attention.kernels. Threadgroup g: kv head g % KV,
 // IFA_BQ rows = QT tokens x G q heads. S = Q K^T and O += P V as matmul2d, Q, K, V read from device memory;
 // scores + relative bias, online softmax started from the sink (m = sink, l = 1). Thread tid owns row tid / 4,

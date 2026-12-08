@@ -123,6 +123,7 @@ typedef struct { uint32_t T, C, K, heads, x_off, dyn_off, w_off, st_off; } ICONV
 typedef struct {
     uint32_t T, pos0, H, KV, D, R, ext, n_swa, cells, q_off, k_off, v_off, r_off, sink_off, gt_off, att_off, qc_off, rc_off, rb_off;
     uint32_t log_tau; float qk_clip, rel_t, alpha, log_floor, eps;
+    uint32_t part_off, nsplit, chunk;   // decode split over the keys (ink_attn_dec): partials, splits, keys per split
 } IATT;
 // residual: push: blk[t] = norm(cur[t]), cur = a; else cur += a (T rows of E)
 typedef struct { uint32_t T, E, cur_off, a_off, blk_off, push; } IRES;

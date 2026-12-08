@@ -11,6 +11,8 @@
 
 #define INK_T 512
 #define NONE (~0u)
+#define IDS_KEYS 256   // decode attention: keys per split at least
+#define IDS_MAX 64     // and at most this many splits
 
 typedef struct {   // a layer's small f32 weights: offsets in S
     uint32_t attn_norm, qkv_norm[3], q_clip, rel_clip, rel_bias, k_conv, v_conv, post_conv, ffn_post_conv;
@@ -24,7 +26,7 @@ struct ink2_gpu {
     uint32_t cells[MAX_SLOT], cst_slot;              // cache cells per slot; floats of conv history per slot
     // activations (floats in act), rows for INK_T tokens. X: 3 inputs (q, k, v) and msgs: 4 messages, INK_T rows apart
     uint32_t cur, prelude, bank_out, X, msgs, G, Z, GA, FG, q, k, v, r, sink, gt, dk, dv, att, a, F, lg, w, gu, h, eo, y, o,
-             logits, blk[INK_MAXB];
+             logits, part, blk[INK_MAXB];
 };
 
 typedef struct { ink2 *m; struct ink2_gpu *ig; gpu *g; id<MTLCommandBuffer> cb; id<MTLComputeCommandEncoder> e; int T, pos0; } pass;
@@ -177,7 +179,16 @@ static void layer_enc(pass *b, int il, int ip, int s, uint32_t *blocks, int *nb,
     bind(b, 0, g->act); bind(b, 1, g->S); bind(b, 2, ig->kc[s]); bind(b, 3, ig->vc[s]); ARGS(b, 4, ap);
     bind(b, 5, g->xh);   // q as half for ink_fa; free until the wo matmul packs its input
     run3(b, g->ink_qk, H + KV, T, 1, 32);
-    if (T > MV_MAX_T && g->tensor_mm) {
+    if (T == 1 && H / KV <= 3) {   // decode (G <= IDG): split over the keys, IDS_KEYS or more per split
+        uint32_t p0 = ap.n_swa && ap.pos0 + 1 > ap.n_swa ? ap.pos0 + 1 - ap.n_swa : 0, range = ap.pos0 + 1 - p0;
+        uint32_t ns = (range + IDS_KEYS - 1) / IDS_KEYS;
+        if (ns > IDS_MAX) ns = IDS_MAX;
+        ap.chunk = (range + ns - 1) / ns; ap.nsplit = (range + ap.chunk - 1) / ap.chunk; ap.part_off = ig->part;
+        ARGS(b, 4, ap);
+        run3(b, g->ink_attn_dec, KV, ap.nsplit, 1, 256);
+        bind(b, 0, g->act); ARGS(b, 1, ap);
+        run(b, g->ink_attn_comb, H, m->D);
+    } else if (T > MV_MAX_T && g->tensor_mm) {
         uint32_t G = H / KV, QT = 32 / G;   // IFA_BQ rows per group
         run(b, g->ink_fa, KV * ((T + QT - 1) / QT), 128);
     } else
@@ -334,6 +345,7 @@ static void alloc_scratch(struct ink2_gpu *ig, ink2 *m) {
     ig->lg = region(&top, Tm * m->n_expert); ig->w = region(&top, Tm * K);
     ig->gu = region(&top, Tm * K * 2 * m->n_ff); ig->h = region(&top, Tm * K * m->n_ff); ig->eo = region(&top, Tm * K * E);
     ig->y = region(&top, Tm * E); ig->o = region(&top, E); ig->logits = region(&top, m->n_vocab_pad);
+    ig->part = region(&top, (size_t)m->n_head * IDS_MAX * (m->D + 2));
     for (int i = 0; i < INK_MAXB; i++) ig->blk[i] = region(&top, Tm * E);
     g->act = [g->dev newBufferWithLength:top * 4 options:MTLResourceStorageModeShared];
     size_t ti = 0, NE = m->n_expert;
