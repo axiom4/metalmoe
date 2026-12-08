@@ -51,7 +51,7 @@ float *metalmoe_mtp_eval(metalmoe *m, const int32_t *next, int n);
 // METALMOE_SPEC_MAX tokens that follow it to out and returns their count (-1 on error); the last one
 // is not evaluated yet: pass it as the next tok. Every token is the target's choice, as in plain decoding: greedy, or
 // with metalmoe_set_sampling the same samples metalmoe_sample gives plain decoding (exact speculative sampling).
-#define METALMOE_SPEC_MAX 4   // = MV_MAX_T
+#define METALMOE_SPEC_MAX 8   // = MV_MAX_T
 int metalmoe_spec_next(metalmoe *m, int32_t tok, int32_t out[METALMOE_SPEC_MAX]);
 // The token at position pos (metalmoe_n_past after evaluating the tokens before it) from its logits: greedy when
 // temp <= 0, else a sample of softmax(logits / temp) fixed by (seed, pos), among the tokens whose probability is at

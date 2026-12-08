@@ -32,6 +32,7 @@ int load_pipelines(gpu *g) {
     for (int i = 0; i < WT_N; i++) {
         char nm[32];
         snprintf(nm, sizeof nm, "mv_%s", wt[i]);    g->mv[i] = mkpipe(g, lib, nm);
+        snprintf(nm, sizeof nm, "mv8_%s", wt[i]);   g->mv8[i] = mkpipe(g, lib, nm);
         snprintf(nm, sizeof nm, "mm_%s", wt[i]);    g->mm[i] = mkpipe(g, lib, nm);
         snprintf(nm, sizeof nm, "mh64_%s", wt[i]);  g->mh64[i] = mkpipe(g, lib, nm);
         snprintf(nm, sizeof nm, "mh128_%s", wt[i]); g->mh128[i] = mkpipe(g, lib, nm);
@@ -223,8 +224,9 @@ static void alloc_state(gpu *g, metalmoe *m) {
         if (l->recurrent) {
             g->conv_state[il] = [g->dev newBufferWithLength:(m->ssm_conv_k - 1) * C * 4 options:MTLResourceStorageModeShared];
             g->ssm_state[il] = [g->dev newBufferWithLength:m->ssm_dt_rank * Dk * Dk * 4 options:MTLResourceStorageModeShared];
-            g->ck_conv[il] = m->has_mtp ? [g->dev newBufferWithLength:g->conv_state[il].length options:MTLResourceStorageModePrivate] : g->conv_state[il];
-            g->ck_ssm[il] = m->has_mtp ? [g->dev newBufferWithLength:g->ssm_state[il].length options:MTLResourceStorageModePrivate] : g->ssm_state[il];
+            // verify checkpoints: the state after each of a block's first MV_MAX_T - 1 tokens
+            g->ck_conv[il] = m->has_mtp ? [g->dev newBufferWithLength:(MV_MAX_T - 1) * g->conv_state[il].length options:MTLResourceStorageModePrivate] : g->conv_state[il];
+            g->ck_ssm[il] = m->has_mtp ? [g->dev newBufferWithLength:(MV_MAX_T - 1) * g->ssm_state[il].length options:MTLResourceStorageModePrivate] : g->ssm_state[il];
             continue;
         }
         g->kv_rb = g->kv_q8 ? KD / 32 * 34 : KD * 2;
@@ -244,7 +246,7 @@ static void alloc_state(gpu *g, metalmoe *m) {
     } else g->sel = g->sc = [g->dev newBufferWithLength:4 options:MTLResourceStorageModePrivate];
     g->mpos = [g->dev newBufferWithLength:(size_t)m->n_ctx * 16 options:MTLResourceStorageModeShared];
     g->hist = [g->dev newBufferWithLength:(size_t)(m->ple_conv_k - 1) * m->ple_ngram * HD * 4 options:MTLResourceStorageModeShared];
-    g->ck_hist = m->has_mtp ? [g->dev newBufferWithLength:g->hist.length options:MTLResourceStorageModePrivate] : g->hist;
+    g->ck_hist = m->has_mtp ? [g->dev newBufferWithLength:(MV_MAX_T - 1) * g->hist.length options:MTLResourceStorageModePrivate] : g->hist;
 }
 
 int metalmoe_gpu_init(metalmoe *m) {

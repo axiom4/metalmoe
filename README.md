@@ -12,7 +12,7 @@ Measured on an M5 Max (32-core GPU, 36 GB), Q4_K_M weights:
 |---|---|
 | decode, Metal | ~64 tok/s (GPU ~13 ms per token) |
 | decode, Metal + MTP speculative | ~90 tok/s (1.9 tokens per step greedy, 1.8-1.9 sampled at temperature 0.7-1) |
-| decode, + n-gram drafts, text copied from the context | 132 vs 101 tok/s MTP alone (3.7 tokens per step, greedy) |
+| decode, + n-gram drafts, text copied from the context | 107 vs 93 tok/s with 3 drafts at most (5.3 vs 2.9 tokens per step, greedy, a 1.4k-token file rewritten) |
 | decode, CPU reference | ~0.3-0.4 s per token |
 
 ## Build and run
@@ -56,7 +56,7 @@ int32_t t = argmax(logits, metalmoe_n_vocab(m));
 // plain greedy decode
 for (;;) t = argmax(metalmoe_step_gpu(m, t), metalmoe_n_vocab(m));
 
-// or speculative: 1-METALMOE_SPEC_MAX (4) tokens per call, identical to greedy
+// or speculative: 1-METALMOE_SPEC_MAX (8) tokens per call, identical to greedy
 int32_t out[METALMOE_SPEC_MAX];
 for (;;) { int k = metalmoe_spec_next(m, t, out); /* emit out[0..k) */ t = out[k - 1]; }
 
@@ -181,7 +181,8 @@ API_TIMEOUT_MS=1800000 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 claude
 
 What differs from Qwen4:
 
-- No MTP file and no `-v` (the server refuses both); image blocks become a placeholder. `METALMOE_EXPERT_CACHE_GB`
+- No `-v` (the server refuses it); image blocks become a placeholder. Speculative decoding takes the DSpark drafter
+  (`mtp.safetensors`, see [Inkling 2](#inkling-2)) where Qwen4 takes its MTP GGUF. `METALMOE_EXPERT_CACHE_GB`
   does not apply: the 16.6 GB file is mapped whole, so keep other models' servers stopped on a 36 GB machine.
 - Memory: the K/V cache is int8 (a half scale per 32 values), about 17 KB per position on the 8 full-attention layer
   visits (2.3 GB at 131072), plus 0.13 GB of sliding-window rings. A checkpoint is about 0.09 GB, a stashed system
@@ -232,6 +233,9 @@ metalmoe_agent -c                             # continue the last session here; 
   commands, `@path` files (rg's list: `.gitignore` applies); an `@file` in a prompt sends the file as Read would, so it
   can be edited at once. Esc Esc on an empty input rewinds: the conversation goes back to before a chosen prompt,
   which returns to the input (files stay as they are).
+- **Autonomous loop**: `/loop <goal>` works on the goal without the user: after each turn that does not end with
+  `GOAL COMPLETE` (or `GOAL BLOCKED: reason`) the agent is sent back to work, with any message typed meanwhile. It
+  stops on Esc, an error, 50 turns, or two turns in a row without a tool call.
 - **Output limit**: a reply cut at `max_tokens` drops its unfinished tool call and the model is told to go on, up to
   three times in a turn.
 - **Tools**: Read, Write, Edit (a Read first, and refused when the file changed since), Bash (the directory persists;
@@ -264,7 +268,7 @@ metalmoe_agent -c                             # continue the last session here; 
   directory, and `~/.metalmoe/AGENTS.md`; custom slash commands from `.metalmoe/commands/*.md` and
   `~/.metalmoe/commands/*.md` (`$ARGUMENTS`), subagents from `.metalmoe/agents/*.md` and `~/.metalmoe/agents/*.md`.
   Built in: `/help /clear /compact /resume /model /mode /permissions /mcp /hooks /agents /memory /context /todos
-  /init /status /exit`.
+  /init /loop /status /exit`.
 - **Sessions**: saved after each turn in `~/.metalmoe/sessions/<directory>/<id>.json`. Near the window's end
   (window − output limit − 13k) the conversation is summarized with the request the server recognizes as a compaction.
 - Not done: images and PDFs in Read, notebooks, restoring files on rewind, OAuth for MCP servers.
@@ -313,6 +317,7 @@ flowchart LR
 | [tools/expert_stats.c](tools/expert_stats.c) | expert usage over a text: concentration per layer, resident expert bytes |
 | [src/inkling2.c](src/inkling2.c) | Inkling 2 (`inkling2_loop`): loading and CPU reference forward (see Inkling 2) |
 | [src/inkling2_metal.m](src/inkling2_metal.m), [src/kernels/inkling2.metal](src/kernels/inkling2.metal) | Inkling 2 Metal path: host (blocks of 512 tokens, shared matmuls and expert lists) and kernels (depth mix, loop control, short conv, relative-bias attention and its flash-attention prefill, sigmoid router, SITU) |
+| [src/ink2_dspark.c](src/ink2_dspark.c), [src/kernels/dspark.metal](src/kernels/dspark.metal) | Inkling 2 DSpark drafter: safetensors loading, CPU reference, `ink2_spec_next`; its kernels (context from the taps, block attention, Markov head) |
 | [tools/ppl.c](tools/ppl.c) | perplexity of a text (prefill, then teacher-forced decode), speeds, expert cache counters |
 | [tools/metalmoe_server.c](tools/metalmoe_server.c) | Anthropic Messages API for Claude Code: chat template, tool calls, SSE, prompt cache |
 | [tools/agent/](tools/agent/) | metalmoe_agent: terminal UI, agent loop, tools, permissions, hooks, MCP, sessions |
@@ -380,11 +385,11 @@ sequenceDiagram
     Note over CPU,GPU: the last block returns the logits of its last token
 ```
 
-Two regimes, picked by block size (`MV_MAX_T` = 4):
+Two regimes, picked by block size (`MV_MAX_T` = 8):
 
-| | T <= 4 (decode, MTP verify) | T > 4 (prefill) |
+| | T <= 8 (decode, speculative verify) | T > 8 (prefill) |
 |---|---|---|
-| dense matmul | matvec: each weight chunk dequantized once into registers, dotted with every token | tensor-unit matmul on half activations (`METALMOE_MM=simd`: simdgroup matmul) |
+| dense matmul | matvec: each weight chunk dequantized once into registers, dotted with every token (`mv_*` up to 4 tokens, `mv8_*` up to 8: 8 accumulators cost T 1-4 about 10%) | tensor-unit matmul on half activations (`METALMOE_MM=simd`: simdgroup matmul) |
 | MoE | matvec over the T*8 selected experts | per-expert entry lists, matmul per expert |
 | DeltaNet | token by token in registers | chunked over 64 tokens on the tensor units |
 | attention | split-K: keys split over threadgroups, partial softmaxes merged | flash attention on the tensor units; sparse gather past ~8k tokens |
@@ -503,13 +508,14 @@ expert cache) and use q5_0, which this engine does not read.
 Second model: [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)
 (GGUF architecture `inkling2_loop`, 128 experts, 8 used), API in [include/inkling2.h](include/inkling2.h): the
 loader, the GPT-4o pre-tokenizer (`tokenizer.ggml.pre` `inkling2`, whole pre-tokens first), NVFP4 weights (the
-experts, with a scale per expert), the CPU reference forward, the Metal path and the server. Not supported: the DSpark
-MTP and images.
+experts, with a scale per expert), the CPU reference forward, the Metal path, speculative decoding with the DSpark
+drafter, and the server. Not supported: images.
 
-The server picks the model by the GGUF's architecture; the same options apply, without an MTP file or `-v`:
+The server picks the model by the GGUF's architecture; the same options apply, without `-v`; the second file is the
+DSpark drafter (optional):
 
 ```sh
-./build/metalmoe_server models/Inkling-2-Mini-UD-Q4_K_M.gguf -c 65536 -s snapshots
+./build/metalmoe_server models/Inkling-2-Mini-UD-Q4_K_M.gguf models/Inkling-2-Mini-mtp.safetensors -c 65536 -s snapshots
 ```
 
 It renders Inkling's own template (tool specs as sorted compact JSON, one `<|message_ROLE|>…<|end_message|>` per
@@ -543,6 +549,31 @@ likely cause). Speed (M5 Max, `ink2_gpu_test bench`): prefill 1200
 tok/s at 2048 tokens, decode 21 ms per token (48 layer visits); at 32768 tokens (`INK2_BENCH_N=32768`) prefill 920
 tok/s, decode 25 ms per token (decode attention split over the keys, one load per key for the 3 heads of a KV head). In the server: tool calls and the prompt cache work
 with Claude Code's request format (a reply re-rendered as the next prompt hits the cache to its last token).
+
+### DSpark speculative decoding
+
+[include/ink2_dspark.h](include/ink2_dspark.h), [src/ink2_dspark.c](src/ink2_dspark.c) (CPU reference, sampling),
+[src/kernels/dspark.metal](src/kernels/dspark.metal) (host in `inkling2_metal.m`). The drafter is Inkling-2-Mini's
+`mtp.safetensors` (bf16, 0.64 GB, read in place): 3 dense layers over the block [anchor, mask × 7] that attend to a
+context built from the target's residual stream at layer visits 5, 23, 41 and its final normed output, then a gated
+RNN (rank 256) that turns each row into a token through the target's output head. Every target block also writes
+the drafter's context (no measurable prefill cost); `ink2_spec_next` drafts, verifies the anchor and the drafts in one
+block, keeps the target's own picks and rolls the short-conv histories back to the last accepted token (each conv
+logs its inputs during the verify). The verify is bit-identical to plain decoding: the same matvecs (up to 8 tokens)
+and, per token, the split-K decode attention with the splits decode would use, so greedy output matches plain decoding
+token for token, and sampling gives the same samples (`metalmoe_sample` per position).
+
+```sh
+curl -L -o models/Inkling-2-Mini-mtp.safetensors \
+  https://huggingface.co/thinkingmachines/Inkling-2-Mini/resolve/main/mtp.safetensors
+./build/ink2_dspark_test models/Inkling-2-Mini-UD-Q4_K_M.gguf models/Inkling-2-Mini-mtp.safetensors gpu 128
+```
+
+Measured (M5 Max, Q4_K_M, code prompt, greedy): 3.2 tokens per step with 3 drafts, 14.4 vs 20.5 ms per token (1.42x)
+in `ink2_dspark_test`, 47 vs 58 tok/s in the server. More drafts are accepted (4.2 tokens per step with 7) but cost
+more than they give: each verify token reads its own 8 experts, so a block of 8 costs about 4 single-token steps.
+`INK2_DRAFT=n` (1-7, default 3) sets the drafts per step. Shortcut: snapshots do not hold the drafter's context; after a
+restore its first drafts read stale rows (fewer accepted, output unchanged) until decoding rewrites them.
 
 Uncensored: [OpenUncensored/Inkling-2-Mini-Uncensored](https://huggingface.co/OpenUncensored/Inkling-2-Mini-Uncensored)
 edits only the attention output projections of layers 4-23, `W' = W - s Q Qᵀ W` with one rank-2 `Q` (s = 4.0, and
@@ -594,12 +625,18 @@ same noise as the target. So a draft d is kept with probability p(d), a rejectio
 speculative sampling), and the tokens equal plain sampled decoding with the same seed.
 
 **N-gram drafts.** When the last 3 tokens (the next one included) occurred earlier in the context, the tokens that
-followed them there are drafted instead, up to 3 (a block of 4 still runs on the matvec path), stopping after an end
-token. One command buffer verifies [tok, d1, d2, d3] with a pick on every row and runs the MTP entries of the rows.
-The drafts are kept up to the first pick that differs, then that pick is emitted. A partial acceptance restores the
-checkpoint after tok and replays the kept drafts; the MTP entry of the last kept row waits for the next step. Copied
-text (code being edited, files quoted back, earlier turns) is where this pays: 3.7 tokens per step there. Elsewhere
-the MTP step runs as before. `METALMOE_NO_NGRAM=1` turns it off.
+followed them there are drafted instead, up to 7 (a block of 8 still runs on the matvec path), stopping after an end
+token. One command buffer verifies [tok, d1, .., dk] with a pick on every row and runs the MTP entries of the rows.
+The drafts are kept up to the first pick that differs, then that pick is emitted. The verify block checkpoints the
+recurrent states (DeltaNet conv and state, PLE history) after each row but the last (7 slots, about 0.4 GB with MTP);
+a partial acceptance copies back the one after the last kept row, with no replay; the MTP entry of that row waits for
+the next step. Copied text (code being edited, files quoted back, earlier turns) is where this pays: 5.3 tokens per
+step there (2.9 with 3 drafts at most; 3, 4, 5, 6, 7 drafts: 1.43, 1.48, 1.49, 1.63, 1.67x over plain decoding).
+Elsewhere the MTP step runs as before. `METALMOE_NO_NGRAM=1` turns it off.
+
+More MTP drafts per step do not pay: the MTP layer run on its own output (DeepSeek-style chaining) is right after a
+right first draft 58% of the time (0.92, 0.54, 0.16 at depths 1-3, greedy, code), while each verify token costs about
+3.7 ms (a block of 2 is 19 ms, of 3 is 23 ms): a second draft would need 77%.
 
 The output is bit-identical to plain greedy decoding. The verify block computes each row exactly as a block of 1
 would: the split-K partition of the attention depends only on the number of keys, and the matvec sums each token in the
@@ -634,6 +671,7 @@ Most tests take the first model shard; the ones marked llama.cpp need it install
 | `tok_test model [files]` | tokenizer vs llama.cpp (llama.cpp) |
 | `ink2_logits_test model [prompt]` | Inkling 2: tokens vs `llama_tokenize`, CPU path vs llama.cpp per position; `INK2_GPU=1`: Metal path on a 2610-token prompt, one block call then 8 decode steps (llama.cpp) |
 | `ink2_gpu_test model [n]` | Inkling 2: Metal vs CPU path, prompt block then n decode steps; `bench`: GPU only, 2048-token prefill and 64 decode steps; `attn`: one 3001-token prefill vs 3000 + a decode step (prefill and decode attention kernels, rel err under 1e-3); `snap`: snapshot restores (after the SWA ring wrapped, after another sequence, through a file) give bit-identical logits |
+| `ink2_dspark_test model mtp [gpu] [n] [prompt]` | Inkling 2 DSpark drafter: CPU, drafts against greedy decoding (accepted per depth); `gpu`: speculative vs plain decoding, the same tokens, tokens per step, speed |
 | `logits_test model [prompt]` | CPU path vs llama.cpp per position; `METALMOE_GPU=1`: Metal path (llama.cpp) |
 | `ref_prefill_test model file` | blocked prefill vs llama.cpp batched, last-token logits (llama.cpp) |
 | `vision_test model mmproj image [prompt]` | image embeddings vs mtmd on the same pixels, then the logits after a prompt with the image (llama.cpp); a prompt without `<__media__>` gives the text-only baseline. Measured on a 640x488 photo: embeddings corr 0.9994, logits corr 0.961 and the same top token, as the 405-token text-only baseline (0.961) |
@@ -648,6 +686,7 @@ Environment variables:
 | `METALMOE_GPU=1` | `logits_test` checks the Metal path |
 | `INK2_GPU=1` | `ink2_logits_test` checks the Inkling Metal path; `INK2_CHUNK=k`: in calls of k tokens, compared after each |
 | `INK2_BENCH_N=n` | `ink2_gpu_test bench` prefills n tokens (2048) before its 64 decode steps |
+| `INK2_DRAFT=n` | DSpark drafts per speculative step (1-7, default 3) |
 | `REF_CPU=1` | `logits_test` runs llama.cpp on the CPU; `vision_test` its image encoder (bf16 activations there: further from ours than its Metal one) |
 | `REF_EMB=1` | `vision_test` feeds llama.cpp's image rows to our language model, to separate the encoder from the M-RoPE path |
 | `METALMOE_IMG_MAX_TOKENS=n` | cells per image at most (1024; llama.cpp allows 4096, but the CPU encoder's attention grows as the square) |

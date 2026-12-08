@@ -8,11 +8,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define INK_T 512
 #define NONE (~0u)
-#define IDS_KEYS 256   // decode attention: keys per split at least
-#define IDS_MAX 64     // and at most this many splits
+#define DS_SPLITS 256  // drafter attention: splits over the keys at most
 
 typedef struct {   // a layer's small f32 weights: offsets in S
     uint32_t attn_norm, qkv_norm[3], q_clip, rel_clip, rel_bias, k_conv, v_conv, post_conv, ffn_post_conv;
@@ -26,10 +26,20 @@ struct ink2_gpu {
     uint32_t cells[MAX_SLOT], cst_slot;              // cache cells per slot; floats of conv history per slot
     // activations (floats in act), rows for INK_T tokens. X: 3 inputs (q, k, v) and msgs: 4 messages, INK_T rows apart
     uint32_t cur, prelude, bank_out, X, msgs, G[3], Z[3], GA[3], FG[3], q, k, v, r, sink, gt, dk, dv, att, a, F, lg, w, gu, h, eo, y, o,
-             logits, part, blk[INK_MAXB];
+             logits, part, blk[INK_MAXB], taps;   // o: [INK_T][E] (the final normed output), logits: [DS_BLK] rows
+    // speculative verify: conv log (per slot [K-1 + DS_BLK] rows per stream, layout as cst), its start and length
+    id<MTLBuffer> clog; uint32_t log_slot; int v_pos, v_n;
+    struct ink2_dspark *dsd;   // the drafter, NULL when none; its GPU state:
+    struct {
+        id<MTLBuffer> A, S, KV, I;
+        uint32_t qn[3], kn[3], kcn[3], in_norm[3], post_norm[3], dflare[3], norm, mk_norm, ho_b, rnn_b;   // S
+        uint32_t cx, ck, cv, fr, X, xn, q, k, v, att, a, g, u, hx, st, joint, c, mk, hb, z, logits, part;   // A
+        uint32_t kc[3], vc[3], cells[3];   // KV, in halfs
+    } ds;
 };
 
-typedef struct { ink2 *m; struct ink2_gpu *ig; gpu *g; id<MTLCommandBuffer> cb; id<MTLComputeCommandEncoder> e; int T, pos0, par, first; } pass;
+// A: the activations the matmuls read and write (g->act, or the drafter's)
+typedef struct { ink2 *m; struct ink2_gpu *ig; gpu *g; id<MTLCommandBuffer> cb; id<MTLComputeCommandEncoder> e; id<MTLBuffer> A; int T, pos0, par, first, verify; } pass;
 
 static void bind(pass *b, int i, id<MTLBuffer> buf) { [b->e setBuffer:buf offset:0 atIndex:i]; }
 #define ARGS(b, i, p) [(b)->e setBytes:&(p) length:sizeof(p) atIndex:(i)]
@@ -74,14 +84,14 @@ static void matmul(pass *b, const W *w, uint32_t x, uint32_t y, int T, uint32_t 
     uint32_t n_in = (uint32_t)w->ne0, no = (uint32_t)w->ne1;
     uint64_t off = (uint64_t)((const uint8_t *)w->d - c->base);
     if (!xs) xs = n_in;
-    bool tensor = T > MV_MAX_T && g->tensor_mm && !f32;
+    bool tensor = T > MV_MAX_T && g->tensor_mm && !f32 && b->A == g->act;   // pack reads g->act
     if (tensor) pack(b, n_in, T, x, xs, 0, 1);
-    bind(b, 0, c->buf); bind(b, 1, g->act); bind(b, 2, g->I);
+    bind(b, 0, c->buf); bind(b, 1, b->A); bind(b, 2, g->I);
     if (T <= MV_MAX_T) {
         MV p = { .n_in = n_in, .n_out = no, .w_off = off, .x_off = x, .x_stride = xs, .y_off = y, .y_stride = no,
                  .lanes = mv_lanes(n_in), .n_tok = T, .x_div = 1 };
         ARGS(b, 3, p);
-        run3(b, g->mv[wt], (no + 256 / p.lanes - 1) / (256 / p.lanes), 1, 1, 256);
+        run3(b, T <= 4 ? g->mv[wt] : g->mv8[wt], (no + 256 / p.lanes - 1) / (256 / p.lanes), 1, 1, 256);
         return;
     }
     MM p = { .n_in = n_in, .n_out = no, .w_off = off, .row_bytes = row_bytes(w->type, n_in), .x_off = x, .x_stride = xs,
@@ -133,9 +143,12 @@ static void copy(pass *b, uint32_t dst, uint32_t src) {
     bind(b, 0, b->g->act); ARGS(b, 1, p);
     grid(b, b->g->ink_copy, (NSUInteger)b->T * b->m->E);
 }
-static void conv(pass *b, uint32_t x, uint32_t C, uint32_t heads, uint32_t dyn, uint32_t w_off, uint32_t st_off) {
-    ICONV p = { .T = b->T, .C = C, .K = b->m->conv_k, .heads = heads, .x_off = x, .dyn_off = dyn, .w_off = w_off, .st_off = st_off };
-    bind(b, 0, b->g->act); bind(b, 1, b->g->S); bind(b, 2, b->ig->cst); ARGS(b, 3, p);
+// stream at column X of slot s's history (k, v, attention output, FFN output: 0, KD, 2 KD, 2 KD + E); verify logs it
+static void conv(pass *b, uint32_t x, uint32_t C, uint32_t heads, uint32_t dyn, uint32_t w_off, int s, uint32_t X) {
+    struct ink2_gpu *ig = b->ig; uint32_t K = b->m->conv_k;
+    ICONV p = { .T = b->T, .C = C, .K = K, .heads = heads, .x_off = x, .dyn_off = dyn, .w_off = w_off, .st_off = s * ig->cst_slot + (K - 1) * X,
+                .log_off = b->verify ? s * ig->log_slot + (K - 1 + DS_BLK) * X : NONE };
+    bind(b, 0, b->g->act); bind(b, 1, b->g->S); bind(b, 2, ig->cst); ARGS(b, 3, p); bind(b, 4, ig->clog);
     grid(b, b->g->ink_conv, C);
 }
 // x = x - tanh(forget) x + tanh(gain) msg, gated on [norm(x); norm(msg)]: controls c0 .. c0 + n - 1 (n <= 3) of
@@ -160,10 +173,10 @@ static void controls(pass *b, const ink2_layer *l, int c0, int n, const uint32_t
 // one layer visit, as layer_fwd in inkling2.c: physical layer il at depth ip, cache slot s; msgs: loop pass > 0
 static void layer_enc(pass *b, int il, int ip, int s, uint32_t *blocks, int *nb, int *nstore, int msgs) {
     ink2 *m = b->m; struct ink2_gpu *ig = b->ig; gpu *g = b->g; const ink2_layer *l = &m->L[il]; const lso *so = &ig->so[il];
-    int T = b->T, K = m->conv_k;
+    int T = b->T;
     uint32_t E = m->E, TE = INK_T * E, KD = m->n_kv * m->D, H = m->n_head, KV = m->n_kv;
     int nx = l->swa && !msgs ? 1 : 3;   // SWA without messages: one input serves q, k and v
-    uint32_t xj[3] = { ig->X, ig->X + (nx == 3) * TE, ig->X + (nx == 3) * 2 * TE }, st = s * ig->cst_slot;
+    uint32_t xj[3] = { ig->X, ig->X + (nx == 3) * TE, ig->X + (nx == 3) * 2 * TE };
     stage(b, 0, "pre");
     int mixed = l->attn_res_query.d != NULL;
     if (mixed) mix(b, blocks, *nb, ig->cur, so->attn_q, l->swa ? 1 : 3, nx, ig->X, T);
@@ -185,8 +198,8 @@ static void layer_enc(pass *b, int il, int ip, int s, uint32_t *blocks, int *nb,
     par_end(b);
     stage(b, 2, "proj");
     par_begin(b);
-    conv(b, ig->k, KD, KV, l->swa ? NONE : ig->dk, so->k_conv, st);
-    conv(b, ig->v, KD, KV, l->swa ? NONE : ig->dv, so->v_conv, st + (K - 1) * KD);
+    conv(b, ig->k, KD, KV, l->swa ? NONE : ig->dk, so->k_conv, s, 0);
+    conv(b, ig->v, KD, KV, l->swa ? NONE : ig->dv, so->v_conv, s, KD);
     par_end(b);
     IATT ap = { .T = T, .pos0 = b->pos0, .H = H, .KV = KV, .D = m->D, .R = m->n_rel, .ext = l->swa ? m->n_swa : m->rel_extent,
                 .n_swa = l->swa ? m->n_swa : 0, .cells = ig->cells[s], .q_off = ig->q, .k_off = ig->k, .v_off = ig->v,
@@ -197,15 +210,15 @@ static void layer_enc(pass *b, int il, int ip, int s, uint32_t *blocks, int *nb,
     bind(b, 0, g->act); bind(b, 1, g->S); bind(b, 2, ig->kc[s]); bind(b, 3, ig->vc[s]); ARGS(b, 4, ap);
     bind(b, 5, g->xh);   // q as half for ink_fa; free until the wo matmul packs its input
     run3(b, g->ink_qk, H + KV, T, 1, 32);
-    if (T == 1 && H / KV <= 3) {   // decode (G <= IDG): split over the keys, IDS_KEYS or more per split
-        uint32_t p0 = ap.n_swa && ap.pos0 + 1 > ap.n_swa ? ap.pos0 + 1 - ap.n_swa : 0, range = ap.pos0 + 1 - p0;
+    if (T <= DS_BLK && H / KV <= 3) {   // decode, verify (G <= IDG): split over the keys, IDS_KEYS or more per split
+        uint32_t pl = ap.pos0 + T - 1, p0 = ap.n_swa && pl + 1 > ap.n_swa ? pl + 1 - ap.n_swa : 0, range = pl + 1 - p0;   // the last token's
         uint32_t ns = (range + IDS_KEYS - 1) / IDS_KEYS;
         if (ns > IDS_MAX) ns = IDS_MAX;
         ap.chunk = (range + ns - 1) / ns; ap.nsplit = (range + ap.chunk - 1) / ap.chunk; ap.part_off = ig->part;
         ARGS(b, 4, ap);
-        run3(b, g->ink_attn_dec, KV, ap.nsplit, 1, 256);
+        run3(b, g->ink_attn_dec, KV, ap.nsplit, T, 256);
         bind(b, 0, g->act); ARGS(b, 1, ap);
-        run(b, g->ink_attn_comb, H, m->D);
+        run3(b, g->ink_attn_comb, H, T, 1, m->D);
     } else if (T > MV_MAX_T && g->tensor_mm) {
         uint32_t G = H / KV, QT = 32 / G;   // IFA_BQ rows per group
         run(b, g->ink_fa, KV * ((T + QT - 1) / QT), 128);
@@ -218,7 +231,7 @@ static void layer_enc(pass *b, int il, int ip, int s, uint32_t *blocks, int *nb,
         bind(b, 0, g->act); bind(b, 1, g->S); ARGS(b, 2, hp);
         run(b, g->ablate, T, 256);
     }
-    conv(b, ig->a, E, 1, NONE, so->post_conv, st + (K - 1) * 2 * KD);
+    conv(b, ig->a, E, 1, NONE, so->post_conv, s, 2 * KD);
     IRES rp = { .T = T, .E = E, .cur_off = ig->cur, .a_off = ig->a, .push = ip % m->block == 0 };
     if (rp.push) rp.blk_off = blocks[(*nb)++] = ig->blk[(*nstore)++];
     bind(b, 0, g->act); ARGS(b, 1, rp);
@@ -251,26 +264,52 @@ static void layer_enc(pass *b, int il, int ip, int s, uint32_t *blocks, int *nb,
     bind(b, 0, g->act); bind(b, 1, g->I); bind(b, 2, g->S); ARGS(b, 3, mp);
     grid(b, g->ink_moe_sum, (NSUInteger)T * E);
     stage(b, 8, "experts");
-    conv(b, ig->y, E, 1, NONE, so->ffn_post_conv, st + (K - 1) * (2 * KD + E));
+    conv(b, ig->y, E, 1, NONE, so->ffn_post_conv, s, 2 * KD + E);
     IRES fp = { .T = T, .E = E, .cur_off = ig->cur, .a_off = ig->y };
     bind(b, 0, g->act); ARGS(b, 1, fp);
     run(b, g->ink_resid, T, 256);
     stage(b, 9, "post");
 }
 
-// T tokens at position n_past, logits of the last into m->logits
-static int eval_block(ink2 *m, const int32_t *tok, int T) {
+// the drafter's context of the block's positions, from the taps (pass b runs the target block)
+static void ds_ctx(pass *b) {
+    struct ink2_gpu *ig = b->ig; gpu *g = b->g; struct ink2_dspark *d = ig->dsd; int T = b->T;
+    uint32_t E = d->E, TE = INK_T * E, KD = d->KV * d->D;
+    DSMIX mp = { .T = T, .E = E, .pos0 = b->pos0, .tap_off = { ig->taps, ig->taps + TE, ig->taps + 2 * TE, ig->o },
+                 .fr_off = ig->ds.fr, .fr_cells = INK_T, .g_off = { ig->ds.dflare[0], ig->ds.dflare[1], ig->ds.dflare[2], ig->ds.mk_norm } };
+    for (int l = 0; l < 3; l++) mp.out_off[l] = ig->ds.cx + l * TE;
+    memcpy(mp.mix, d->mix, sizeof mp.mix);
+    bind(b, 0, g->act); bind(b, 1, ig->ds.A); bind(b, 2, ig->ds.S); ARGS(b, 3, mp);
+    run3(b, g->ds_mix, T, 4, 1, 256);
+    b->A = ig->ds.A;
+    for (int l = 0; l < 3; l++) {
+        matmul(b, &d->kc[l], ig->ds.cx + l * TE, ig->ds.ck + l * INK_T * KD, T, 0, 0);
+        matmul(b, &d->vc[l], ig->ds.cx + l * TE, ig->ds.cv + l * INK_T * KD, T, 0, 0);
+    }
+    b->A = g->act;
+    DSKV kp = { .T = T, .D = d->D, .KV = d->KV, .pos0 = b->pos0 };
+    for (int l = 0; l < 3; l++) {
+        kp.k_off[l] = ig->ds.ck + l * INK_T * KD; kp.v_off[l] = ig->ds.cv + l * INK_T * KD; kp.kn_off[l] = ig->ds.kcn[l];
+        kp.kc_off[l] = ig->ds.kc[l]; kp.vc_off[l] = ig->ds.vc[l]; kp.cells[l] = ig->ds.cells[l];
+    }
+    bind(b, 0, ig->ds.A); bind(b, 1, ig->ds.S); bind(b, 2, ig->ds.KV); ARGS(b, 3, kp);
+    run3(b, g->ds_kv, d->KV, T, 3, d->D);
+}
+
+// T tokens at position n_past, logits of the last into m->logits; verify: of every token, and the conv inputs logged
+static int eval_block(ink2 *m, const int32_t *tok, int T, int verify) {
     struct ink2_gpu *ig = m->gpu; gpu *g = &ig->g;
     uint32_t E = m->E;
     float *A = g->act.contents;
     size_t erb = row_bytes(m->tok_embd.type, E);
     for (int t = 0; t < T; t++) dequant_row(m->tok_embd.type, (const uint8_t *)m->tok_embd.d + (size_t)tok[t] * erb, A + ig->cur + t * E, E);
-    pass b = { .m = m, .ig = ig, .g = g, .T = T, .pos0 = m->n_past };
+    pass b = { .m = m, .ig = ig, .g = g, .A = g->act, .T = T, .pos0 = m->n_past, .verify = verify };
     b.cb = [g->cq commandBuffer]; b.e = [b.cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
     rmsn(&b, ig->cur, E, ig->cur, E, ig->tok_norm, m->eps, T);
     uint32_t blocks[INK_MAXB], bank[INK_MAXB];
-    int nb = 0, nstore = 0, nbank = 0, S0 = m->loop_start, S1 = m->loop_end;
-    for (int il = 0; il < S0; il++) layer_enc(&b, il, il, il, blocks, &nb, &nstore, 0);
+    int nb = 0, nstore = 0, nbank = 0, S0 = m->loop_start, S1 = m->loop_end, visit = 0;
+#define TAP() do { for (int k = 0; ig->dsd && k < 3; k++) if (m->tap_ids[k] == visit) copy(&b, ig->taps + k * INK_T * E, ig->cur); visit++; } while (0)
+    for (int il = 0; il < S0; il++) { TAP(); layer_enc(&b, il, il, il, blocks, &nb, &nstore, 0); }
     int n_pre = nb;
     copy(&b, ig->prelude, ig->cur);
     for (int pass_i = 0; pass_i < m->n_pass; pass_i++) {
@@ -284,17 +323,22 @@ static int eval_block(ink2 *m, const int32_t *tok, int T) {
         for (int ip = S0; ip < S1; ip++) {
             int slot = pass_i == 0 ? ip : m->n_phys + (pass_i - 1) * (S1 - S0) + (ip - S0);
             if (pass_i > 0) mix(&b, bank, nbank, ig->bank_out, ig->so[ip].msg_q, 4, 4, ig->msgs, T);
+            TAP();
             layer_enc(&b, ip, ip, slot, blocks, &nb, &nstore, pass_i > 0);
         }
     }
-    for (int il = S1; il < m->n_phys; il++) layer_enc(&b, il, il, il, blocks, &nb, &nstore, 0);
+    for (int il = S1; il < m->n_phys; il++) { TAP(); layer_enc(&b, il, il, il, blocks, &nb, &nstore, 0); }
+#undef TAP
     stage(&b, 0, "pre");
-    uint32_t last = (T - 1) * E, lb[INK_MAXB];   // the head: only the block's last token
-    for (int i = 0; i < nb; i++) lb[i] = blocks[i] + last;
-    mix(&b, lb, nb, ig->cur + last, ig->out_q, 1, 1, ig->o, 1);
-    rmsn(&b, ig->o, E, ig->o, E, ig->out_norm, m->eps, 1);
-    matmul(&b, &m->output, ig->o, ig->logits, 1, 0, 0);
+    // the head: only the block's last token, unless the drafter needs every final output or verify every logit row
+    int all = ig->dsd || verify, n_o = all ? T : 1;
+    uint32_t r0 = all ? 0 : (T - 1) * E, lb[INK_MAXB];
+    for (int i = 0; i < nb; i++) lb[i] = blocks[i] + r0;
+    mix(&b, lb, nb, ig->cur + r0, ig->out_q, 1, 1, ig->o, n_o);
+    rmsn(&b, ig->o, E, ig->o, E, ig->out_norm, m->eps, n_o);
+    matmul(&b, &m->output, verify ? ig->o : ig->o + (n_o - 1) * E, ig->logits, verify ? T : 1, 0, 0);
     stage(&b, 10, "head");
+    if (ig->dsd) ds_ctx(&b);
     [b.e endEncoding]; [b.cb commit]; [b.cb waitUntilCompleted];
     if (b.cb.status == MTLCommandBufferStatusError) {
         fprintf(stderr, "inkling2 GPU: %s\n", b.cb.error.localizedDescription.UTF8String);
@@ -310,7 +354,7 @@ float *ink2_eval_gpu(ink2 *m, const int32_t *tok, int n) {
     struct ink2_gpu *ig = m->gpu;
     if (m->n_past == 0) memset(ig->cst.contents, 0, ig->cst.length);   // a new sequence: empty conv histories
     for (int i = 0; i < n; i += INK_T)
-        if (eval_block(m, tok + i, n - i < INK_T ? n - i : INK_T)) return NULL;
+        if (eval_block(m, tok + i, n - i < INK_T ? n - i : INK_T, 0)) return NULL;
     const float *lg = (const float *)ig->g.act.contents + ig->logits;
     for (int i = 0; i < m->n_vocab; i++) m->logits[i] = m->softcap > 0 ? m->softcap * tanhf(lg[i] / m->softcap) : lg[i];
     return m->logits;
@@ -365,8 +409,9 @@ static void alloc_scratch(struct ink2_gpu *ig, ink2 *m) {
     ig->att = region(&top, Tm * QD); ig->a = region(&top, Tm * E); ig->F = region(&top, Tm * E);
     ig->lg = region(&top, Tm * m->n_expert); ig->w = region(&top, Tm * K);
     ig->gu = region(&top, Tm * K * 2 * m->n_ff); ig->h = region(&top, Tm * K * m->n_ff); ig->eo = region(&top, Tm * K * E);
-    ig->y = region(&top, Tm * E); ig->o = region(&top, E); ig->logits = region(&top, m->n_vocab_pad);
-    ig->part = region(&top, (size_t)m->n_head * IDS_MAX * (m->D + 2));
+    ig->y = region(&top, Tm * E); ig->o = region(&top, Tm * E); ig->logits = region(&top, (size_t)DS_BLK * m->n_vocab_pad);
+    ig->taps = region(&top, 3 * Tm * E);
+    ig->part = region(&top, (size_t)DS_BLK * m->n_head * IDS_MAX * (m->D + 2));
     for (int i = 0; i < INK_MAXB; i++) ig->blk[i] = region(&top, Tm * E);
     g->act = [g->dev newBufferWithLength:top * 4 options:MTLResourceStorageModeShared];
     size_t ti = 0, NE = m->n_expert;
@@ -386,6 +431,8 @@ static void alloc_state(struct ink2_gpu *ig, ink2 *m) {
     size_t KD = (size_t)m->n_kv * m->D;
     ig->cst_slot = (m->conv_k - 1) * (2 * KD + 2 * m->E);
     ig->cst = [g->dev newBufferWithLength:sizeof(float) * ig->cst_slot * m->n_slot options:MTLResourceStorageModeShared];
+    ig->log_slot = (m->conv_k - 1 + DS_BLK) * (2 * KD + 2 * m->E);
+    ig->clog = [g->dev newBufferWithLength:sizeof(float) * ig->log_slot * m->n_slot options:MTLResourceStorageModeShared];
     for (int s = 0; s < m->n_slot; s++) {
         int il = s < m->n_phys ? s : m->loop_start + (s - m->n_phys) % (m->loop_end - m->loop_start);
         ig->cells[s] = m->L[il].swa && m->n_swa + INK_T < m->n_ctx ? m->n_swa + INK_T : m->n_ctx;
@@ -489,4 +536,160 @@ ink2_snap *ink2_snap_read(ink2 *m, FILE *f) {
     if (!s || !(s->d = malloc(len)) || fread(s->d, 1, len, f) != len) { if (s) free(s->d); free(s); return NULL; }
     s->n = h[1]; s->kv = h[2]; s->len = len;
     return s;
+}
+
+// ---------------------------------------------------------------- speculative decoding (DSpark drafter)
+float *ink2_verify_gpu(ink2 *m, const int32_t *tok, int n) {
+    if (!m->gpu || n <= 0 || n > DS_BLK || m->n_past + n > m->n_ctx) return NULL;
+    for (int i = 0; i < n; i++) if (tok[i] < 0 || tok[i] >= m->n_vocab) return NULL;
+    struct ink2_gpu *ig = m->gpu;
+    if (m->n_past == 0) memset(ig->cst.contents, 0, ig->cst.length);
+    ig->v_pos = m->n_past; ig->v_n = n;
+    if (eval_block(m, tok, n, 1)) return NULL;
+    return (float *)ig->g.act.contents + ig->logits;
+}
+// conv histories after the first keep tokens of the verify: rows keep .. keep + K - 2 of each logged stream. The K/V
+// rows past them are rewritten before any later token reads them (the SWA ring has INK_T spare cells).
+void ink2_gpu_keep(ink2 *m, int n_past) {
+    struct ink2_gpu *ig = m->gpu;
+    int keep = n_past - ig->v_pos, K = m->conv_k;
+    if (keep < 0 || keep > ig->v_n) return;
+    m->n_past = n_past;
+    if (keep == ig->v_n) return;
+    uint32_t KD = m->n_kv * m->D, X[4] = { 0, KD, 2 * KD, 2 * KD + m->E }, C[4] = { KD, KD, m->E, m->E };
+    float *st = ig->cst.contents, *lg = ig->clog.contents;
+    for (int s = 0; s < m->n_slot; s++)
+        for (int j = 0; j < 4; j++)
+            memcpy(st + s * ig->cst_slot + (K - 1) * X[j], lg + s * ig->log_slot + (K - 1 + DS_BLK) * X[j] + (size_t)keep * C[j],
+                   sizeof(float) * (K - 1) * C[j]);
+}
+
+int ink2_dspark_gpu_init(struct ink2_dspark *d) {
+    ink2 *m = d->m; struct ink2_gpu *ig = m->gpu; gpu *g = &ig->g;
+    if (d->D != 128 || d->H / d->KV * DS_BLK != 24) { fprintf(stderr, "dspark GPU: unsupported sizes\n"); return -1; }
+    size_t page = getpagesize(), len = (d->map_n + page - 1) & ~(page - 1);
+    wchunk *c = &g->ch[g->nch++];
+    c->base = d->map; c->len = len;
+    c->buf = [g->dev newBufferWithBytesNoCopy:(void *)d->map length:len options:MTLResourceStorageModeShared deallocator:nil];
+    if (!c->buf) { fprintf(stderr, "dspark GPU: no-copy buffer failed\n"); return -1; }
+    size_t E = d->E, top = 0, R = DS_BLK, QD = (size_t)d->H * d->D, KD = (size_t)d->KV * d->D, Tm = INK_T;
+    // small weights
+    float **v[] = { &d->qn[0], &d->qn[1], &d->qn[2], &d->kn[0], &d->kn[1], &d->kn[2], &d->kcn[0], &d->kcn[1], &d->kcn[2],
+                    &d->in_norm[0], &d->in_norm[1], &d->in_norm[2], &d->post_norm[0], &d->post_norm[1], &d->post_norm[2],
+                    &d->dflare[0], &d->dflare[1], &d->dflare[2], &d->norm, &d->mk_norm, &d->ho_b, &d->rnn_b };
+    uint32_t *o[] = { &ig->ds.qn[0], &ig->ds.qn[1], &ig->ds.qn[2], &ig->ds.kn[0], &ig->ds.kn[1], &ig->ds.kn[2],
+                      &ig->ds.kcn[0], &ig->ds.kcn[1], &ig->ds.kcn[2], &ig->ds.in_norm[0], &ig->ds.in_norm[1], &ig->ds.in_norm[2],
+                      &ig->ds.post_norm[0], &ig->ds.post_norm[1], &ig->ds.post_norm[2], &ig->ds.dflare[0], &ig->ds.dflare[1],
+                      &ig->ds.dflare[2], &ig->ds.norm, &ig->ds.mk_norm, &ig->ds.ho_b, &ig->ds.rnn_b };
+    size_t n[] = { 128, 128, 128, 128, 128, 128, 128, 128, 128, E, E, E, E, E, E, E, E, E, E, E, E, 3 * DS_RANK };
+    for (int i = 0; i < 22; i++) *o[i] = region(&top, n[i]);
+    ig->ds.S = [g->dev newBufferWithLength:top * 4 options:MTLResourceStorageModeShared];
+    for (int i = 0; i < 22; i++) memcpy((float *)ig->ds.S.contents + *o[i], *v[i], n[i] * 4);
+    // scratch
+    top = 0;
+    ig->ds.cx = region(&top, 3 * Tm * E); ig->ds.ck = region(&top, 3 * Tm * KD); ig->ds.cv = region(&top, 3 * Tm * KD);
+    ig->ds.fr = region(&top, Tm * E);
+    ig->ds.X = region(&top, R * E); ig->ds.xn = region(&top, R * E); ig->ds.q = region(&top, R * QD);
+    ig->ds.k = region(&top, R * KD); ig->ds.v = region(&top, R * KD); ig->ds.att = region(&top, R * QD);
+    ig->ds.a = region(&top, R * E); ig->ds.g = region(&top, R * d->FF); ig->ds.u = region(&top, R * d->FF);
+    ig->ds.hx = region(&top, R * E); ig->ds.st = region(&top, DS_RANK); ig->ds.joint = region(&top, 2 * DS_RANK + 2 * E);
+    ig->ds.c = region(&top, 3 * DS_RANK); ig->ds.mk = region(&top, DS_RANK); ig->ds.hb = region(&top, E); ig->ds.z = region(&top, E);
+    ig->ds.logits = region(&top, m->n_vocab_pad); ig->ds.part = region(&top, KD / d->D * DS_SPLITS * 24 * (d->D + 4));
+    ig->ds.A = [g->dev newBufferWithLength:top * 4 options:MTLResourceStorageModeShared];
+    ig->ds.I = [g->dev newBufferWithLength:4 * (DS_BLK + 1) options:MTLResourceStorageModeShared];
+    // context K/V: layers 0 and 2 a ring over their window (and a block of spare cells), layer 1 every position
+    size_t kvn = 0;
+    for (int l = 0; l < 3; l++) {
+        ig->ds.cells[l] = l != 1 && DS_WIN + INK_T < m->n_ctx ? DS_WIN + INK_T : m->n_ctx;
+        ig->ds.kc[l] = (uint32_t)kvn; kvn += ig->ds.cells[l] * KD;
+        ig->ds.vc[l] = (uint32_t)kvn; kvn += ig->ds.cells[l] * KD;
+    }
+    ig->ds.KV = [g->dev newBufferWithLength:kvn * 2 options:MTLResourceStorageModePrivate];
+    if (!ig->ds.S || !ig->ds.A || !ig->ds.I || !ig->ds.KV) { fprintf(stderr, "dspark GPU: allocation failed\n"); return -1; }
+    ig->dsd = d;
+    return 0;
+}
+
+// y rows = norm(x rows) * S[g_off] on the drafter's buffers
+static void ds_rms(pass *b, uint32_t x, uint32_t y, uint32_t g_off, int T) {
+    IRMS p = { .n = b->m->E, .x_off = x, .xs = b->m->E, .y_off = y, .ys = b->m->E, .g_off = g_off, .eps = 1e-6f };
+    bind(b, 0, b->ig->ds.A); bind(b, 1, b->ig->ds.S); ARGS(b, 2, p);
+    run(b, b->g->ink_rms, T, 256);
+}
+static void ds_add(pass *b, uint32_t x, uint32_t a, int T) {
+    IRES p = { .T = T, .E = b->m->E, .cur_off = x, .a_off = a };
+    bind(b, 0, b->ig->ds.A); ARGS(b, 1, p);
+    run(b, b->g->ink_resid, T, 256);
+}
+
+int ink2_dspark_gpu_draft(struct ink2_dspark *d, int32_t anchor, int pos, int n, int32_t *out) {
+    ink2 *m = d->m; struct ink2_gpu *ig = m->gpu; gpu *g = &ig->g;
+    int E = d->E, H = d->H, KV = d->KV, D = d->D, R = DS_BLK;
+    float *A = ig->ds.A.contents;
+    int32_t *I = ig->ds.I.contents;
+    // the block: norm(embed(anchor)) * token_embd_norm, then the mask; a zero Markov state
+    dequant_row(m->tok_embd.type, (const uint8_t *)m->tok_embd.d + (size_t)anchor * row_bytes(m->tok_embd.type, E), A + ig->ds.X, E);
+    double ss = 0;
+    for (int i = 0; i < E; i++) ss += (double)A[ig->ds.X + i] * A[ig->ds.X + i];
+    float k = 1.0f / sqrtf((float)(ss / E) + 1e-6f);
+    for (int i = 0; i < E; i++) A[ig->ds.X + i] *= k * d->tok_norm[i];
+    for (int r = 1; r < R; r++) memcpy(A + ig->ds.X + r * E, d->mask, sizeof(float) * E);
+    memset(A + ig->ds.st, 0, sizeof(float) * DS_RANK);
+    I[0] = anchor;
+    pass b = { .m = m, .ig = ig, .g = g, .A = ig->ds.A, .T = R, .pos0 = pos };
+    b.cb = [g->cq commandBuffer]; b.e = [b.cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    for (int l = 0; l < 3; l++) {
+        ds_rms(&b, ig->ds.X, ig->ds.xn, ig->ds.in_norm[l], R);
+        matmul(&b, &d->q[l], ig->ds.xn, ig->ds.q, R, 0, 0);
+        matmul(&b, &d->k[l], ig->ds.xn, ig->ds.k, R, 0, 0);
+        matmul(&b, &d->v[l], ig->ds.xn, ig->ds.v, R, 0, 0);
+        DSQK qp = { .H = H, .KV = KV, .D = D, .pos0 = pos, .q_off = ig->ds.q, .k_off = ig->ds.k, .qn_off = ig->ds.qn[l], .kn_off = ig->ds.kn[l] };
+        bind(&b, 0, ig->ds.A); bind(&b, 1, ig->ds.S); ARGS(&b, 2, qp);
+        run3(&b, g->ds_qk, H + KV, R, 1, D);
+        uint32_t lo = l != 1 && pos > DS_WIN ? pos - DS_WIN : 0, nk = pos - lo + R, ns = (nk + 63) / 64;
+        if (ns > DS_SPLITS) ns = DS_SPLITS;
+        DSATT ap = { .H = H, .KV = KV, .D = D, .R = R, .nc = pos - lo, .lo = lo, .cells = ig->ds.cells[l], .kc_off = ig->ds.kc[l],
+                     .vc_off = ig->ds.vc[l], .q_off = ig->ds.q, .k_off = ig->ds.k, .v_off = ig->ds.v, .part_off = ig->ds.part,
+                     .chunk = (nk + ns - 1) / ns, .att_off = ig->ds.att };
+        ap.nsplit = (nk + ap.chunk - 1) / ap.chunk;
+        bind(&b, 0, ig->ds.A); bind(&b, 1, ig->ds.KV); ARGS(&b, 2, ap);
+        run3(&b, g->ds_attn, KV, ap.nsplit, 1, 32);
+        bind(&b, 0, ig->ds.A); ARGS(&b, 1, ap);
+        run3(&b, g->ds_comb, H, R, 1, D);
+        matmul(&b, &d->o[l], ig->ds.att, ig->ds.a, R, 0, 0);
+        ds_add(&b, ig->ds.X, ig->ds.a, R);
+        ds_rms(&b, ig->ds.X, ig->ds.xn, ig->ds.post_norm[l], R);
+        matmul(&b, &d->gate[l], ig->ds.xn, ig->ds.g, R, 0, 0);
+        matmul(&b, &d->up[l], ig->ds.xn, ig->ds.u, R, 0, 0);
+        IRES sp = { .T = R, .E = d->FF, .cur_off = ig->ds.g, .a_off = ig->ds.u };
+        bind(&b, 0, ig->ds.A); ARGS(&b, 1, sp);
+        grid(&b, g->ds_silu, (NSUInteger)R * d->FF);
+        matmul(&b, &d->down[l], ig->ds.g, ig->ds.a, R, 0, 0);
+        ds_add(&b, ig->ds.X, ig->ds.a, R);
+    }
+    ds_rms(&b, ig->ds.X, ig->ds.hx, ig->ds.norm, R);
+    // the Markov head, row by row: each step's argmax is the next step's previous token
+    wchunk *wc = chunk_of(g, &d->w1);
+    for (int r = 1; r <= n; r++) {
+        DSMK kp = { .E = E, .R = DS_RANK, .r = r, .st_off = ig->ds.st, .joint_off = ig->ds.joint, .hx_off = ig->ds.hx,
+                    .fr_off = ig->ds.fr + ((pos - 1) % INK_T) * E, .c_off = ig->ds.c, .b_off = ig->ds.rnn_b, .mk_off = ig->ds.mk,
+                    .z_off = ig->ds.z, .hb_off = ig->ds.hb, .hob_off = ig->ds.ho_b,
+                    .w1_off = (uint64_t)((const uint8_t *)d->w1.d - wc->base) / 2 };
+        bind(&b, 0, ig->ds.A); bind(&b, 1, ig->ds.I); bind(&b, 2, wc->buf); ARGS(&b, 3, kp);
+        run(&b, g->ds_joint, 1, 256);
+        matmul(&b, &d->rnn, ig->ds.joint, ig->ds.c, 1, 0, 0);
+        bind(&b, 0, ig->ds.A); bind(&b, 1, ig->ds.S); ARGS(&b, 2, kp);
+        run(&b, g->ds_gru, 1, 256);
+        matmul(&b, &d->ho, ig->ds.mk, ig->ds.hb, 1, 0, 0);
+        bind(&b, 0, ig->ds.A); bind(&b, 1, ig->ds.S); ARGS(&b, 2, kp);
+        grid(&b, g->ds_z, E);
+        matmul(&b, &m->output, ig->ds.z, ig->ds.logits, 1, 0, 0);
+        AMX xp = { .x_off = ig->ds.logits, .n = m->n_vocab, .out_off = r };
+        bind(&b, 0, ig->ds.A); bind(&b, 1, ig->ds.I); ARGS(&b, 2, xp);
+        run(&b, g->argmax_row, 1, 1024);
+    }
+    [b.e endEncoding]; [b.cb commit]; [b.cb waitUntilCompleted];
+    if (b.cb.status == MTLCommandBufferStatusError) { fprintf(stderr, "dspark GPU: %s\n", b.cb.error.localizedDescription.UTF8String); return 0; }
+    memcpy(out, I + 1, sizeof(int32_t) * n);
+    return n;
 }

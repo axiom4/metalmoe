@@ -18,7 +18,7 @@ typedef struct {
     int T, pos0;   // tokens in the block, position of the first
     int indep;     // set by concurrent(): the next dispatch skips its barrier
     int fuse_lo;   // set by hc_mix: the next matvec is the hc down projection with hc_lo fused
-    int ckpt;      // > 0: recurrent kernels also save their state after token ckpt - 1 (MTP verify rollback)
+    int ckpt;      // recurrent kernels also save their state after each token t < ckpt, slot t (verify rollback)
 } pass;
 
 // The encoder is concurrent: every dispatch waits for all earlier ones (a barrier) unless concurrent() precedes it.
@@ -114,7 +114,7 @@ static void matmul(pass *b, const W *w, uint32_t x, uint32_t y, int T, uint32_t 
                  .lanes = mv_lanes(n_in), .n_tok = T, .x_div = 1 };
         if (b->fuse_lo) { p.lo_lr = b->m->hc_lr; p.lo_h = b->m->hc; p.inj_off = g->inj; b->fuse_lo = 0; }
         ARGS(b, 3, p);
-        run3(b, g->mv[wt], (no + 256 / p.lanes - 1) / (256 / p.lanes), 1, 1, 256);
+        run3(b, T <= 4 ? g->mv[wt] : g->mv8[wt], (no + 256 / p.lanes - 1) / (256 / p.lanes), 1, 1, 256);
         return;
     }
     MM p = { .n_in = n_in, .n_out = no, .w_off = off, .row_bytes = row_bytes(w->type, n_in), .x_off = x, .x_stride = xs,
@@ -660,15 +660,16 @@ static void argmax_gpu(pass *b, uint32_t x_off, uint32_t out_off, int pos) {
     run(b, b->g->argmax_row, 1, 1024);
 }
 
-// the recurrent states back to the checkpoint the last verify block saved after its first token
-static void restore_ckpt(metalmoe *m, id<MTLCommandBuffer> cb) {
+// the recurrent states back to the checkpoint the last verify block saved after its token t
+static void restore_ckpt(metalmoe *m, id<MTLCommandBuffer> cb, int t) {
     gpu *g = m->gpu;
     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
     for (int il = 0; il < m->n_layer; il++) if (m->L[il].recurrent) {
-        [bl copyFromBuffer:g->ck_conv[il] sourceOffset:0 toBuffer:g->conv_state[il] destinationOffset:0 size:g->conv_state[il].length];
-        [bl copyFromBuffer:g->ck_ssm[il] sourceOffset:0 toBuffer:g->ssm_state[il] destinationOffset:0 size:g->ssm_state[il].length];
+        size_t nc = g->conv_state[il].length, ns = g->ssm_state[il].length;
+        [bl copyFromBuffer:g->ck_conv[il] sourceOffset:t * nc toBuffer:g->conv_state[il] destinationOffset:0 size:nc];
+        [bl copyFromBuffer:g->ck_ssm[il] sourceOffset:t * ns toBuffer:g->ssm_state[il] destinationOffset:0 size:ns];
     }
-    [bl copyFromBuffer:g->ck_hist sourceOffset:0 toBuffer:g->hist destinationOffset:0 size:g->hist.length];
+    [bl copyFromBuffer:g->ck_hist sourceOffset:t * g->hist.length toBuffer:g->hist destinationOffset:0 size:g->hist.length];
     [bl endEncoding];
 }
 
@@ -688,8 +689,9 @@ static int ngram_draft(metalmoe *m, int32_t tok, int32_t *d, int kmax) {
 
 // N-gram step: verify [tok, d[0..k)] in one block (k < MV_MAX_T: the matvec path), the target's pick on every row,
 // the MTP entries of rows 0..k-1 with the drafts. Keeps the drafts up to the first pick that differs, then that pick:
-// the same samples as plain decoding, as in spec_once. A partial acceptance rolls back to the checkpoint after tok and
-// replays the kept drafts. The MTP entry of the last kept row stays pending (spec_once or the next eval runs it).
+// the same samples as plain decoding, as in spec_once. The block checkpoints the recurrent state after each row but
+// the last; a partial acceptance restores the one after the last kept row. The MTP entry of that row stays pending
+// (spec_once or the next eval runs it, from its residual rows, still in res).
 static int ngram_once(metalmoe *m, int32_t tok, const int32_t *d, int k, int32_t *out) {
     gpu *g = m->gpu; int V = m->n_vocab, T = k + 1;
     uint32_t so = g->i_tok + T_MAX;
@@ -700,7 +702,7 @@ static int ngram_once(metalmoe *m, int32_t tok, const int32_t *d, int k, int32_t
     if (pend) ((int32_t *)g->I.contents)[g->i_tok + 2 * T_MAX] = tok;
     g->mtp_pending = 0;
     gather_block(m, blk, T, 0);
-    pass b = { .m = m, .g = g, .T = T, .pos0 = m->n_past, .ckpt = 1 };
+    pass b = { .m = m, .g = g, .T = T, .pos0 = m->n_past, .ckpt = T - 1 };
     b.cb = encode_block_open(m, &b, 0, T, pend);
     for (int i = 0; i < T; i++) { if (i) concurrent(&b); argmax_gpu(&b, g->logits + i * V, so + MV_MAX_T + i, b.pos0 + i + 1); }
     encode_mtp(&b, g->res, k, b.pos0, so);
@@ -710,14 +712,12 @@ static int ngram_once(metalmoe *m, int32_t tok, const int32_t *d, int k, int32_t
     int a = 0;
     while (a < k && sp[MV_MAX_T + a] == d[a]) out[a] = d[a], a++;
     out[a] = sp[MV_MAX_T + a];
-    if (a < k) {   // back to the state after tok, then the kept drafts again
-        m->n_past = b.pos0 + 1; g->last_T = 1;
+    if (a < k) {   // back to the state after the last kept row
+        m->n_past = b.pos0 + a + 1; g->last_T = a + 1;
         b.cb = [g->cq commandBuffer];
-        restore_ckpt(m, b.cb);
+        restore_ckpt(m, b.cb, a);
         [b.cb commit];
-        id<MTLCommandBuffer> rb = nil;
-        if (a) gather_block(m, d, a, 0), rb = encode_block(m, a, 0, 0, 0, 0, 0);
-        if (finish(b.cb) || (rb && finish(rb))) return -1;
+        if (finish(b.cb)) return -1;
     }
     g->mtp_pending = 1;
     return a + 1;
@@ -761,7 +761,7 @@ static int spec_once(metalmoe *m, int32_t tok, int32_t *out) {
         out[0] = sp[0] = sp[2]; n = 1;
         m->n_past--;
         b.cb = [g->cq commandBuffer];
-        restore_ckpt(m, b.cb);
+        restore_ckpt(m, b.cb, 0);
         b.e = new_encoder(b.cb); b.ckpt = 0;
         encode_mtp(&b, g->res, 1, b.pos0, so);
         argmax_gpu(&b, g->mtp_logits, so + 3, b.pos0 + 2);

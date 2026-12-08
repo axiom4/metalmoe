@@ -3,8 +3,9 @@
 // y[slot][row] = W_e[row] . x[slot], W_e = W + ids[slot]*e_stride when e_stride != 0 (MoE decode)
 // Each thread takes 32-element chunks lanes apart; short rows (lanes < 32) share a simdgroup, so every lane loads
 // (one row per simdgroup left 3/4 of the lanes idle at n_in = 256). Dense weights: the n_tok tokens of a block reuse
-// each chunk from cache instead of streaming W once per token.
-#define MV_KERNEL(NAME, CHUNK, ROWBYTES)                                                              \
+// each chunk from cache instead of streaming W once per token. NT accumulators: mv_* up to 4 tokens, mv8_* up to
+// MV_MAX_T (8 registers cost T 1-4 about 10%).
+#define MV_KERNEL(NAME, CHUNK, ROWBYTES, NT)                                                          \
 kernel void NAME(device const uchar *W [[buffer(0)]], device float *A [[buffer(1)]],                  \
                  device const int *ids [[buffer(2)]], constant MV &p [[buffer(3)]],                    \
                  uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) { \
@@ -14,7 +15,7 @@ kernel void NAME(device const uchar *W [[buffer(0)]], device float *A [[buffer(1
     if (p.shadow == 2) ws = ex;                                                                        \
     device const uchar *w = W + p.w_off + (ulong)ws * p.e_stride + (ulong)row * (ROWBYTES);            \
     device const float *x = A + p.x_off + (slot / p.x_div) * p.x_stride;                               \
-    float a[MV_MAX_T] = {};                                                                            \
+    float a[NT] = {};                                                                                  \
     if (row < p.n_out)                                                                                 \
         for (uint c = j; c < p.n_in / 32; c += L) {                                                    \
             float4 wc[8]; CHUNK(w, c, wc);                                                             \
@@ -33,15 +34,24 @@ kernel void NAME(device const uchar *W [[buffer(0)]], device float *A [[buffer(1
         A[p.y_off + ys * p.y_stride + row] = v;                                                        \
     }                                                                                                  \
 }
-MV_KERNEL(mv_q8_0, chunk_q8_0, (p.n_in / 32) * 34)
-MV_KERNEL(mv_q4_K, chunk_q4_K, (p.n_in / 256) * 144)
-MV_KERNEL(mv_q2_K, chunk_q2_K, (p.n_in / 256) * 84)
-MV_KERNEL(mv_q3_K, chunk_q3_K, (p.n_in / 256) * 110)
-MV_KERNEL(mv_q5_K, chunk_q5_K, (p.n_in / 256) * 176)
-MV_KERNEL(mv_q6_K, chunk_q6_K, (p.n_in / 256) * 210)
-MV_KERNEL(mv_bf16, chunk_bf16, p.n_in * 2)
-MV_KERNEL(mv_f32,  chunk_f32,  p.n_in * 4)
-MV_KERNEL(mv_nvfp4, chunk_nvfp4, (p.n_in / 64) * 36)
+MV_KERNEL(mv_q8_0, chunk_q8_0, (p.n_in / 32) * 34, 4)
+MV_KERNEL(mv8_q8_0, chunk_q8_0, (p.n_in / 32) * 34, MV_MAX_T)
+MV_KERNEL(mv_q4_K, chunk_q4_K, (p.n_in / 256) * 144, 4)
+MV_KERNEL(mv8_q4_K, chunk_q4_K, (p.n_in / 256) * 144, MV_MAX_T)
+MV_KERNEL(mv_q2_K, chunk_q2_K, (p.n_in / 256) * 84, 4)
+MV_KERNEL(mv8_q2_K, chunk_q2_K, (p.n_in / 256) * 84, MV_MAX_T)
+MV_KERNEL(mv_q3_K, chunk_q3_K, (p.n_in / 256) * 110, 4)
+MV_KERNEL(mv8_q3_K, chunk_q3_K, (p.n_in / 256) * 110, MV_MAX_T)
+MV_KERNEL(mv_q5_K, chunk_q5_K, (p.n_in / 256) * 176, 4)
+MV_KERNEL(mv8_q5_K, chunk_q5_K, (p.n_in / 256) * 176, MV_MAX_T)
+MV_KERNEL(mv_q6_K, chunk_q6_K, (p.n_in / 256) * 210, 4)
+MV_KERNEL(mv8_q6_K, chunk_q6_K, (p.n_in / 256) * 210, MV_MAX_T)
+MV_KERNEL(mv_bf16, chunk_bf16, p.n_in * 2, 4)
+MV_KERNEL(mv8_bf16, chunk_bf16, p.n_in * 2, MV_MAX_T)
+MV_KERNEL(mv_f32, chunk_f32, p.n_in * 4, 4)
+MV_KERNEL(mv8_f32, chunk_f32, p.n_in * 4, MV_MAX_T)
+MV_KERNEL(mv_nvfp4, chunk_nvfp4, (p.n_in / 64) * 36, 4)
+MV_KERNEL(mv8_nvfp4, chunk_nvfp4, (p.n_in / 64) * 36, MV_MAX_T)
 
 // ---------------------------------------------------------------- matmul (T large): 64 rows x 32 columns per threadgroup
 // Columns are tokens, or (MoE) the entries of expert e's list: entry v -> x row v / x_div, y row v.

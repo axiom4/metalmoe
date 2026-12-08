@@ -53,12 +53,16 @@ kernel void ink_ctrl(device float *A [[buffer(0)]], constant ICTL &p [[buffer(1)
 // causal short conv with residual, in place over x [T][C]; thread c runs the block's tokens in order.
 // History st [(K-1)][C], oldest first, holds raw inputs; dyn [T][heads][K] (lag 0 = this token).
 kernel void ink_conv(device float *A [[buffer(0)]], device const float *S [[buffer(1)]], device float *st [[buffer(2)]],
-                     constant ICONV &p [[buffer(3)]], uint c [[thread_position_in_grid]]) {
+                     constant ICONV &p [[buffer(3)]], device float *lg [[buffer(4)]], uint c [[thread_position_in_grid]]) {
     if (c >= p.C) return;
     uint K = p.K, h = c / (p.C / p.heads);
-    bool dyn = p.dyn_off != ~0u;
+    bool dyn = p.dyn_off != ~0u, log = p.log_off != ~0u;
     float hist[8], w[8];
     for (uint k = 0; k + 1 < K; k++) hist[k] = st[p.st_off + k * p.C + c];
+    if (log) {
+        for (uint k = 0; k + 1 < K; k++) lg[p.log_off + k * p.C + c] = hist[k];
+        for (uint t = 0; t < p.T; t++) lg[p.log_off + (K - 1 + t) * p.C + c] = A[p.x_off + t * p.C + c];
+    }
     for (uint k = 0; k < K; k++) w[k] = S[p.w_off + c * K + k];
     float sc = rsqrt(float((dyn ? 2 : 1) * K + 1));
     for (uint t = 0; t < p.T; t++) {
@@ -170,21 +174,30 @@ kernel void ink_attn(device float *A [[buffer(0)]], device const float *S [[buff
 // time, 8 lanes each (lane li holds dims 4 li + 32 i, i < 4, and relative dims 2 li, 2 li + 1), so a logit is a 3-step
 // reduction; the 4 x simdgroups partials merge into one (m, l, o[D]) per (head, split) at part_off. ink_attn_comb
 // merges the splits with the sink (m = sink, l = 1) and applies the gate. D == 128, R <= 16.
+// Small blocks (speculative verify): grid z = token t, the splits decode would make at its position (bit-identical
+// results), its own partials; nsplit is the last token's count, a split past a token's keys is empty.
 #define IDG 3
 kernel void ink_attn_dec(device float *A [[buffer(0)]], device const float *S [[buffer(1)]], device const char *kc [[buffer(2)]],
                          device const char *vc [[buffer(3)]], constant IATT &p [[buffer(4)]],
-                         uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                         uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                          uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
                          uint ns [[simdgroups_per_threadgroup]]) {
     threadgroup float sm[32], sl[32], so[32][128];
-    uint g = tg.x, G = p.H / p.KV, pos = p.pos0, kq = lane / 8, li = lane % 8, nr = ns * 4, row = sg * 4 + kq;
-    uint p0 = p.n_swa && pos + 1 > p.n_swa ? pos + 1 - p.n_swa : 0, a = p0 + tg.y * p.chunk, e = min(a + p.chunk, pos + 1);
+    uint g = tg.x, G = p.H / p.KV, t = tg.z, pos = p.pos0 + t, kq = lane / 8, li = lane % 8, nr = ns * 4, row = sg * 4 + kq;
+    uint p0 = p.n_swa && pos + 1 > p.n_swa ? pos + 1 - p.n_swa : 0, range = pos + 1 - p0;
+    uint nst = min((range + IDS_KEYS - 1) / IDS_KEYS, uint(IDS_MAX)), chunk = (range + nst - 1) / nst;
+    uint a = p0 + tg.y * chunk, e = min(a + chunk, pos + 1);
+    device float *part = A + p.part_off + (ulong)t * p.H * p.nsplit * 130;
+    if (a >= e) {   // uniform over the threadgroup
+        for (uint j = 0; j < G && tid < 130; j++) part[((g * G + j) * p.nsplit + tg.y) * 130 + tid] = tid == 0 ? -INFINITY : 0;
+        return;
+    }
     float4 qv[IDG][4], acc[IDG][4];
     float2 rv[IDG];
     float m[IDG], l[IDG], sc = rsqrt(128.0f);
     for (uint j = 0; j < IDG; j++) {
         uint h = g * G + min(j, G - 1);
-        device const float *q = A + p.q_off + h * 128, *r = A + p.r_off + h * p.R;
+        device const float *q = A + p.q_off + (t * p.H + h) * 128, *r = A + p.r_off + (t * p.H + h) * p.R;
         for (uint i = 0; i < 4; i++) { qv[j][i] = float4(q[4 * li + 32 * i], q[4 * li + 32 * i + 1], q[4 * li + 32 * i + 2], q[4 * li + 32 * i + 3]) * sc; acc[j][i] = 0; }
         rv[j] = float2(2 * li < p.R ? r[2 * li] : 0, 2 * li + 1 < p.R ? r[2 * li + 1] : 0);
         m[j] = -INFINITY; l[j] = 0;
@@ -217,22 +230,23 @@ kernel void ink_attn_dec(device float *A [[buffer(0)]], device const float *S [[
             float M = -INFINITY, L = 0, o = 0;
             for (uint s = 0; s < nr; s++) M = max(M, sm[s]);   // the split has a key: row 0 saw it
             for (uint s = 0; s < nr; s++) if (sm[s] > -INFINITY) { float c = exp(sm[s] - M); L += sl[s] * c; o += so[s][tid] * c; }
-            device float *pt = A + p.part_off + ((g * G + j) * p.nsplit + tg.y) * 130;
+            device float *pt = part + ((g * G + j) * p.nsplit + tg.y) * 130;
             pt[2 + tid] = o;
             if (tid == 0) { pt[0] = M; pt[1] = L; }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
+// threadgroup (head, token)
 kernel void ink_attn_comb(device float *A [[buffer(0)]], constant IATT &p [[buffer(1)]],
-                          uint h [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-    uint D = p.D;   // 128
-    device const float *pt = A + p.part_off + h * p.nsplit * (D + 2);
-    float M = A[p.sink_off + h];
+                          uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    uint D = p.D, hr = tg.y * p.H + tg.x;   // 128; head row of the token
+    device const float *pt = A + p.part_off + hr * p.nsplit * (D + 2);
+    float M = A[p.sink_off + hr];
     for (uint s = 0; s < p.nsplit; s++) M = max(M, pt[s * (D + 2)]);
-    float L = exp(A[p.sink_off + h] - M), o = 0;
+    float L = exp(A[p.sink_off + hr] - M), o = 0;
     for (uint s = 0; s < p.nsplit; s++) { float c = exp(pt[s * (D + 2)] - M); L += pt[s * (D + 2) + 1] * c; o += pt[s * (D + 2) + 2 + tid] * c; }
-    A[p.att_off + h * D + tid] = o / L * sigm(A[p.gt_off + h * D + tid]);
+    A[p.att_off + hr * D + tid] = o / L * sigm(A[p.gt_off + hr * D + tid]);
 }
 
 // Flash attention on the tensor units (prefill), after fa_t in attention.kernels. Threadgroup g: kv head g % KV,

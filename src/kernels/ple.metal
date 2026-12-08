@@ -33,7 +33,7 @@ kernel void ple_conv(device float *A [[buffer(0)]], device const float *S [[buff
         for (uint r = 0; r + 1 < p.hist; r++) h[r] = h[r + 1];
         h[p.hist - 1] = x;
         A[p.res_off + t * HD + c] += A[p.gated_off + t * HD + c] + silu(a);
-        if (t + 1 == p.ckpt) for (uint r = 0; r < p.hist; r++) ck[(ulong)r * HD + c] = h[r];
+        if (t < p.ckpt) for (uint r = 0; r < p.hist; r++) ck[(ulong)(t * p.hist + r) * HD + c] = h[r];
     }
     for (uint r = 0; r < p.hist; r++) hist[(ulong)r * HD + c] = h[r];
 }

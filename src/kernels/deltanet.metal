@@ -12,7 +12,7 @@ kernel void ssm_conv(device float *A [[buffer(0)]], device const float *S [[buff
         for (uint k = 0; k + 2 < p.K; k++) h[k] = h[k + 1];
         h[p.K - 2] = x;
         A[p.out_off + t * p.C + c] = silu(a);
-        if (t + 1 == p.ckpt) for (uint k = 0; k + 1 < p.K; k++) ck[k * p.C + c] = h[k];
+        if (t < p.ckpt) for (uint k = 0; k + 1 < p.K; k++) ck[(t * (p.K - 1) + k) * p.C + c] = h[k];
     }
     for (uint k = 0; k + 1 < p.K; k++) st[k * p.C + c] = h[k];
 }
@@ -53,7 +53,7 @@ kernel void delta_rule(device float *A [[buffer(0)]], device const float *S [[bu
         float ss = tg_sum(part == 0 ? o * o : 0, sh, tid, nt);   // also fences qk before the next token overwrites it
         if (part == 0)
             A[p.o_off + t * VD + hv * Dk + j] = o * rsqrt(ss / Dk + p.eps) * nw * sigm(A[p.z_off + t * p.QZ + hv * Dk + j]);
-        if (t + 1 == p.ckpt) for (uint i = 0; i < Dk / 4; i++) ck[(hv * Dk + j) * Dk + c0 + i] = r[i];
+        if (t < p.ckpt) for (uint i = 0; i < Dk / 4; i++) ck[((ulong)(t * p.HV + hv) * Dk + j) * Dk + c0 + i] = r[i];
     }
     for (uint i = 0; i < Dk / 4; i++) row[i] = r[i];
 }

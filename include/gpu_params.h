@@ -9,7 +9,7 @@
 #include <math.h>
 #endif
 
-#define MV_MAX_T 4   // up to this many tokens the matvec kernel beats the tiled matmul
+#define MV_MAX_T 8   // up to this many tokens the matvec kernel beats the tiled matmul (M5 Max, Qwen4: T 5 tiled 93 ms, T 4 matvec 28)
 
 // matvec (T <= MV_MAX_T): y[slot][row] = W_e[row] . x[slot]; W_e = W + ids[slot]*e_stride when e_stride != 0 (MoE decode)
 // lanes: threads per row, a power of two <= 32 (256 / lanes rows per threadgroup).
@@ -44,7 +44,7 @@ typedef struct { uint32_t E, H, LR, n_lo, T, xn_off, lo_off, gate_off, inj_off, 
 typedef struct {
     uint32_t C, K, QZ, T, x_off, out_off, w_off, Dk, HK, HV, ba_off, z_off, o_off, dtb_off, a_off, nw_off; float eps;
     uint32_t w_s, u_s, aq_s, g_s;
-    uint32_t ckpt;   // > 0: also save the recurrent state after token ckpt - 1 (buffer 4), for a rollback (MTP verify)
+    uint32_t ckpt;   // also save the recurrent state after each token t < ckpt, slot t of buffer 4, for a rollback (verify)
 } LIN;
 
 // full attention. D head dim, NH q heads, NKV kv heads; rope on the first n_rot dims.
@@ -75,7 +75,7 @@ static inline uint32_t route_hash(uint32_t layer, uint32_t e) {
 // per-layer embeddings: K conv width, dil dilation, hist history rows; w*_off norm and conv weights in S
 typedef struct {
     uint32_t E, H, K, dil, hist, T, key_off, val_off, res_off, gated_off, nrm_off, wk_off, wq_off, wc_off, wconv_off; float eps;
-    uint32_t ckpt;   // as in LIN: the history after token ckpt - 1 into buffer 4
+    uint32_t ckpt;   // as in LIN: the history after each token t < ckpt, slot t of buffer 4
 } PLE;
 
 // MTP input: embed_q8_0 rows e[t] = token_embd[I[tok_off + t]] (row_bytes per row at w_off of its chunk);
@@ -117,8 +117,11 @@ typedef struct { uint32_t T, E, nb, nq, cur_off, q_off, out_off, out_js; uint32_
 typedef struct { uint32_t n, x_off, xs, y_off, ys, g_off; float eps; } IRMS;
 // x = x - tanh(fg) x + tanh(gain) msg, T rows of E
 typedef struct { uint32_t T, E, x_off, m_off, gain_off, fg_off; } ICTL;
-// causal conv over T tokens, C channels, width K, dyn taps per head (dyn_off ~0u: none); history at st_off in buffer 2
-typedef struct { uint32_t T, C, K, heads, x_off, dyn_off, w_off, st_off; } ICONV;
+// causal conv over T tokens, C channels, width K, dyn taps per head (dyn_off ~0u: none); history at st_off in buffer 2.
+// log_off != ~0u (speculative verify): rows [K-1 + T][C] at log_off in buffer 4, the history then the raw inputs
+typedef struct { uint32_t T, C, K, heads, x_off, dyn_off, w_off, st_off, log_off; } ICONV;
+#define IDS_KEYS 256   // decode attention (ink_attn_dec): keys per split at least
+#define IDS_MAX 64     // and at most this many splits
 // attention: cells: K/V cache rows per slot (a ring when n_swa != 0); ext: rows of the relative-bias table
 typedef struct {
     uint32_t T, pos0, H, KV, D, R, ext, n_swa, cells, q_off, k_off, v_off, r_off, sink_off, gt_off, att_off, qc_off, rc_off, rb_off;
@@ -132,5 +135,21 @@ typedef struct {
     uint32_t T, NE, K, E, FF, lg_off, ids_off, w_off, b_off, gus_off, ds_off, gu_off, h_off, eo_off, y_off;
     float w_scale, beta, lbeta;
 } IMOE;
+
+// DSpark drafter of Inkling 2 (src/kernels/dspark.metal). Buffers: T the target's activations, A the drafter's, S its
+// small f32 weights, KV its context K/V cache in half.
+#define DS_NL 3
+// context of positions pos0 .. pos0 + T - 1: out l < 3 = norm(sum_k mix[l][k] tap_k) * S[g_off[l]] at out_off[l] + t*E;
+// l = 3: the Markov state input, frnn ring row (pos0 + t) % fr_cells
+typedef struct { uint32_t T, E, pos0, tap_off[4], out_off[DS_NL], fr_off, fr_cells, g_off[4]; float mix[16]; } DSMIX;
+// threadgroup (kv head, t, layer): k = norm(k) * S[kn_off], NeoX RoPE at pos0 + t, k and v as half into cell pos % cells
+typedef struct { uint32_t T, D, KV, pos0, k_off[DS_NL], v_off[DS_NL], kn_off[DS_NL], kc_off[DS_NL], vc_off[DS_NL], cells[DS_NL]; } DSKV;
+// threadgroup (head, row) of the block: per-head norm (q heads h < H, then kv heads) and NeoX RoPE at pos0 + row
+typedef struct { uint32_t H, KV, D, pos0, q_off, k_off, qn_off, kn_off; } DSQK;
+// block attention: threadgroup (kv head, split), one simdgroup; the G * R queries of the group over the nc context keys
+// (cells lo .. lo + nc - 1, ring of cells) and the R block keys; partials [kv head][split][G * R][D + 2]
+typedef struct { uint32_t H, KV, D, R, nc, lo, cells, kc_off, vc_off, q_off, k_off, v_off, part_off, nsplit, chunk, att_off; } DSATT;
+// Markov head step r (1-based): ids[r - 1] is the previous token; w1 bf16 rows in buffer 3 from w1_off (elements)
+typedef struct { uint32_t E, R, r, st_off, joint_off, hx_off, fr_off, c_off, b_off, mk_off, z_off, hb_off, hob_off; uint64_t w1_off; } DSMK;
 
 #endif

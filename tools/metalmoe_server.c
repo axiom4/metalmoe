@@ -1,5 +1,5 @@
 // Anthropic Messages API on the Metal engine, for Claude Code: ANTHROPIC_BASE_URL=http://127.0.0.1:PORT.
-// usage: metalmoe_server model-00001.gguf [mtp.gguf] [-p port] [-c n_ctx] [-t temp] [-e off|low|high|xhigh] [-w searxng_url]
+// usage: metalmoe_server model-00001.gguf [mtp.gguf | mtp.safetensors] [-p port] [-c n_ctx] [-t temp] [-e off|low|high|xhigh] [-w searxng_url]
 //                    [-s snapshot_dir] [-k api_key (default $METALMOE_KEY)] [-n workers] [-v mmproj.gguf]
 //        metalmoe_server --selftest   (template rendering and tool-call parsing, no model)
 // POST /v1/messages (stream or not) and /v1/messages/count_tokens. One request at a time: others wait in the listen
@@ -12,9 +12,11 @@
 // conversations left for another one (Claude Code's short side requests do not cost the main one its prefill) and
 // the system prompt with the tools, also on disk with -s (a new session, even after a restart, starts after it).
 // The model is Qwen4 (metalmoe) or Inkling 2 (inkling2_loop), told apart by the GGUF's architecture; Inkling has its
-// own template (render_ink) and output format (advance_ink), no MTP and no images.
+// own template (render_ink) and output format (advance_ink), no images, and for speculative decoding its DSpark
+// drafter (Inkling-2-Mini's mtp.safetensors) in place of the MTP GGUF.
 #include "metalmoe.h"
 #include "inkling2.h"
+#include "ink2_dspark.h"
 #include "vision.h"
 #include "json.h"
 #include <arpa/inet.h>
@@ -745,7 +747,8 @@ static void advance(gen_t *g, out_t *o, int final) {
 
 // ---------- prompt cache ----------
 // ---------- engine: Qwen4 (M) or Inkling 2 (I2) ----------
-static metalmoe *M; static ink2 *I2;
+static metalmoe *M; static ink2 *I2; static ink2_dspark *DS;
+#define SPEC_CAP (INK2_DSPARK_MAX + 1)   // tokens per speculative step at most (Qwen4: METALMOE_SPEC_MAX)
 typedef void snap_t;   // metalmoe_snap or ink2_snap
 static const tokenizer *e_tok(void) { return I2 ? ink2_tok(I2) : metalmoe_tok(M); }
 static int e_n_vocab(void) { return I2 ? ink2_n_vocab(I2) : metalmoe_n_vocab(M); }
@@ -1070,6 +1073,7 @@ static void messages(int fd, const jv *req) {
     int max_uses = mu && mu->t == J_NUM ? atoi(mu->s) : 8, nsearch = 0, over = 0, nclient = 0, nout = 0;
     uint64_t seed = (uint64_t)arc4random() << 32 | arc4random();
     if (M) metalmoe_set_sampling(M, temp, g_minp, top_k, top_p, seed);
+    if (DS) ink2_dspark_sampling(DS, temp, g_minp, top_k, top_p, seed);
     const char *stop = "end_turn";
     // thinking past its budget (budget_tokens, else all but a quarter of max_tokens, at most 4096 kept) is closed
     // with the end of the thinking part in place of the next token, so the reply still gets its answer
@@ -1079,7 +1083,7 @@ static void messages(int fd, const jv *req) {
     if (compaction(req)) budget = 0;   // its <analysis> is the reasoning; the effort stays, so does the cached prompt
     int32_t think_end = tok_find(t, g_ink ? "<|end_message|>" : "</think>");
     for (;;) {
-        int32_t pend[METALMOE_SPEC_MAX] = { metalmoe_sample(lg, V, temp, g_minp, top_k, top_p, seed, e_n_past()) };
+        int32_t pend[SPEC_CAP] = { metalmoe_sample(lg, V, temp, g_minp, top_k, top_p, seed, e_n_past()) };
         int np = 1, eog = 0;   // the end token: 1 met, 2 met and already evaluated (an accepted draft)
         for (;;) {
             // only a token not yet evaluated can be replaced: with MTP, not one followed by accepted drafts
@@ -1095,11 +1099,11 @@ static void messages(int fd, const jv *req) {
             advance(&g, &o, 0);
             if (o.err) goto round_end;
             if (g.stop) { stop = "stop_sequence"; goto round_end; }
-            if (e_n_past() + METALMOE_SPEC_MAX + 1 > g_ctx) { stop = "max_tokens"; goto round_end; }
-            int32_t last = pend[np - 1], nx[METALMOE_SPEC_MAX];
+            if (e_n_past() + SPEC_CAP + 1 > g_ctx) { stop = "max_tokens"; goto round_end; }
+            int32_t last = pend[np - 1], nx[SPEC_CAP];
             hist_push(&last, 1);
             if (g_mtp) {
-                int k = metalmoe_spec_next(M, last, nx);
+                int k = DS ? ink2_spec_next(DS, last, nx) : metalmoe_spec_next(M, last, nx);
                 if (k < 0) goto fail;
                 hist_push(nx, k - 1);   // all but the last are evaluated
                 memcpy(pend, nx, k * sizeof *nx); np = k;
@@ -1591,11 +1595,12 @@ static int is_inkling(const char *path) {
 static int engine_init(const char *path, const char *mtp) {
     // the front only renders and tokenizes (count_tokens): the model is mapped, the GPU is not set up
     g_ink = is_inkling(path);
-    if (g_ink && (mtp || g_mmproj)) { fprintf(stderr, "Inkling 2: no MTP file or image encoder (-v)\n"); return 1; }
+    if (g_ink && g_mmproj) { fprintf(stderr, "Inkling 2: no image encoder (-v)\n"); return 1; }
     if (g_ink ? !(I2 = ink2_load(path, g_nw ? 4096 : g_ctx)) || (!g_nw && ink2_gpu_init(I2))
               : !(M = metalmoe_load(path, g_nw ? 4096 : g_ctx)) || (!g_nw && ((mtp && metalmoe_load_mtp(M, mtp)) || metalmoe_gpu_init(M)))) {
         fprintf(stderr, "cannot load the model\n"); return 1;
     }
+    if (g_ink && mtp && !g_nw && !(DS = ink2_dspark_load(I2, mtp))) { fprintf(stderr, "cannot load the drafter %s\n", mtp); return 1; }
     if (g_mmproj && !g_nw && !(g_vis = vision_load(g_mmproj))) { fprintf(stderr, "cannot load %s\n", g_mmproj); return 1; }
     struct stat st;   // disk snapshots belong to this model file
     if (g_snapdir && (stat(path, &st) || (mkdir(g_snapdir, 0700) && errno != EEXIST))) { perror(g_snapdir); return 1; }
@@ -1638,7 +1643,7 @@ int main(int argc, char **argv) {
     }
     if (!g_key || !*g_key) { const char *e = getenv("METALMOE_KEY"); g_key = e && *e ? e : NULL; }   // not in argv: ps shows it
     if (!path || g_nw < 0 || g_nw > MAX_WORKERS || (strcmp(g_effort, "off") && strcmp(g_effort, "low") && strcmp(g_effort, "high") && strcmp(g_effort, "xhigh"))) {
-        fprintf(stderr, "usage: metalmoe_server model-00001.gguf [mtp.gguf] [-p port] [-c n_ctx] [-t temp] [-e off|low|high|xhigh] [-w searxng_url]\n"
+        fprintf(stderr, "usage: metalmoe_server model-00001.gguf [mtp.gguf | mtp.safetensors] [-p port] [-c n_ctx] [-t temp] [-e off|low|high|xhigh] [-w searxng_url]\n"
                         "                    [-s snapshot_dir] [-k api_key (default $METALMOE_KEY)] [-n workers (<= 8)] [-v mmproj.gguf]\n"
                         "       metalmoe_server --selftest\n");
         return 1;

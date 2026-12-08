@@ -15,7 +15,8 @@ extern int att_split_keys, att_split_max;   // about this many keys per split, a
     X(attn_prep) X(attn) X(attn_merge) X(fa) X(fa_sparse) X(idx_prep) X(idx_pool) X(idx_select) \
     X(router_topk) X(moe_lists) X(moe_offs) X(swiglu) X(moe_sum) X(ple_gate) X(ple_conv) \
     X(embed_q8_0) X(mtp_concat) X(argmax_row) X(attn_prep_q8) X(attn_q8) X(fa_q8) X(fa_sparse_q8) \
-    X(ink_rms) X(ink_mix) X(ink_ctrl) X(ink_conv) X(ink_qk) X(ink_attn) X(ink_attn_dec) X(ink_attn_comb) X(ink_fa) X(ink_resid) X(ink_copy) X(ink_router) X(ink_situ) X(ink_moe_sum)
+    X(ink_rms) X(ink_mix) X(ink_ctrl) X(ink_conv) X(ink_qk) X(ink_attn) X(ink_attn_dec) X(ink_attn_comb) X(ink_fa) X(ink_resid) X(ink_copy) X(ink_router) X(ink_situ) X(ink_moe_sum) \
+    X(ds_mix) X(ds_kv) X(ds_qk) X(ds_attn) X(ds_comb) X(ds_silu) X(ds_joint) X(ds_gru) X(ds_z)
 
 enum { WT_Q8_0, WT_Q4_K, WT_BF16, WT_F32, WT_Q3_K, WT_Q5_K, WT_Q6_K, WT_Q2_K, WT_NVFP4, WT_N };   // weight types with GPU matmuls: index into the pipeline arrays
 
@@ -29,7 +30,7 @@ typedef struct {
 #define X(name) kpipe name;
     PIPELINES(X)
 #undef X
-    kpipe mv[WT_N], mm[WT_N], mh64[WT_N], mh128[WT_N];   // matvec; simdgroup matmul; tensor matmul, 64 / 128 columns
+    kpipe mv[WT_N], mv8[WT_N], mm[WT_N], mh64[WT_N], mh128[WT_N];   // matvec (up to 4, 8 tokens); simdgroup matmul; tensor matmul, 64 / 128 columns
     int tensor_mm;            // 1: matmul2d on the tensor units, 0: simdgroup_float8x8 (METALMOE_MM=simd)
     int kv_q8; size_t kv_rb;  // K/V cache rows: q8_0 (METALMOE_KV=q8) or half; bytes per position
 

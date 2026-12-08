@@ -44,7 +44,8 @@ int engine_start(const char *name) {
         if (!strcmp(C.model, "local")) { free(C.model); C.model = xstrdup("qwen4"); }
     } else if (!strcmp(base, "inkling")) {
         model = xasprintf("%s/models/Inkling-2-Mini-UD-Q4_K_M.gguf", root);
-        snap = xasprintf("%s/.cache/metalmoe-inkling", home);
+        mtp = xasprintf("%s/models/Inkling-2-Mini-mtp.safetensors", root);   // DSpark drafter, optional
+        snap =xasprintf("%s/.cache/metalmoe-inkling", home);
         if (ablated) { char *a = xasprintf("%s/models/inkling-uncensored-edit.safetensors", root); setenv("METALMOE_ABLATE", a, 1); free(a); }
         if (!strcmp(C.model, "local")) { free(C.model); C.model = xstrdup("inkling"); }
     } else if (strstr(name, ".gguf")) model = abs_path(name);   // any GGUF the engine reads, no MTP

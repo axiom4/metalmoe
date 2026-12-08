@@ -412,6 +412,9 @@ static void layer_fwd(ink2 *m, int il, int ip, int s, float *cur, float **blocks
     free(rb); free(bias); free(att); free(sc); free(a); free(f); free(y);
 }
 
+static void tap(ink2 *m, int visit, const float *x) {
+    for (int k = 0; k < m->n_taps; k++) if (m->tap_ids[k] == visit) memcpy(m->taps + (size_t)k * m->E, x, sizeof(float) * m->E);
+}
 float *ink2_step(ink2 *m, int32_t token) {
     if (m->n_past >= m->n_ctx || token < 0 || token >= m->n_vocab) return NULL;
     int E = m->E, S = m->loop_start, End = m->loop_end, nb = 0, nbank = 0;
@@ -422,7 +425,8 @@ float *ink2_step(ink2 *m, int32_t token) {
     float *cur = falloc(E), *blocks[MAX_BLOCKS], *bank[MAX_BLOCKS];
     dequant_row(m->tok_embd.type, (const uint8_t *)m->tok_embd.d + (size_t)token * row_bytes(m->tok_embd.type, E), cur, E);
     rms_w(m, &m->tok_norm, cur, cur);
-    for (int il = 0; il < S; il++) layer_fwd(m, il, il, il, cur, blocks, &nb, NULL);
+    int visit = 0;
+    for (int il = 0; il < S; il++) { tap(m, visit++, cur); layer_fwd(m, il, il, il, cur, blocks, &nb, NULL); }
     int n_pre = nb;
     float *prelude = falloc(E), *bank_out = falloc(E), *msgs = falloc(4 * (size_t)E);
     memcpy(prelude, cur, sizeof(float) * E);
@@ -439,13 +443,15 @@ float *ink2_step(ink2 *m, int32_t token) {
         for (int ip = S; ip < End; ip++) {
             int slot = pass == 0 ? ip : m->n_phys + (pass - 1) * (End - S) + (ip - S);
             if (pass > 0) mix(m, bank, nbank, bank_out, &m->L[ip].msg_query, 4, msgs);
+            tap(m, visit++, cur);
             layer_fwd(m, ip, ip, slot, cur, blocks, &nb, pass > 0 ? msgs : NULL);
         }
     }
-    for (int il = End; il < m->n_phys; il++) layer_fwd(m, il, il, il, cur, blocks, &nb, NULL);
+    for (int il = End; il < m->n_phys; il++) { tap(m, visit++, cur); layer_fwd(m, il, il, il, cur, blocks, &nb, NULL); }
     float *o = falloc(E);
     mix(m, blocks, nb, cur, &m->output_res_query, 1, o);
     rms_w(m, &m->output_norm, o, o);
+    tap(m, visit, o);
     mv(&m->output, o, m->logits);
     if (m->softcap > 0) for (int i = 0; i < m->n_vocab; i++) m->logits[i] = m->softcap * tanhf(m->logits[i] / m->softcap);
     for (int i = 0; i < nb; i++) free(blocks[i]);
