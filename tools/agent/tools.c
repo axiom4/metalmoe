@@ -159,11 +159,12 @@ static tool_result t_read(const jv *in, sb *disp) {
     if (!o.p) sb_puts(&o, "");
     return ok(o.p);
 }
-static void preview(sb *disp, char sign, const char *s, int max_lines) {
+// line: the file line of the first one (shown as "+   12 code"), 0 for none
+static void preview(sb *disp, char sign, const char *s, int max_lines, int line) {
     int k = 0;
     for (; *s && k < max_lines; k++) {
         size_t n = strcspn(s, "\n");
-        sb_put(disp, &sign, 1); sb_put(disp, s, n); sb_puts(disp, "\n");
+        sb_put(disp, &sign, 1); if (line) sb_printf(disp, "%5d ", line + k); sb_put(disp, s, n); sb_puts(disp, "\n");
         s += n; if (*s) s++;
     }
 }
@@ -179,7 +180,7 @@ static tool_result t_write(const jv *in, sb *disp) {
     int lines = 0; for (const char *s = c; *s; s++) lines += *s == '\n';
     if (*c && c[strlen(c) - 1] != '\n') lines++;
     sb_printf(disp, "Wrote %d lines to %s\n", lines, rel(p));
-    preview(disp, '+', c, 400);
+    preview(disp, '+', c, 400, 1);
     tool_result r = ok(existed ? xasprintf("The file %s has been updated.", p) : xasprintf("File created successfully at: %s", p));
     free(p); return r;
 }
@@ -216,7 +217,7 @@ static tool_result t_edit(const jv *in, sb *disp) {
     // the result: the edited region with line numbers
     int line = 1; for (size_t i = 0; i < first_off; i++) line += t[i] == '\n';
     sb_printf(disp, "Updated %s (%s%zu replacement%s)\n", rel(p), all ? "" : "", all ? occ : (size_t)1, (all ? occ : 1) > 1 ? "s" : "");
-    preview(disp, '-', os, 200); preview(disp, '+', ns, 200);
+    preview(disp, '-', os, 200, line); preview(disp, '+', ns, 200, line);
     sb r = {0}; sb_printf(&r, "The file %s has been updated. Here is the edited part:\n", p);
     int from = line - 4 < 1 ? 1 : line - 4, nl_new = 0; for (const char *q = ns; *q; q++) nl_new += *q == '\n';
     int to = line + nl_new + 4, ln = 1;
@@ -227,6 +228,34 @@ static tool_result t_edit(const jv *in, sb *disp) {
     }
     free(o.p); free(t); free(p);
     return ok(r.p);
+}
+
+// @file in a prompt: the file as Read gives it (Edit then needs no Read); NULL if not a readable text file here
+char *read_for_prompt(const char *path) {
+    char *p = abs_path(path);
+    int inside = path_inside_workdirs(p); free(p);
+    if (!inside) return NULL;
+    jv in = jobj(); jset(&in, "file_path", jstrv(path)); sb d = {0};
+    tool_result r = t_read(&in, &d); jfree(&in); free(d.p);
+    if (r.is_error) { free(r.text); return NULL; }
+    return r.text;
+}
+// the files under the working directory (rg: .gitignore applies), sorted; for @ completion
+static int cmp_str(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+int project_files(char ***out) {
+    *out = NULL;
+    char *argv[] = { "rg", "--files", "--hidden", "--glob", "!.git", NULL };
+    proc_res r; int n = 0, cap = 0;
+    if (proc_run(argv, C.cwd, NULL, 5000, 0, 0, &r)) return 0;
+    for (char *s = r.out.p; s && *s && n < 50000; ) {
+        char *e = strchr(s, '\n'); size_t k = e ? (size_t)(e - s) : strlen(s);
+        if (k) { if (n == cap) { cap = cap ? 2 * cap : 1024; *out = realloc(*out, cap * sizeof **out); } (*out)[n++] = strndup(s, k); }
+        if (!e) break;
+        s = e + 1;
+    }
+    proc_res_free(&r);
+    if (n) qsort(*out, n, sizeof **out, cmp_str);
+    return n;
 }
 
 // ---------------------------------------------------------------- Bash
@@ -485,8 +514,8 @@ static tool_result t_exit_plan(const jv *in, sb *disp) {
 static char *perm_body(const char *name, const jv *in) {
     sb b = {0};
     if (!strcmp(name, "Bash")) { const char *c = jgets(in, "command"), *d = jgets(in, "description"); sb_puts(&b, c ? c : ""); if (d) sb_printf(&b, "\n\n%s", d); }
-    else if (!strcmp(name, "Edit")) { const char *o = jgets(in, "old_string"), *n = jgets(in, "new_string"); preview(&b, '-', o ? o : "", 60); preview(&b, '+', n ? n : "", 60); }
-    else if (!strcmp(name, "Write")) { const char *c = jgets(in, "content"); preview(&b, '+', c ? c : "", 60); }
+    else if (!strcmp(name, "Edit")) { const char *o = jgets(in, "old_string"), *n = jgets(in, "new_string"); preview(&b, '-', o ? o : "", 60, 0); preview(&b, '+', n ? n : "", 60, 0); }
+    else if (!strcmp(name, "Write")) { const char *c = jgets(in, "content"); preview(&b, '+', c ? c : "", 60, 0); }
     else if (!strcmp(name, "WebFetch")) { const char *u = jgets(in, "url"); sb_puts(&b, u ? u : ""); }
     else { char *d = jdump(in); sb_puts(&b, d); free(d); }
     if (!b.p) sb_puts(&b, "");

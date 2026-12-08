@@ -297,10 +297,10 @@ void config_load(void) {
     }
     C.model = env_or("ANTHROPIC_MODEL", "local");
     C.ctx = atoi(getenv("CLAUDE_CODE_MAX_CONTEXT_TOKENS") ? getenv("CLAUDE_CODE_MAX_CONTEXT_TOKENS") : "131072");
-    C.max_out = atoi(getenv("CLAUDE_CODE_MAX_OUTPUT_TOKENS") ? getenv("CLAUDE_CODE_MAX_OUTPUT_TOKENS") : "16000");
+    C.max_out = atoi(getenv("CLAUDE_CODE_MAX_OUTPUT_TOKENS") ? getenv("CLAUDE_CODE_MAX_OUTPUT_TOKENS") : "32000");
     C.timeout_ms = atoi(getenv("API_TIMEOUT_MS") ? getenv("API_TIMEOUT_MS") : "1800000");
     if (C.ctx < 4096) C.ctx = 131072;
-    if (C.max_out < 1024) C.max_out = 16000;
+    if (C.max_out < 1024) C.max_out = 32000;
     C.settings = jobj();
     jv perm = jobj(); jset(&perm, "allow", jarr()); jset(&perm, "deny", jarr()); jset(&perm, "ask", jarr());
     jset(&C.settings, "permissions", perm); jset(&C.settings, "hooks", jobj()); jset(&C.settings, "mcpServers", jobj());

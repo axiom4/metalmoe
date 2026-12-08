@@ -215,14 +215,25 @@ metalmoe_agent -c                             # continue the last session here; 
 
 - **Model**: `-m`, else `$METALMOE_AGENT_MODEL`, else qwen (with the MTP file and `METALMOE_EXPERT_CACHE_GB=8`);
   the context is `CLAUDE_CODE_MAX_CONTEXT_TOKENS` (131072), the output limit `CLAUDE_CODE_MAX_OUTPUT_TOKENS`
-  (16000), snapshots in `~/.cache/metalmoe` or `~/.cache/metalmoe-inkling`, web search with `METALMOE_SEARXNG=url`.
+  (32000; compaction starts at window − limit − 13k, about 86k), snapshots in `~/.cache/metalmoe` or
+  `~/.cache/metalmoe-inkling`, web search with `METALMOE_SEARXNG=url`.
   It refuses to start while a `metalmoe_server` runs (two models do not fit in 36 GB). The engine's log lines go to
   `~/.metalmoe/logs/engine.log`. `--url http://127.0.0.1:8090` uses a running server instead.
-- **Screen**: the alternate screen with a scrollable transcript (PgUp/PgDn, mouse wheel; select text with Option-drag
-  in iTerm2), streamed text with light markdown, thinking and long tool results folded (Ctrl+O expands), a spinner,
-  the todo list, a multi-line input (Alt+Enter, Ctrl+J or `\` at the end for a new line, bracketed paste, history,
-  Tab completes commands) and a status line with the mode and the context use. Esc interrupts the reply or the tool;
-  a message typed meanwhile is queued.
+- **Screen**: the alternate screen with a scrollable transcript (PgUp/PgDn, mouse wheel), streamed markdown
+  (headings, nested and task lists, quotes, links, tables drawn with borders, fenced code highlighted for C-like
+  languages, Python, shell, JSON and diffs), Edit and Write shown as diffs with line numbers on green and red, thinking
+  and long tool results folded (Ctrl+O expands), a spinner with the streamed tokens, the todo list, a multi-line input
+  (Alt+Enter, Ctrl+J or `\` at the end for a new line, bracketed paste) and a status line: mode, model, git branch,
+  context use, tok/s and the last turn's time.
+- **Keys**: Esc interrupts the reply or the tool. A message typed meanwhile is queued and shown above the input (Up on
+  an empty input takes the last one back); the queue goes as one message when the turn ends. Up/Down and Ctrl+R search
+  the prompt history (`~/.metalmoe/history.jsonl`, per directory). Ctrl+F finds text in the transcript (Enter/Up
+  older, Down newer). Dragging with the mouse selects and copies with `pbcopy`. Tab or Enter picks a completion: `/`
+  commands, `@path` files (rg's list: `.gitignore` applies); an `@file` in a prompt sends the file as Read would, so it
+  can be edited at once. Esc Esc on an empty input rewinds: the conversation goes back to before a chosen prompt,
+  which returns to the input (files stay as they are).
+- **Output limit**: a reply cut at `max_tokens` drops its unfinished tool call and the model is told to go on, up to
+  three times in a turn.
 - **Tools**: Read, Write, Edit (a Read first, and refused when the file changed since), Bash (the directory persists;
   `run_in_background` with BashOutput and KillShell), Glob and Grep (ripgrep), WebFetch (the page as text, then a
   short question to the model), the server's web search, TodoWrite, Task (subagents, `general-purpose` or
@@ -256,7 +267,7 @@ metalmoe_agent -c                             # continue the last session here; 
   /init /status /exit`.
 - **Sessions**: saved after each turn in `~/.metalmoe/sessions/<directory>/<id>.json`. Near the window's end
   (window − output limit − 13k) the conversation is summarized with the request the server recognizes as a compaction.
-- Not done: images and PDFs in Read, notebooks, the `/rewind` of edits, `@file` mentions, OAuth for MCP servers.
+- Not done: images and PDFs in Read, notebooks, restoring files on rewind, OAuth for MCP servers.
 
 ## Source map
 

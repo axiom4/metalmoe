@@ -5,7 +5,7 @@
 //        options: -c (continue the last session here), -r [id] (resume), --permission-mode m,
 //                 --dangerously-skip-permissions, --url URL (a Messages API server instead), --selftest
 // Environment: METALMOE_AGENT_MODEL (default model), CLAUDE_CODE_MAX_CONTEXT_TOKENS (131072), CLAUDE_CODE_MAX_OUTPUT_TOKENS
-// (16000), METALMOE_SEARXNG (web search); with --url: ANTHROPIC_AUTH_TOKEN / ANTHROPIC_API_KEY / METALMOE_KEY (else
+// (32000), METALMOE_SEARXNG (web search); with --url: ANTHROPIC_AUTH_TOKEN / ANTHROPIC_API_KEY / METALMOE_KEY (else
 // ~/.config/metalmoe/key), ANTHROPIC_MODEL, API_TIMEOUT_MS. Engine messages go to ~/.metalmoe/logs/engine.log.
 #include "agent.h"
 #include <curl/curl.h>
@@ -100,9 +100,12 @@ static char *last_text(const conv *cv) {
 }
 
 // ---------------------------------------------------------------- streaming into the transcript
-typedef struct { conv *cv; int ent[64]; } ui_t;
+static double mono(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
+typedef struct { conv *cv; int ent[64]; double t_first; } ui_t;   // t_first: the first streamed token, for tok/s
 static void ui_text(void *u, int idx, int thinking, const char *s, size_t n) {
     ui_t *x = u;
+    if (!x->t_first) x->t_first = mono();
+    tui_stream_tick();
     if (x->cv->depth || idx < 0 || idx >= 64) return;
     if (x->ent[idx] < 0) x->ent[idx] = tui_add(thinking ? E_THINK : E_TEXT, 0, "");
     tui_append(x->ent[idx], s, n);
@@ -176,7 +179,7 @@ static int compact(conv *cv, const char *instructions, int automatic) {
 
 // ---------------------------------------------------------------- the agent loop
 int conv_run(conv *cv) {
-    int stop_hook_active = 0;
+    int stop_hook_active = 0, cut = 0;
     for (;;) {
         if (!cv->depth && cv->ctx_used > C.ctx - C.max_out - 13000) {
             tui_notice("The context is nearly full: compacting.");
@@ -190,7 +193,21 @@ int conv_run(conv *cv) {
         tui_busy(NULL);
         cv->ctx_used = r.in_tok + r.cache_tok + r.out_tok; cv->out_tok += r.out_tok;
         if (!cv->depth) tui_tokens(cv->ctx_used, cv->out_tok);
+        double dt = ui.t_first ? mono() - ui.t_first : 0;
+        if (r.out_tok > 1 && dt > 0.05) tui_stats(r.out_tok / dt, -1, NULL);
         if (rc == API_ERR) { tui_add(E_ERROR, cv->depth, r.err); api_resp_free(&r); return -1; }
+        if (rc == API_OK && !strcmp(r.stop, "max_tokens") && cut < 3) {
+            // the reply was cut at the output limit: a tool call in it may be incomplete, so calls are dropped
+            // and the model is asked to go on (three times at most in a turn)
+            jv m = jobj(), kept = jarr();
+            for (int i = 0; i < r.content.n; i++) { const char *ty = jgets(&r.content.a[i], "type"); if (!ty || strcmp(ty, "tool_use")) jappend(&kept, jcopy(&r.content.a[i])); }
+            if (kept.n) { jset(&m, "role", jstrv("assistant")); jset(&m, "content", kept); jappend(&cv->msgs, m); } else { jfree(&m); jfree(&kept); }
+            add_user(cv, text_block("Output token limit hit. Resume directly, with no apology and no recap of what you were doing. "
+                                    "Pick up mid-thought if that is where the cut happened. Break the remaining work into smaller pieces."));
+            tui_add(E_WARN, cv->depth, "The reply reached the output limit (max_tokens): continuing.");
+            api_resp_free(&r); cut++;
+            continue;
+        }
         if (r.content.n) { jv m = jobj(); jset(&m, "role", jstrv("assistant")); jset(&m, "content", jcopy(&r.content)); jappend(&cv->msgs, m); }
         if (rc == API_INTERRUPTED) {
             api_resp_free(&r);
@@ -288,11 +305,14 @@ static void replay(const jv *msgs) {
     for (int i = 0; i < msgs->n; i++) {
         const jv *m = &msgs->a[i]; int user = !strcmp(jgets(m, "role"), "user");
         jv *c = jget(m, "content");
-        if (c && c->t == J_STR) { tui_add(user ? E_USER : E_TEXT, 0, c->s); continue; }
+        if (c && c->t == J_STR) { if (!user || strncmp(c->s, "<system-reminder>", 17)) tui_add(user ? E_USER : E_TEXT, 0, c->s); continue; }
         for (int k = 0; c && c->t == J_ARR && k < c->n; k++) {
             const jv *b = &c->a[k]; const char *ty = jgets(b, "type");
             if (!ty) continue;
-            if (!strcmp(ty, "text")) tui_add(user ? E_USER : E_TEXT, 0, jgets(b, "text"));
+            if (!strcmp(ty, "text")) {
+                const char *t = jgets(b, "text");
+                if (t && (!user || strncmp(t, "<system-reminder>", 17))) tui_add(user ? E_USER : E_TEXT, 0, t);
+            }
             else if (!strcmp(ty, "tool_use")) { sb t = {0}; tool_display(jgets(b, "name"), jget(b, "input"), &t); tui_add(E_TOOL, 0, t.p); free(t.p); }
             else if (!strcmp(ty, "tool_result")) {
                 jv *rc = jget(b, "content"); const char *s = rc && rc->t == J_STR ? rc->s : "";
@@ -345,7 +365,9 @@ static int slash(const char *line) {   // 1: handled; 0: not a command; -1: exit
         for (int i = 0; i < ncmds; i++) sb_printf(&o, "  /%-14s %s\n", cmd_names[i], cmd_descs[i]);
         sb_puts(&o, "\nKeys: Enter send · Alt+Enter, Ctrl+J or \\ at the end: new line · Esc: interrupt · Shift+Tab: permission mode\n"
                     "Ctrl+O: expand results and thinking · PgUp/PgDn, wheel: scroll · Up/Down: history · Ctrl+C twice or Ctrl+D: quit\n"
-                    "Tab: complete a command. Typing while the model works queues the message.");
+                    "Ctrl+R: search the prompt history · Ctrl+F: find in the transcript · drag with the mouse: copy (pbcopy)\n"
+                    "@ then a path: attach a file (Tab or Enter picks) · Tab: complete a command · Esc Esc on an empty input: rewind\n"
+                    "Typing while the model works queues the message (Up takes the last one back to edit).");
     } else if (!strcmp(name, "clear")) { new_session("clear"); tui_clear(); sb_puts(&o, "New conversation."); }
     else if (!strcmp(name, "compact")) { compact(&MAIN, args, 0); session_save(&MAIN.msgs, &g_todos); }
     else if (!strcmp(name, "resume")) {
@@ -437,7 +459,27 @@ static int slash(const char *line) {   // 1: handled; 0: not a command; -1: exit
 }
 
 // ---------------------------------------------------------------- one prompt
+static char *git_branch(void) {
+    char *argv[] = { "git", "rev-parse", "--abbrev-ref", "HEAD", NULL };
+    proc_res r; char *b = NULL;
+    if (!proc_run(argv, C.cwd, NULL, 2000, 0, 0, &r) && !r.status && r.out.p) b = strndup(r.out.p, strcspn(r.out.p, "\n"));
+    proc_res_free(&r);
+    return b;
+}
+// @path tokens: the files' contents go with the prompt, as if read with Read
+static void attach_files(const char *text, sb *o) {
+    for (const char *s = text; (s = strchr(s, '@')); s++) {
+        if (s > text && !strchr(" \t\n(", s[-1])) continue;
+        size_t n = strcspn(s + 1, " \t\n,;)\"'`");
+        while (n && strchr(".:?!", s[n])) n--;   // sentence punctuation after the path
+        if (!n) continue;
+        char *p = strndup(s + 1, n), *t = read_for_prompt(p);
+        if (t) { sb_printf(o, "Called the Read tool with the following input: {\"file_path\":\"%s\"}\nResult of calling the Read tool:\n%s\n", p, t); char *m = xasprintf("Read %s (attached)", p); tui_add(E_RESULT, 0, m); free(m); }
+        free(p); free(t);
+    }
+}
 static void run_prompt(const char *text, const char *shown) {
+    double t0 = mono();
     tui_add(E_USER, 0, shown ? shown : text);
     jv hin = jobj(); jset(&hin, "prompt", jstrv(text));
     hook_out h = hooks_run("UserPromptSubmit", NULL, &hin); jfree(&hin);
@@ -445,6 +487,7 @@ static void run_prompt(const char *text, const char *shown) {
     add_user(&MAIN, text_block(text));
     sb rem = {0};
     if (pending_ctx) { sb_printf(&rem, "%s\n", pending_ctx); free(pending_ctx); pending_ctx = NULL; }
+    if (!shown) attach_files(text, &rem);
     if (h.context) sb_printf(&rem, "%s\n", h.context);
     if (C.mode == MODE_PLAN) sb_puts(&rem, "Plan mode is active: do not change files or run commands that change anything. Research with "
                                             "read-only tools, then present the plan with ExitPlanMode and wait for approval.\n");
@@ -454,7 +497,49 @@ static void run_prompt(const char *text, const char *shown) {
     g_interrupt = 0;
     conv_run(&MAIN);
     g_interrupt = 0;
+    char *br = git_branch(); tui_stats(-1, mono() - t0, br ? br : ""); free(br);
     session_save(&MAIN.msgs, &g_todos);
+}
+
+// ---------------------------------------------------------------- rewind (Esc Esc): back to an earlier prompt
+static int is_prompt(const char *t) {   // a prompt the user typed, not text the harness added
+    return t && *t && strncmp(t, "<system-reminder>", 17) && strncmp(t, "[Request interrupted", 20) &&
+           strncmp(t, "Stop hook feedback", 18) && strncmp(t, "This session is being continued", 31);
+}
+static void rewind_dialog(void) {
+    int mi[15], bi[15], n = 0;
+    const char *txt[15];
+    for (int i = MAIN.msgs.n - 1; i >= 0 && n < 15; i--) {
+        jv *m = &MAIN.msgs.a[i], *c = jget(m, "content");
+        if (strcmp(jgets(m, "role"), "user") || !c) continue;
+        if (c->t == J_STR) { if (is_prompt(c->s)) { mi[n] = i; bi[n] = 0; txt[n++] = c->s; } continue; }
+        for (int k = c->n - 1; k >= 0 && n < 15; k--) {
+            const char *ty = jgets(&c->a[k], "type"), *t = jgets(&c->a[k], "text");
+            if (ty && !strcmp(ty, "text") && is_prompt(t)) { mi[n] = i; bi[n] = k; txt[n++] = t; }
+        }
+    }
+    if (!n) { tui_notice("No earlier prompt to go back to."); return; }
+    char *own[15]; const char *opts[15];
+    for (int i = 0; i < n; i++) {
+        size_t k = strcspn(txt[i], "\n"); if (k > 90) k = 90;
+        own[i] = xasprintf("%.*s%s", (int)k, txt[i], txt[i][k] ? "…" : ""); opts[i] = own[i];
+    }
+    int ch = tui_choose("Rewind: the conversation goes back to before this prompt, which you can edit and send again "
+                        "(files the agent changed stay as they are)", NULL, opts, n);
+    if (ch >= 0) {
+        char *again = xstrdup(txt[ch]);
+        int i = mi[ch], k = bi[ch];
+        jv *c = jget(&MAIN.msgs.a[i], "content");
+        if (c->t == J_ARR) { for (int j = k; j < c->n; j++) jfree(&c->a[j]); c->n = k; }
+        int keep = c->t == J_ARR && c->n ? i + 1 : i;
+        for (int j = keep; j < MAIN.msgs.n; j++) jfree(&MAIN.msgs.a[j]);
+        MAIN.msgs.n = keep;
+        MAIN.ctx_used = 0; tui_tokens(0, MAIN.out_tok);
+        tui_clear(); replay(&MAIN.msgs);
+        tui_set_input(again); free(again);
+        session_save(&MAIN.msgs, &g_todos);
+    }
+    for (int i = 0; i < n; i++) free(own[i]);
 }
 
 // ---------------------------------------------------------------- self-test (no server)
@@ -661,10 +746,12 @@ int main(int argc, char **argv) {
         if (h.context) pending_ctx = xstrdup(h.context);
         hook_out_free(&h);
     }
+    { char *br = git_branch(); tui_stats(-1, -1, br ? br : ""); free(br); }
     if (prompt.n) run_prompt(prompt.p, NULL);
     for (;;) {
         char *line = tui_input();
         if (!line) break;
+        if (tui_rewind) { tui_rewind = 0; free(line); rewind_dialog(); continue; }
         if (line[0] == '/' && line[1] && line[1] != '/') {
             int r = slash(line);
             if (r < 0) { free(line); break; }

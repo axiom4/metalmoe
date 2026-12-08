@@ -115,8 +115,12 @@ int tui_choose(const char *title, const char *body, const char **opts, int nopts
 void tui_notice(const char *fmt, ...);   // an E_INFO entry
 void tui_set_commands(const char **names, const char **descs, int n);   // slash-command completion
 void tui_clear(void);                    // empties the log
+void tui_set_input(const char *s);       // the editor's text (rewind puts the chosen prompt back)
+void tui_stats(double tok_s, double turn_s, const char *branch);   // status line: <0 or NULL keeps the value
+void tui_stream_tick(void);              // one streamed chunk: the spinner counts them as tokens
 extern int tui_active;
 extern int tui_mode_changed;   // Shift+Tab cycled C.mode
+extern int tui_rewind;         // Esc Esc on an empty input: tui_input returned "" to ask for the rewind dialog
 
 // ---------- tools ----------
 typedef struct conv conv;
@@ -126,6 +130,8 @@ jv tools_schema(int subagent, const char *only);   // only: comma list of names 
 tool_result tool_run(conv *cv, const char *name, const jv *input, int depth);
 void tool_display(const char *name, const jv *input, sb *out);   // "Bash(ls -la)"
 void tools_cleanup(void);   // kill background shells
+char *read_for_prompt(const char *path);   // @file: Read's output, NULL if not a text file inside the working directory
+int project_files(char ***out);            // files under the working directory (rg --files), sorted
 extern jv g_todos;
 
 // ---------- MCP ----------
