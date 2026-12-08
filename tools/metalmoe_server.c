@@ -1156,6 +1156,35 @@ static void reply_error(int fd, int code, const char *type, const char *msg) {
     sb b = {0}; error_json(&b, type, msg); reply(fd, code, "application/json", &b); free(b.p);
 }
 
+// Claude Code's compaction: its summary instructions close the last user message; the string holding them, or NULL
+static jv *compaction(const jv *req) {
+    static const char KEY[] = "create a detailed summary of the conversation";
+    const jv *ms = jget(req, "messages");
+    jv *c = ms && ms->t == J_ARR && ms->n ? jget(&ms->a[ms->n - 1], "content") : NULL;
+    for (int i = 0; c && c->t == J_ARR && i < c->n; i++) {
+        jv *x = jget(&c->a[i], "text");
+        if (x && x->t == J_STR && strstr(x->s, KEY)) return x;
+    }
+    return c && c->t == J_STR && strstr(c->s, KEY) ? c : NULL;
+}
+// a local model asked for Claude Code's summary (full code snippets, every file edit) can write past max_tokens and
+// lose it all: ask for a short one. At the end of the prompt, so the cached conversation still matches.
+static void compaction_note(const jv *req) {
+    static const char NOTE[] = "\n\nKeep the whole reply short: at most about 1500 words. Do not copy code: name the files, "
+                               "functions and decisions instead. Do not repeat yourself. End with </summary>.";
+    jv *x = compaction(req);
+    if (!x) return;
+    if (!(x->s = realloc(x->s, x->len + sizeof NOTE))) abort();
+    memcpy(x->s + x->len, NOTE, sizeof NOTE); x->len += sizeof NOTE - 1;
+}
+// the text ends in a block of 64 bytes or more written 4 times in a row: the model is looping
+static int looping(const sb *a) {
+    for (size_t p = 64; 4 * p <= a->n && p <= 4096; p++) {
+        const char *e = a->p + a->n;
+        if (!memcmp(e - p, e - 2 * p, p) && !memcmp(e - 2 * p, e - 3 * p, p) && !memcmp(e - 3 * p, e - 4 * p, p)) return 1;
+    }
+    return 0;
+}
 static const char *effort_of(const jv *req) {
     // asked for: the -e effort; disabled: off; not said: thinking for agent turns (tools offered) of the main model,
     // not for Claude Code's side requests (titles, summaries: no tools, or the small fast model, a haiku)
@@ -1177,6 +1206,7 @@ static void messages(int fd, const jv *req) {
     float temp = te && te->t == J_NUM ? (float)atof(te->s) : g_temp, top_p = tpj && tpj->t == J_NUM ? (float)atof(tpj->s) : g_topp;
     int top_k = tk && tk->t == J_NUM ? atoi(tk->s) : g_topk;
     gen_t g = gen_new(effort, jget(req, "stop_sequences"));
+    compaction_note(req);
     render(&r, req, effort);
     int n = r.n;
     if (n + 2 > g_ctx) {
@@ -1247,6 +1277,7 @@ static void messages(int fd, const jv *req) {
     const jv *bj = jget(jget(req, "thinking"), "budget_tokens");
     int keep = max / 4 < 4096 ? max / 4 : 4096, budget = max - keep;
     if (bj && bj->t == J_NUM && atoi(bj->s) > 0 && atoi(bj->s) < budget) budget = atoi(bj->s);
+    if (compaction(req)) budget = 0;   // its <analysis> is the reasoning; the effort stays, so does the cached prompt
     int32_t think_end = tok_find(t, g_ink ? "<|end_message|>" : "</think>");
     for (;;) {
         int32_t pend[METALMOE_SPEC_MAX] = { metalmoe_sample(lg, V, temp, g_minp, top_k, top_p, seed, e_n_past()) };
@@ -1260,6 +1291,7 @@ static void messages(int fd, const jv *req) {
                 if (k > 0) sb_put(&g.all, piece, k);
                 g.nthink += thinking(&g);
                 if (++nout >= max) { stop = "max_tokens"; goto round_end; }
+                if (nout % 32 == 0 && looping(&g.all)) { fprintf(stderr, "repetition loop: stopped\n"); goto round_end; }
             }
             advance(&g, &o, 0);
             if (o.err) goto round_end;
@@ -1701,6 +1733,33 @@ static int selftest(void) {
     ok = 1;
     for (int i = 0; i < 5; i++) { jv x; ok &= !jparse_all(er[i], strlen(er[i]), &x) && !strcmp(effort_of(&x), ew[i]); jfree(&x); }
     printf("thinking effort: %s\n", ok ? "ok" : "WRONG");
+    bad |= !ok;
+    // compaction: the summary instructions in the last user message (a part of it, or all of it); not earlier
+    static const char *cr[4] = {
+        "{\"messages\": [{\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"hi\"}, {\"type\": \"text\", \"text\": \"Your task is to create a detailed summary of the conversation so far\"}]}]}",
+        "{\"messages\": [{\"role\": \"user\", \"content\": \"Your task is to create a detailed summary of the conversation so far\"}]}",
+        "{\"messages\": [{\"role\": \"user\", \"content\": \"create a detailed summary of the conversation\"}, {\"role\": \"user\", \"content\": \"go on\"}]}",
+        "{\"messages\": []}" };
+    ok = 1;
+    for (int i = 0; i < 4; i++) { jv x; ok &= !jparse_all(cr[i], strlen(cr[i]), &x) && !!compaction(&x) == (i < 2); jfree(&x); }
+    {   // the note goes after the instructions, in the same string
+        jv x; ok &= !jparse_all(cr[1], strlen(cr[1]), &x);
+        compaction_note(&x);
+        const char *c = jgets(&x.a[0].a[0], "content");
+        ok &= c && strstr(c, "so far\n\nKeep the whole reply short") && strlen(c) == jget(&x.a[0].a[0], "content")->len;
+        jfree(&x);
+    }
+    // loop: a 64+ byte block 4 times in a row; 3 times, or a shorter block, is not one
+    sb lp = {0};
+    for (int i = 0; i < 3; i++) sb_puts(&lp, "the same sixty-four byte line of summary text, again and again!!\n");
+    ok &= !looping(&lp);
+    sb_puts(&lp, "the same sixty-four byte line of summary text, again and again!!\n");
+    ok &= looping(&lp);
+    lp.n = 0;
+    for (int i = 0; i < 40; i++) sb_puts(&lp, "    }\n");
+    ok &= !looping(&lp);
+    free(lp.p);
+    printf("compaction: %s\n", ok ? "ok" : "WRONG");
     bad |= !ok;
     // JSON numbers: valid ones kept as written; a version, a date, a bare sign or a leading zero are not numbers
     static const char *nv[] = { "0", "-12", "3.25", "1e9", "-0.5E-3" }, *ni[] = { "1.2.3", "2024-01-15", "-", "01", "1.", ".5", "+1", "1e" };

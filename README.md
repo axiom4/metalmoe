@@ -130,6 +130,11 @@ Recommended settings, on a 36 GB machine:
   hold them. Their rows replace the token embeddings of the cells, which take M-RoPE positions (t, t + row,
   t + column); the text after the image continues at t + max(columns, rows). The prompt cache keys each cell by the
   image's content, so a different picture at the same place is evaluated again.
+- **Compaction**: a request carrying Claude Code's summary instructions gets no thinking (its `<analysis>` block is
+  the reasoning) and a note at the end of the prompt asking for a short summary without code, so it ends well inside
+  `max_tokens` (a summary cut there is discarded by Claude Code). The cached conversation still matches.
+- **Repetition**: a reply whose text ends in the same 64+ byte block 4 times in a row is ended (`end_turn`), with
+  `repetition loop: stopped` in the log.
 - **Output**: text streams as it is generated; tool calls are parsed at the end of the reply into `tool_use`
   blocks (up to 64), each parameter typed by the tool's schema; a call that does not parse is sent as text.
   `stop_sequences` end the text before them (`stop_reason: stop_sequence`).
