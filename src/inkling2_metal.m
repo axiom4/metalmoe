@@ -25,21 +25,26 @@ struct ink2_gpu {
     id<MTLBuffer> cst, kc[MAX_SLOT], vc[MAX_SLOT];   // conv histories of every slot; K/V cache per slot
     uint32_t cells[MAX_SLOT], cst_slot;              // cache cells per slot; floats of conv history per slot
     // activations (floats in act), rows for INK_T tokens. X: 3 inputs (q, k, v) and msgs: 4 messages, INK_T rows apart
-    uint32_t cur, prelude, bank_out, X, msgs, G, Z, GA, FG, q, k, v, r, sink, gt, dk, dv, att, a, F, lg, w, gu, h, eo, y, o,
+    uint32_t cur, prelude, bank_out, X, msgs, G[3], Z[3], GA[3], FG[3], q, k, v, r, sink, gt, dk, dv, att, a, F, lg, w, gu, h, eo, y, o,
              logits, part, blk[INK_MAXB];
 };
 
-typedef struct { ink2 *m; struct ink2_gpu *ig; gpu *g; id<MTLCommandBuffer> cb; id<MTLComputeCommandEncoder> e; int T, pos0; } pass;
+typedef struct { ink2 *m; struct ink2_gpu *ig; gpu *g; id<MTLCommandBuffer> cb; id<MTLComputeCommandEncoder> e; int T, pos0, par, first; } pass;
 
 static void bind(pass *b, int i, id<MTLBuffer> buf) { [b->e setBuffer:buf offset:0 atIndex:i]; }
 #define ARGS(b, i, p) [(b)->e setBytes:&(p) length:sizeof(p) atIndex:(i)]
 static void run3(pass *b, kpipe p, NSUInteger gx, NSUInteger gy, NSUInteger gz, NSUInteger threads) {
-    [b->e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    if (!b->par || b->first) [b->e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    b->first = 0;
     [b->e setComputePipelineState:p];
     [b->e dispatchThreadgroups:MTLSizeMake(gx, gy, gz) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
 }
 static void run(pass *b, kpipe p, NSUInteger groups, NSUInteger threads) { run3(b, p, groups, 1, 1, threads); }
 static void grid(pass *b, kpipe p, NSUInteger n) { run(b, p, (n + 255) / 256, 256); }
+// The dispatches between par_begin and par_end are independent: one barrier, before the first. Decode only: prefill
+// matmuls pack their input into the one xh buffer.
+static void par_begin(pass *b) { b->par = b->T <= MV_MAX_T; b->first = 1; }
+static void par_end(pass *b) { b->par = 0; }
 
 // METALMOE_PROF=1: split the command buffer at each stage boundary and sum GPU time per label (ink2_prof_dump)
 static double prof_t[16]; static const char *prof_n[16]; static int prof_on = -1;
@@ -133,17 +138,23 @@ static void conv(pass *b, uint32_t x, uint32_t C, uint32_t heads, uint32_t dyn, 
     bind(b, 0, b->g->act); bind(b, 1, b->g->S); bind(b, 2, b->ig->cst); ARGS(b, 3, p);
     grid(b, b->g->ink_conv, C);
 }
-// x = x - tanh(forget) x + tanh(gain) msg, gated on [norm(x); norm(msg)]
-static void control(pass *b, const ink2_layer *l, int c, uint32_t x, uint32_t msg) {
+// x = x - tanh(forget) x + tanh(gain) msg, gated on [norm(x); norm(msg)]: controls c0 .. c0 + n - 1 (n <= 3) of
+// x[i], msg[i], independent of each other, step by step (each its own scratch)
+static void controls(pass *b, const ink2_layer *l, int c0, int n, const uint32_t *x, const uint32_t *msg) {
     struct ink2_gpu *ig = b->ig; uint32_t E = b->m->E; int T = b->T;
-    rmsn(b, x, E, ig->G, 2 * E, NONE, 1e-6f, T);
-    rmsn(b, msg, E, ig->G + E, 2 * E, NONE, 1e-6f, T);
-    matmul(b, &l->ctrl_down[c], ig->G, ig->Z, T, 0, 0);
-    matmul(b, &l->ctrl_gain[c], ig->Z, ig->GA, T, 0, 0);
-    matmul(b, &l->ctrl_forget[c], ig->Z, ig->FG, T, 0, 0);
-    ICTL p = { .T = T, .E = E, .x_off = x, .m_off = msg, .gain_off = ig->GA, .fg_off = ig->FG };
-    bind(b, 0, b->g->act); ARGS(b, 1, p);
-    grid(b, b->g->ink_ctrl, (NSUInteger)T * E);
+    par_begin(b);
+    for (int i = 0; i < n; i++) { rmsn(b, x[i], E, ig->G[i], 2 * E, NONE, 1e-6f, T); rmsn(b, msg[i], E, ig->G[i] + E, 2 * E, NONE, 1e-6f, T); }
+    par_begin(b);
+    for (int i = 0; i < n; i++) matmul(b, &l->ctrl_down[c0 + i], ig->G[i], ig->Z[i], T, 0, 0);
+    par_begin(b);
+    for (int i = 0; i < n; i++) { matmul(b, &l->ctrl_gain[c0 + i], ig->Z[i], ig->GA[i], T, 0, 0); matmul(b, &l->ctrl_forget[c0 + i], ig->Z[i], ig->FG[i], T, 0, 0); }
+    par_begin(b);
+    for (int i = 0; i < n; i++) {
+        ICTL p = { .T = T, .E = E, .x_off = x[i], .m_off = msg[i], .gain_off = ig->GA[i], .fg_off = ig->FG[i] };
+        bind(b, 0, b->g->act); ARGS(b, 1, p);
+        grid(b, b->g->ink_ctrl, (NSUInteger)T * E);
+    }
+    par_end(b);
 }
 
 // one layer visit, as layer_fwd in inkling2.c: physical layer il at depth ip, cache slot s; msgs: loop pass > 0
@@ -156,10 +167,14 @@ static void layer_enc(pass *b, int il, int ip, int s, uint32_t *blocks, int *nb,
     stage(b, 0, "pre");
     int mixed = l->attn_res_query.d != NULL;
     if (mixed) mix(b, blocks, *nb, ig->cur, so->attn_q, l->swa ? 1 : 3, nx, ig->X, T);
-    if (msgs) for (int j = 0; j < 3; j++) control(b, l, j, xj[j], ig->msgs + j * TE);
+    uint32_t mj[3] = { ig->msgs, ig->msgs + TE, ig->msgs + 2 * TE };
+    if (msgs) controls(b, l, 0, 3, xj, mj);
+    par_begin(b);
     for (int j = 0; j < nx; j++) rmsn(b, mixed ? xj[j] : ig->cur, E, xj[j], E, l->swa ? so->attn_norm : so->qkv_norm[j], m->eps, T);
 
+    par_end(b);
     stage(b, 1, "in mix/ctl");
+    par_begin(b);
     matmul(b, &l->wq, xj[0], ig->q, T, 0, 0);
     matmul(b, &l->wk, xj[1], ig->k, T, 0, 0);
     matmul(b, &l->wv, xj[2], ig->v, T, 0, 0);
@@ -167,9 +182,12 @@ static void layer_enc(pass *b, int il, int ip, int s, uint32_t *blocks, int *nb,
     matmul(b, &l->sink, xj[0], ig->sink, T, 0, 0);
     matmul(b, &l->gate, xj[0], ig->gt, T, 0, 0);
     if (!l->swa) { matmul(b, &l->k_conv_proj, xj[1], ig->dk, T, 0, 0); matmul(b, &l->v_conv_proj, xj[2], ig->dv, T, 0, 0); }
+    par_end(b);
     stage(b, 2, "proj");
+    par_begin(b);
     conv(b, ig->k, KD, KV, l->swa ? NONE : ig->dk, so->k_conv, st);
     conv(b, ig->v, KD, KV, l->swa ? NONE : ig->dv, so->v_conv, st + (K - 1) * KD);
+    par_end(b);
     IATT ap = { .T = T, .pos0 = b->pos0, .H = H, .KV = KV, .D = m->D, .R = m->n_rel, .ext = l->swa ? m->n_swa : m->rel_extent,
                 .n_swa = l->swa ? m->n_swa : 0, .cells = ig->cells[s], .q_off = ig->q, .k_off = ig->k, .v_off = ig->v,
                 .r_off = ig->r, .sink_off = ig->sink, .gt_off = ig->gt, .att_off = ig->att, .qc_off = so->q_clip,
@@ -208,7 +226,8 @@ static void layer_enc(pass *b, int il, int ip, int s, uint32_t *blocks, int *nb,
 
     stage(b, 5, "wo/post");
     mix(b, blocks, *nb, ig->cur, so->ffn_q, 1, 1, ig->F, T);
-    if (msgs) control(b, l, 3, ig->F, ig->msgs + 3 * TE);
+    uint32_t fx = ig->F, fm = ig->msgs + 3 * TE;
+    if (msgs) controls(b, l, 3, 1, &fx, &fm);
     rmsn(b, ig->F, E, ig->F, E, so->ffn_norm, m->eps, T);
     stage(b, 6, "ffn mix");
     matmul(b, &l->gate_inp, ig->F, ig->lg, T, 0, 1);
@@ -337,7 +356,9 @@ static void alloc_scratch(struct ink2_gpu *ig, ink2 *m) {
     size_t Tm = INK_T, E = m->E, QD = (size_t)m->n_head * m->D, KD = (size_t)m->n_kv * m->D, K = m->n_used, top = 0;
     ig->cur = region(&top, Tm * E); ig->prelude = region(&top, Tm * E); ig->bank_out = region(&top, Tm * E);
     ig->X = region(&top, 3 * Tm * E); ig->msgs = region(&top, 4 * Tm * E);
-    ig->G = region(&top, Tm * 2 * E); ig->Z = region(&top, Tm * m->rank); ig->GA = region(&top, Tm * E); ig->FG = region(&top, Tm * E);
+    for (int i = 0; i < 3; i++) {   // one per control run side by side
+        ig->G[i] = region(&top, Tm * 2 * E); ig->Z[i] = region(&top, Tm * m->rank); ig->GA[i] = region(&top, Tm * E); ig->FG[i] = region(&top, Tm * E);
+    }
     ig->q = region(&top, Tm * QD); ig->k = region(&top, Tm * KD); ig->v = region(&top, Tm * KD);
     ig->r = region(&top, Tm * m->n_rel * m->n_head); ig->sink = region(&top, Tm * m->n_head); ig->gt = region(&top, Tm * QD);
     ig->dk = region(&top, Tm * m->conv_k * m->n_kv); ig->dv = region(&top, Tm * m->conv_k * m->n_kv);
