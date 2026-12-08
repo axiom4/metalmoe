@@ -4,7 +4,7 @@
 # -ablated applies the uncensored directional-ablation edit (METALMOE_ABLATE).
 # The server keeps running after claude exits (its prompt cache stays warm); stop it with: tools/cc.sh stop
 set -euo pipefail
-cd "$(dirname "$0")/.."
+root=$(cd "$(dirname "$(realpath "$0")")/.." && pwd)   # the repo; claude runs in the current directory
 
 mode=${1:-}
 case "$mode" in
@@ -44,7 +44,7 @@ if pgrep -f build/metalmoe_server > /dev/null; then
 else
   mkdir -p "$HOME/.cache"
   log="$HOME/.cache/metalmoe-$mode.log"
-  nohup "${srv[@]}" -p $port -c $ctx >> "$log" 2>&1 &
+  (cd "$root" && exec nohup "${srv[@]}" -p $port -c $ctx >> "$log" 2>&1) &
   echo "$! $mode" > "$pidf"
   echo "server starting (log: $log)"
   for _ in $(seq 600); do up && break; kill -0 $! 2>/dev/null || { tail -5 "$log"; exit 1; }; sleep 1; done
