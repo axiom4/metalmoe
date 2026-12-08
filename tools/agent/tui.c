@@ -1222,13 +1222,15 @@ void tui_pump(void) {
     in_keys = 0;
     if (changed || winch || now_s() - last_draw > 0.1) tui_redraw();
 }
+char *tui_take_queued(void) {   // the queued messages joined, NULL if none
+    if (!nq) return NULL;
+    sb s = {0};
+    for (int i = 0; i < nq; i++) { if (i) sb_puts(&s, "\n\n"); sb_puts(&s, qd[i]); free(qd[i]); }
+    nq = 0;
+    return s.p;
+}
 char *tui_input(void) {
-    if (nq) {   // the queued messages go together
-        sb s = {0};
-        for (int i = 0; i < nq; i++) { if (i) sb_puts(&s, "\n\n"); sb_puts(&s, qd[i]); free(qd[i]); }
-        nq = 0;
-        return s.p;
-    }
+    if (nq) return tui_take_queued();   // the queued messages go together
     for (;;) {
         tui_redraw();
         key k;

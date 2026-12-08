@@ -329,7 +329,7 @@ static const char *CMD[][2] = {
     { "mode", "permission mode [bypassPermissions (auto)|plan|default|acceptEdits]" }, { "permissions", "show permission rules" },
     { "mcp", "MCP servers and tools" }, { "hooks", "configured hooks" }, { "agents", "custom subagents" },
     { "memory", "loaded AGENTS.md / CLAUDE.md files" }, { "context", "context usage" }, { "todos", "the todo list" },
-    { "init", "write an AGENTS.md for this project" }, { "status", "server, model, session" }, { "exit", "quit" },
+    { "init", "write an AGENTS.md for this project" }, { "loop", "work on a goal alone until it is done <goal>" }, { "status", "server, model, session" }, { "exit", "quit" },
 };
 enum { NCMD_BUILTIN = sizeof CMD / sizeof *CMD };
 static const char **cmd_names, **cmd_descs; static int ncmds;
@@ -342,7 +342,8 @@ static void commands_load(void) {
     for (int i = 0; i < ncustom; i++) cmd_names[NCMD_BUILTIN + i] = customs[i].name, cmd_descs[NCMD_BUILTIN + i] = customs[i].description ? customs[i].description : "custom command";
     tui_set_commands(cmd_names, cmd_descs, ncmds);
 }
-static void run_prompt(const char *text, const char *shown);
+static int run_prompt(const char *text, const char *shown);
+static void run_loop(const char *goal, const char *shown);
 static void new_session(const char *source) {
     session_save(&MAIN.msgs, &g_todos);
     jfree(&MAIN.msgs); MAIN.msgs = jarr(); MAIN.ctx_used = 0;
@@ -437,7 +438,8 @@ static int slash(const char *line) {   // 1: handled; 0: not a command; -1: exit
     } else if (!strcmp(name, "status")) {
         sb_printf(&o, "Server: %s\nModel: %s\nSession: %s\nDirectory: %s\nPermission mode: %s\nContext window: %d, output limit: %d",
                   C.base_url, C.model, C.session_id, C.cwd, mode_name(C.mode), C.ctx, C.max_out);
-    } else if (!strcmp(name, "init")) {
+    } else if (!strcmp(name, "loop")) { free(o.p); run_loop(args, line); return 1; }
+    else if (!strcmp(name, "init")) {
         free(o.p);
         run_prompt("Analyze this codebase and write an AGENTS.md file in the working directory for future agents working in this "
                    "repository. Include: the commands to build, lint and test (and to run a single test); the high-level architecture "
@@ -478,12 +480,13 @@ static void attach_files(const char *text, sb *o) {
         free(p); free(t);
     }
 }
-static void run_prompt(const char *text, const char *shown) {
+// shown: the transcript's text for the prompt ("": none); returns conv_run's result, -1 when a hook blocks the prompt
+static int run_prompt(const char *text, const char *shown) {
     double t0 = mono();
-    tui_add(E_USER, 0, shown ? shown : text);
+    if (!shown || *shown) tui_add(E_USER, 0, shown ? shown : text);
     jv hin = jobj(); jset(&hin, "prompt", jstrv(text));
     hook_out h = hooks_run("UserPromptSubmit", NULL, &hin); jfree(&hin);
-    if (h.block || h.stop) { tui_add(E_WARN, 0, h.reason ? h.reason : "Prompt blocked by a UserPromptSubmit hook."); hook_out_free(&h); return; }
+    if (h.block || h.stop) { tui_add(E_WARN, 0, h.reason ? h.reason : "Prompt blocked by a UserPromptSubmit hook."); hook_out_free(&h); return -1; }
     add_user(&MAIN, text_block(text));
     sb rem = {0};
     if (pending_ctx) { sb_printf(&rem, "%s\n", pending_ctx); free(pending_ctx); pending_ctx = NULL; }
@@ -495,10 +498,53 @@ static void run_prompt(const char *text, const char *shown) {
     free(rem.p);
     hook_out_free(&h);
     g_interrupt = 0;
-    conv_run(&MAIN);
+    int rc = conv_run(&MAIN);
     g_interrupt = 0;
     char *br = git_branch(); tui_stats(-1, mono() - t0, br ? br : ""); free(br);
     session_save(&MAIN.msgs, &g_todos);
+    return rc;
+}
+
+// ---------------------------------------------------------------- /loop: work on a goal without the user until it is done
+// The model ends with GOAL COMPLETE or GOAL BLOCKED; otherwise the harness sends it back to work. Stops on Esc, an
+// error, LOOP_MAX turns, or two turns in a row without a tool call (the model is not getting anywhere).
+#define LOOP_MAX 50
+static int tool_calls_since(int from) {
+    int n = 0;
+    for (int i = from; i < MAIN.msgs.n; i++) {
+        jv *c = jget(&MAIN.msgs.a[i], "content");
+        if (strcmp(jgets(&MAIN.msgs.a[i], "role"), "assistant") || !c || c->t != J_ARR) continue;
+        for (int k = 0; k < c->n; k++) { const char *ty = jgets(&c->a[k], "type"); n += ty && !strcmp(ty, "tool_use"); }
+    }
+    return n;
+}
+static void run_loop(const char *goal, const char *shown) {
+    if (!*goal) { tui_notice("Usage: /loop <goal> · the agent works on it alone until it is done (Esc stops)"); return; }
+    char *text = xasprintf("%s\n\n<system-reminder>\nAutonomous mode: work on this goal on your own until it is fully done, "
+                           "without asking the user anything; decide reasonable details yourself. Verify the result (build, tests, "
+                           "running it). When the goal is complete and verified, end your last message with the line GOAL COMPLETE. "
+                           "If it cannot be done, end with GOAL BLOCKED: and the reason.\n</system-reminder>", goal);
+    int idle = 0;
+    for (int it = 1; it <= LOOP_MAX; it++) {
+        int start = MAIN.msgs.n;
+        int rc = run_prompt(text, it == 1 ? shown : "");
+        free(text); text = NULL;
+        if (rc) { tui_notice("Loop stopped after %d turn%s%s.", it, it > 1 ? "s" : "", rc == -2 ? " (interrupted)" : ""); return; }
+        char *last = last_text(&MAIN);
+        int done = last && strstr(last, "GOAL COMPLETE"), blocked = last && strstr(last, "GOAL BLOCKED");
+        free(last);
+        if (done || blocked) { tui_notice("Loop: goal %s after %d turn%s.", done ? "complete" : "blocked", it, it > 1 ? "s" : ""); return; }
+        idle = tool_calls_since(start) ? 0 : idle + 1;
+        if (idle >= 2) { tui_notice("Loop stopped: two turns without any tool call and no GOAL COMPLETE."); return; }
+        char *user = tui_take_queued();   // messages typed meanwhile go with the next turn
+        tui_notice("Loop: turn %d of at most %d · Esc stops", it + 1, LOOP_MAX);
+        text = xasprintf("%s%s<system-reminder>\nAutonomous mode, turn %d: the goal is not marked complete. Goal: %s\n"
+                         "Check what is left, do it, and verify it. End with GOAL COMPLETE when done, or GOAL BLOCKED: and the "
+                         "reason.\n</system-reminder>", user ? user : "", user ? "\n\n" : "", it + 1, goal);
+        if (user) { tui_add(E_USER, 0, user); free(user); }
+    }
+    free(text);
+    tui_notice("Loop stopped after %d turns (the limit).", LOOP_MAX);
 }
 
 // ---------------------------------------------------------------- rewind (Esc Esc): back to an earlier prompt

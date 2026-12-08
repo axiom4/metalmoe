@@ -117,7 +117,8 @@ void tui_set_commands(const char **names, const char **descs, int n);   // slash
 void tui_clear(void);                    // empties the log
 void tui_set_input(const char *s);       // the editor's text (rewind puts the chosen prompt back)
 void tui_stats(double tok_s, double turn_s, const char *branch);   // status line: <0 or NULL keeps the value
-void tui_stream_tick(void);              // one streamed chunk: the spinner counts them as tokens
+void tui_stream_tick(void);
+char *tui_take_queued(void);             // messages typed while busy, joined; NULL if none              // one streamed chunk: the spinner counts them as tokens
 extern int tui_active;
 extern int tui_mode_changed;   // Shift+Tab cycled C.mode
 extern int tui_rewind;         // Esc Esc on an empty input: tui_input returned "" to ask for the rewind dialog
