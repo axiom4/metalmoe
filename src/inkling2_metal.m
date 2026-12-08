@@ -400,7 +400,7 @@ int ink2_gpu_init(ink2 *m) {
     int pushes = 0;   // residual streams stored per token: one per block start, loop passes included
     for (int ip = 0; ip < m->n_phys; ip++) pushes += ip % m->block == 0;
     for (int ip = m->loop_start; ip < m->loop_end; ip++) pushes += (m->n_pass - 1) * (ip % m->block == 0);
-    if (m->D != 128 || m->n_rel > 16 || (m->n_swa + INK_T) % 32 || m->n_head / m->n_kv > 32 || m->n_expert > 256 || m->conv_k > 8 || m->E % 4 || pushes > INK_MAXB) {
+    if (m->D != 128 || m->n_rel > 16 || (m->n_swa + INK_T) % 64 || m->n_head / m->n_kv > 32 || m->n_expert > 256 || m->conv_k > 8 || m->E % 4 || pushes > INK_MAXB) {
         fprintf(stderr, "inkling2 GPU: unsupported sizes (head dim, relative dims, experts, conv width or depth)\n");
         return -1;
     }

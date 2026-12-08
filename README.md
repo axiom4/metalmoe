@@ -448,7 +448,7 @@ curl -L -o models/Inkling-2-Mini-UD-Q4_K_M.gguf \
 ```
 
 Measured: 50 tokens (chat markup, code, digits, accented capitals), tokens identical to llama.cpp, logits corr 1.00000
-at every position, 0.49 s per token on the CPU. Metal vs CPU (`ink2_gpu_test`): relative logit error 2-5%, the same
+at every position, 0.49 s per token on the CPU. Metal vs CPU (`ink2_gpu_test`): relative logit error 2-10%, the same
 top token; the CPU path keeps K/V in f32, and the int8 rounding moves near-tied router choices (2-4e-4 with a half
 cache). Perplexity is unchanged (256 tokens of this repo's sources scored in teacher-forced decode: 1.451 half vs 1.446
 int8 after 512 tokens, 1.161 vs 1.165 after 16000). Metal at 2610 tokens (`INK2_GPU=1 ink2_logits_test`): the same top token as llama.cpp at the 9 positions
@@ -548,7 +548,7 @@ Most tests take the first model shard; the ones marked llama.cpp need it install
 | `split_bench model file` | decode attention split-K settings at long context |
 | `tok_test model [files]` | tokenizer vs llama.cpp (llama.cpp) |
 | `ink2_logits_test model [prompt]` | Inkling 2: tokens vs `llama_tokenize`, CPU path vs llama.cpp per position; `INK2_GPU=1`: Metal path on a 2610-token prompt, one block call then 8 decode steps (llama.cpp) |
-| `ink2_gpu_test model [n]` | Inkling 2: Metal vs CPU path, prompt block then n decode steps; `bench`: GPU only, 2048-token prefill and 64 decode steps; `snap`: snapshot restores (after the SWA ring wrapped, after another sequence, through a file) give bit-identical logits |
+| `ink2_gpu_test model [n]` | Inkling 2: Metal vs CPU path, prompt block then n decode steps; `bench`: GPU only, 2048-token prefill and 64 decode steps; `attn`: one 3001-token prefill vs 3000 + a decode step (prefill and decode attention kernels, rel err under 1e-3); `snap`: snapshot restores (after the SWA ring wrapped, after another sequence, through a file) give bit-identical logits |
 | `logits_test model [prompt]` | CPU path vs llama.cpp per position; `METALMOE_GPU=1`: Metal path (llama.cpp) |
 | `ref_prefill_test model file` | blocked prefill vs llama.cpp batched, last-token logits (llama.cpp) |
 | `vision_test model mmproj image [prompt]` | image embeddings vs mtmd on the same pixels, then the logits after a prompt with the image (llama.cpp); a prompt without `<__media__>` gives the text-only baseline. Measured on a 640x488 photo: embeddings corr 0.9994, logits corr 0.961 and the same top token, as the 405-token text-only baseline (0.961) |
