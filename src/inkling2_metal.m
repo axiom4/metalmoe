@@ -378,6 +378,9 @@ static void alloc_scratch(struct ink2_gpu *ig, ink2 *m) {
     if (!g->act || !g->I || !g->xh) { fprintf(stderr, "inkling2 GPU: scratch allocation failed\n"); exit(1); }
 }
 
+// bytes of one K/V cache cell: per kv head D int8 + D / 32 half scales (IKR in the kernels)
+static size_t kv_row(ink2 *m) { return (size_t)m->n_kv * (m->D + m->D / 16); }
+
 static void alloc_state(struct ink2_gpu *ig, ink2 *m) {
     gpu *g = &ig->g;
     size_t KD = (size_t)m->n_kv * m->D;
@@ -387,8 +390,8 @@ static void alloc_state(struct ink2_gpu *ig, ink2 *m) {
         int il = s < m->n_phys ? s : m->loop_start + (s - m->n_phys) % (m->loop_end - m->loop_start);
         ig->cells[s] = m->L[il].swa && m->n_swa + INK_T < m->n_ctx ? m->n_swa + INK_T : m->n_ctx;
         // shared: snapshots copy rows with memcpy
-        ig->kc[s] = [g->dev newBufferWithLength:2 * KD * ig->cells[s] options:MTLResourceStorageModeShared];
-        ig->vc[s] = [g->dev newBufferWithLength:2 * KD * ig->cells[s] options:MTLResourceStorageModeShared];
+        ig->kc[s] = [g->dev newBufferWithLength:kv_row(m) * ig->cells[s] options:MTLResourceStorageModeShared];
+        ig->vc[s] = [g->dev newBufferWithLength:kv_row(m) * ig->cells[s] options:MTLResourceStorageModeShared];
         if (!ig->kc[s] || !ig->vc[s]) { fprintf(stderr, "inkling2 GPU: K/V cache allocation failed (n_ctx %d)\n", m->n_ctx); exit(1); }
     }
 }
@@ -435,14 +438,14 @@ static int snap_rows(ink2 *m, int s, int n, int kv, int *p0) {
 }
 static size_t snap_len(ink2 *m, int n, int kv) {
     struct ink2_gpu *ig = m->gpu;
-    size_t len = ig->cst.length, rb = 2 * (size_t)m->n_kv * m->D;
+    size_t len = ig->cst.length, rb = kv_row(m);
     for (int s = 0; s < m->n_slot; s++) { int p0; len += 2 * rb * snap_rows(m, s, n, kv, &p0); }
     return len;
 }
 // save: state -> d; else d -> state
 static void snap_copy(ink2 *m, uint8_t *d, int n, int kv, int save) {
     struct ink2_gpu *ig = m->gpu;
-    size_t rb = 2 * (size_t)m->n_kv * m->D;
+    size_t rb = kv_row(m);
     if (save) memcpy(d, ig->cst.contents, ig->cst.length); else memcpy(ig->cst.contents, d, ig->cst.length);
     d += ig->cst.length;
     for (int s = 0; s < m->n_slot; s++) {

@@ -172,9 +172,9 @@ What differs from Qwen4:
 
 - No MTP file and no `-v` (the server refuses both); image blocks become a placeholder. `METALMOE_EXPERT_CACHE_GB`
   does not apply: the 16.6 GB file is mapped whole, so keep other models' servers stopped on a 36 GB machine.
-- Memory: K/V about 32 KB per position on the 8 full-attention layer visits (4.3 GB at 131072), plus 0.25 GB of
-  sliding-window rings. A checkpoint is about 0.16 GB, a stashed system prompt about 0.7 GB at 16k tokens (also the
-  size of each `-s` file).
+- Memory: the K/V cache is int8 (a half scale per 32 values), about 17 KB per position on the 8 full-attention layer
+  visits (2.3 GB at 131072), plus 0.13 GB of sliding-window rings. A checkpoint is about 0.09 GB, a stashed system
+  prompt about 0.4 GB at 16k tokens (also the size of each `-s` file; files from the earlier half cache are refused).
 - `ANTHROPIC_MODEL` is only echoed back; any name works. A name with `haiku` still turns thinking off for side
   requests, as with Qwen4.
 - Thinking effort: `-e` and the request map to the template's effort line (off 0, low 0.2, high 0.9, xhigh 0.99).
@@ -448,14 +448,16 @@ curl -L -o models/Inkling-2-Mini-UD-Q4_K_M.gguf \
 ```
 
 Measured: 50 tokens (chat markup, code, digits, accented capitals), tokens identical to llama.cpp, logits corr 1.00000
-at every position, 0.49 s per token on the CPU. Metal vs CPU (`ink2_gpu_test`): relative logit error 2-4e-4, the same
-top token. Metal at 2610 tokens (`INK2_GPU=1 ink2_logits_test`): the same top token as llama.cpp at the 9 positions
+at every position, 0.49 s per token on the CPU. Metal vs CPU (`ink2_gpu_test`): relative logit error 2-5%, the same
+top token; the CPU path keeps K/V in f32, and the int8 rounding moves near-tied router choices (2-4e-4 with a half
+cache). Perplexity is unchanged (256 tokens of this repo's sources scored in teacher-forced decode: 1.451 half vs 1.446
+int8 after 512 tokens, 1.161 vs 1.165 after 16000). Metal at 2610 tokens (`INK2_GPU=1 ink2_logits_test`): the same top token as llama.cpp at the 9 positions
 compared, corr 0.994-0.998. Compared at every position on that repetitive prompt (numbered lines), llama.cpp is not a
 stable reference: its logits leave ours (corr down to 0.71) from position 1 on its CPU backend, from 47 or 87 on
 Metal depending on its context size, while our CPU and Metal paths agree (router near ties, see Known limits, are a
 likely cause). Speed (M5 Max, `ink2_gpu_test bench`): prefill 1200
-tok/s at 2048 tokens, decode 25 ms per token (48 layer visits); at 32768 tokens (`INK2_BENCH_N=32768`) prefill 950
-tok/s, decode 30 ms per token (decode attention split over the keys, one load per key for the 3 heads of a KV head). In the server: tool calls and the prompt cache work
+tok/s at 2048 tokens, decode 22 ms per token (48 layer visits); at 32768 tokens (`INK2_BENCH_N=32768`) prefill 920
+tok/s, decode 25 ms per token (decode attention split over the keys, one load per key for the 3 heads of a KV head). In the server: tool calls and the prompt cache work
 with Claude Code's request format (a reply re-rendered as the next prompt hits the cache to its last token).
 
 Uncensored: [OpenUncensored/Inkling-2-Mini-Uncensored](https://huggingface.co/OpenUncensored/Inkling-2-Mini-Uncensored)

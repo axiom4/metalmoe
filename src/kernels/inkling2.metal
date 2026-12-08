@@ -1,6 +1,9 @@
 // ---------------------------------------------------------------- Inkling 2 (host: src/inkling2_metal.m)
 // Same math as the CPU reference src/inkling2.c, over a block of T tokens. A: activations, S: small f32 weights.
 
+// K/V cache record per (cell, kv head): D == 128 int8, then 4 half scales, one per 32 dims (host: kv_row)
+#define IKR 136
+
 // y[t] = x[t] / rms(x[t]) * g; threadgroup t (in place when y == x)
 kernel void ink_rms(device float *A [[buffer(0)]], device const float *S [[buffer(1)]], constant IRMS &p [[buffer(2)]],
                     uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
@@ -76,9 +79,9 @@ kernel void ink_conv(device float *A [[buffer(0)]], device const float *S [[buff
 
 // threadgroup (head, t), one simdgroup. Query heads: q and r scaled per channel, L2-clipped, times tau (full layers).
 // Also q as half into qh [kv head][t][q head of the group][D] for ink_fa.
-// KV heads (head >= H): k L2-clipped, v RMS-normed, both into the cache cell of the position.
-kernel void ink_qk(device float *A [[buffer(0)]], device const float *S [[buffer(1)]], device half *kc [[buffer(2)]],
-                   device half *vc [[buffer(3)]], constant IATT &p [[buffer(4)]], device half *qhb [[buffer(5)]],
+// KV heads (head >= H): k L2-clipped, v RMS-normed, both into the cache cell of the position as int8 (IKR).
+kernel void ink_qk(device float *A [[buffer(0)]], device const float *S [[buffer(1)]], device char *kc [[buffer(2)]],
+                   device char *vc [[buffer(3)]], constant IATT &p [[buffer(4)]], device half *qhb [[buffer(5)]],
                    uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
     uint h = tg.x, t = tg.y, D = p.D, pos = p.pos0 + t;
     if (h < p.H) {
@@ -99,8 +102,15 @@ kernel void ink_qk(device float *A [[buffer(0)]], device const float *S [[buffer
     float kk = 0, vv = 0;
     for (uint i = lane; i < D; i += 32) { kk += k[i] * k[i]; vv += v[i] * v[i]; }
     float sk = p.qk_clip / max(sqrt(simd_sum(kk)), p.qk_clip), sv = rsqrt(simd_sum(vv) / D + p.eps);
-    ulong cell = ((ulong)(pos % p.cells) * p.KV + h) * D;
-    for (uint i = lane; i < D; i += 32) { kc[cell + i] = half(k[i] * sk); vc[cell + i] = half(v[i] * sv); }
+    ulong rec = ((ulong)(pos % p.cells) * p.KV + h) * IKR;
+    for (uint i = 0; i < 4; i++)
+        for (uint c = 0; c < 2; c++) {
+            device char *q8 = (c ? vc : kc) + rec;
+            float x = c ? v[lane + 32 * i] * sv : k[lane + 32 * i] * sk;
+            half hs = half(simd_max(abs(x)) / 127.0f);
+            q8[lane + 32 * i] = hs > 0 ? char(clamp(rint(x / float(hs)), -127.0f, 127.0f)) : 0;
+            if (lane == 0) ((device half *)(q8 + 128))[i] = hs;
+        }
 }
 
 // threadgroup (head, IQB tokens), ns simdgroups splitting the keys; each simdgroup runs the block's IQB queries on every
@@ -108,8 +118,8 @@ kernel void ink_qk(device float *A [[buffer(0)]], device const float *S [[buffer
 // (0 at dist >= ext); the sink is one more logit, sink[h], with a zero value. Output times sigmoid(gate). D <= 128.
 // shortcut: no tiling over heads sharing a KV head or over more queries; prefill at long contexts is attention-bound
 #define IQB 4
-kernel void ink_attn(device float *A [[buffer(0)]], device const float *S [[buffer(1)]], device const half *kc [[buffer(2)]],
-                     device const half *vc [[buffer(3)]], constant IATT &p [[buffer(4)]],
+kernel void ink_attn(device float *A [[buffer(0)]], device const float *S [[buffer(1)]], device const char *kc [[buffer(2)]],
+                     device const char *vc [[buffer(3)]], constant IATT &p [[buffer(4)]],
                      uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                      uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
                      uint ns [[simdgroups_per_threadgroup]]) {
@@ -124,9 +134,10 @@ kernel void ink_attn(device float *A [[buffer(0)]], device const float *S [[buff
         m[j] = sg == 0 ? A[p.sink_off + t * p.H + h] : -INFINITY; l[j] = sg == 0 ? 1.0f : 0.0f;
     }
     for (uint ps = p0 + sg; ps < pos0 + nq; ps += ns) {
-        ulong cell = ((ulong)(ps % p.cells) * p.KV + g) * D;
+        ulong rec = ((ulong)(ps % p.cells) * p.KV + g) * IKR;
         float kv[4], vv[4];
-        for (uint i = 0; i < nd; i++) { kv[i] = float(kc[cell + lane + 32 * i]); vv[i] = float(vc[cell + lane + 32 * i]); }
+        float4 ks = float4(*(device const half4 *)(kc + rec + 128)), vs = float4(*(device const half4 *)(vc + rec + 128));
+        for (uint i = 0; i < nd; i++) { kv[i] = float(kc[rec + lane + 32 * i]) * ks[i]; vv[i] = float(vc[rec + lane + 32 * i]) * vs[i]; }
         for (uint j = 0; j < IQB; j++) {
             uint pos = pos0 + j, dist = pos - ps;
             if (j >= nq || ps > pos || (p.n_swa && dist >= p.n_swa)) continue;   // uniform over the simdgroup
@@ -160,8 +171,8 @@ kernel void ink_attn(device float *A [[buffer(0)]], device const float *S [[buff
 // reduction; the 4 x simdgroups partials merge into one (m, l, o[D]) per (head, split) at part_off. ink_attn_comb
 // merges the splits with the sink (m = sink, l = 1) and applies the gate. D == 128, R <= 16.
 #define IDG 3
-kernel void ink_attn_dec(device float *A [[buffer(0)]], device const float *S [[buffer(1)]], device const half *kc [[buffer(2)]],
-                         device const half *vc [[buffer(3)]], constant IATT &p [[buffer(4)]],
+kernel void ink_attn_dec(device float *A [[buffer(0)]], device const float *S [[buffer(1)]], device const char *kc [[buffer(2)]],
+                         device const char *vc [[buffer(3)]], constant IATT &p [[buffer(4)]],
                          uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                          uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
                          uint ns [[simdgroups_per_threadgroup]]) {
@@ -179,9 +190,13 @@ kernel void ink_attn_dec(device float *A [[buffer(0)]], device const float *S [[
         m[j] = -INFINITY; l[j] = 0;
     }
     for (uint ps = a + sg * 4 + kq; ps < e; ps += nr) {   // a lane group whose key is past e idles (no shuffle crosses groups)
-        ulong cell = ((ulong)(ps % p.cells) * p.KV + g) * 128 + 4 * li;
+        ulong rec = ((ulong)(ps % p.cells) * p.KV + g) * IKR;
         float4 kv[4], vv[4];
-        for (uint i = 0; i < 4; i++) { kv[i] = float4(*(device const half4 *)(kc + cell + 32 * i)); vv[i] = float4(*(device const half4 *)(vc + cell + 32 * i)); }
+        half4 ks = *(device const half4 *)(kc + rec + 128), vs = *(device const half4 *)(vc + rec + 128);
+        for (uint i = 0; i < 4; i++) {
+            kv[i] = float4(*(device const char4 *)(kc + rec + 4 * li + 32 * i)) * float(ks[i]);
+            vv[i] = float4(*(device const char4 *)(vc + rec + 4 * li + 32 * i)) * float(vs[i]);
+        }
         uint dist = pos - ps;
         float2 rb = dist < p.ext ? float2(2 * li < p.R ? S[p.rb_off + dist * p.R + 2 * li] : 0, 2 * li + 1 < p.R ? S[p.rb_off + dist * p.R + 2 * li + 1] : 0) : 0;
         for (uint j = 0; j < IDG; j++) {
@@ -221,21 +236,22 @@ kernel void ink_attn_comb(device float *A [[buffer(0)]], constant IATT &p [[buff
 }
 
 // Flash attention on the tensor units (prefill), after fa_t in attention.kernels. Threadgroup g: kv head g % KV,
-// IFA_BQ rows = QT tokens x G q heads. S = Q K^T and O += P V as matmul2d, Q, K, V read from device memory;
+// IFA_BQ rows = QT tokens x G q heads. S = Q K^T and O += P V as matmul2d; Q from device memory, each K/V tile
+// dequantized into threadgroup half first (thread tid: key tid / 4, 32-dim block tid % 4);
 // scores + relative bias, online softmax started from the sink (m = sink, l = 1). Thread tid owns row tid / 4,
 // columns (tid % 4) * 8 .. +8 of each score tile. Key tiles start at multiples of IFA_BK, so a tile never wraps the
 // ring (cells % IFA_BK == 0, checked by the host). D == 128, R <= 16.
 #define IFA_BQ 32
 #define IFA_BK 32
 #define IFA_D 128
-kernel void ink_fa(device float *A [[buffer(0)]], device const float *S [[buffer(1)]], device const half *kc [[buffer(2)]],
-                   device const half *vc [[buffer(3)]], constant IATT &p [[buffer(4)]], device const half *qh [[buffer(5)]],
+kernel void ink_fa(device float *A [[buffer(0)]], device const float *S [[buffer(1)]], device const char *kc [[buffer(2)]],
+                   device const char *vc [[buffer(3)]], constant IATT &p [[buffer(4)]], device const half *qh [[buffer(5)]],
                    uint g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     using namespace mpp::tensor_ops;
     threadgroup float ss[IFA_BQ * IFA_BK], rs[IFA_BQ];
-    threadgroup half ps[IFA_BQ * IFA_BK];
+    threadgroup half ps[IFA_BQ * IFA_BK], kt[IFA_BK * IFA_D], vt[IFA_BK * IFA_D];
     const int D = IFA_D;
-    uint G = p.H / p.KV, QT = IFA_BQ / G, KD = p.KV * D, QD = p.H * D;
+    uint G = p.H / p.KV, QT = IFA_BQ / G, QD = p.H * D;
     uint kh = g % p.KV, t0 = (g / p.KV) * QT, nt = min(QT, p.T - t0), rows = nt * G;
     uint r = tid >> 2, cq = (tid & 3) * 8;
     bool rlive = r < rows;
@@ -253,15 +269,24 @@ kernel void ink_fa(device float *A [[buffer(0)]], device const float *S [[buffer
     constexpr auto dO = matmul2d_descriptor(IFA_BQ, IFA_D, IFA_BK, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<dS, execution_simdgroups<4>> opS;
     matmul2d<dO, execution_simdgroups<4>> opO;
-    typedef tensor<device half, dextents<int32_t, 2>, tensor_inline> dev_t;
     typedef tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tg_t;
-    auto cO = opO.template get_destination_cooperative_tensor<tg_t, dev_t, float>();
+    auto cO = opO.template get_destination_cooperative_tensor<tg_t, tg_t, float>();
     for (uint16_t i = 0; i < cO.get_capacity(); i++) if (cO.is_valid_element(i)) cO[i] = 0;
 
     for (uint k0 = k_lo; k0 < n_max; k0 += IFA_BK) {
         int nk = (int)min((uint)IFA_BK, n_max - k0);
-        ulong cell = (ulong)(k0 % p.cells) * KD + kh * D;
-        dev_t tK((device half *)kc + cell, dextents<int32_t, 2>(D, nk), array<int32_t, 2>({1, (int)KD}));
+        if (r < (uint)nk) {
+            ulong rec = ((ulong)((k0 + r) % p.cells) * p.KV + kh) * IKR;
+            uint b = tid & 3;
+            float ks = ((device const half *)(kc + rec + 128))[b], vs = ((device const half *)(vc + rec + 128))[b];
+            for (uint i = 0; i < 8; i++) {
+                uint d = 32 * b + 4 * i;
+                *(threadgroup half4 *)(kt + r * D + d) = half4(float4(*(device const char4 *)(kc + rec + d)) * ks);
+                *(threadgroup half4 *)(vt + r * D + d) = half4(float4(*(device const char4 *)(vc + rec + d)) * vs);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        tg_t tK(kt, dextents<int32_t, 2>(D, nk), array<int32_t, 2>({1, D}));
         opS.run(tQ, tK, tS);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float s[8], mx = -INFINITY;
@@ -285,7 +310,7 @@ kernel void ink_fa(device float *A [[buffer(0)]], device const float *S [[buffer
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint16_t i = 0; i < cO.get_capacity(); i++) if (cO.is_valid_element(i)) cO[i] *= rs[cO.get_multidimensional_index(i)[1]];
         tg_t tP(ps, dextents<int32_t, 2>(nk, IFA_BQ), array<int32_t, 2>({1, IFA_BK}));
-        dev_t tV((device half *)vc + cell, dextents<int32_t, 2>(D, nk), array<int32_t, 2>({1, (int)KD}));
+        tg_t tV(vt, dextents<int32_t, 2>(D, nk), array<int32_t, 2>({1, D}));
         opO.run(tP, tV, cO);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
