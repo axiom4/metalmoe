@@ -1,0 +1,56 @@
+#!/bin/bash
+# Run Claude Code on a local model: tools/cc.sh qwen|inkling|qwen-ablated|inkling-ablated [claude args...]
+# Starts build/metalmoe_server in the background if it is not already listening, then runs claude.
+# -ablated applies the uncensored directional-ablation edit (METALMOE_ABLATE).
+# The server keeps running after claude exits (its prompt cache stays warm); stop it with: tools/cc.sh stop
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+mode=${1:-}
+case "$mode" in
+  qwen|qwen-ablated)
+    name=qwen4 abl=models/uncensored-edit.safetensors
+    srv=(./build/metalmoe_server models/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
+         models/mtp-Qwen4-35B-A3B-Q8_0.gguf -s "$HOME/.cache/metalmoe")
+    export METALMOE_EXPERT_CACHE_GB=8 ;;
+  inkling|inkling-ablated)
+    name=inkling abl=models/inkling-uncensored-edit.safetensors
+    srv=(./build/metalmoe_server models/Inkling-2-Mini-UD-Q4_K_M.gguf -s "$HOME/.cache/metalmoe-inkling") ;;
+  stop) pkill -f build/metalmoe_server && echo stopped || echo "no server"; exit 0 ;;
+  *)    echo "usage: $0 qwen|inkling|qwen-ablated|inkling-ablated|stop [claude args...]" >&2; exit 2 ;;
+esac
+shift
+unset METALMOE_ABLATE
+[[ $mode == *-ablated ]] && export METALMOE_ABLATE=$abl
+port=8090 ctx=131072
+pidf="$HOME/.cache/metalmoe-server.pid"   # "<pid> <mode>" of the server this script started
+up() { curl -s -o /dev/null -A generic-client "http://127.0.0.1:$port/"; }
+
+# The key: $METALMOE_KEY, else one kept in a private file.
+if [ -z "${METALMOE_KEY:-}" ]; then
+  kf="$HOME/.config/metalmoe/key"
+  [ -f "$kf" ] || { mkdir -p "${kf%/*}"; (umask 077; openssl rand -hex 16 > "$kf"); }
+  METALMOE_KEY=$(cat "$kf")
+fi
+export METALMOE_KEY
+
+# Two servers do not fit in 36 GB (swap, then GPU resets): a running one must be the one this script started
+# for the same mode (the ablation is an environment variable, invisible to pgrep).
+if pgrep -f build/metalmoe_server > /dev/null; then
+  read -r pid m < "$pidf" 2>/dev/null || pid=
+  if [ -z "$pid" ] || [ "$m" != "$mode" ] || ! kill -0 "$pid" 2>/dev/null || ! up; then
+    echo "another server runs (other model, mode or port): stop it first ($0 stop)" >&2; exit 1
+  fi
+else
+  mkdir -p "$HOME/.cache"
+  log="$HOME/.cache/metalmoe-$mode.log"
+  nohup "${srv[@]}" -p $port -c $ctx >> "$log" 2>&1 &
+  echo "$! $mode" > "$pidf"
+  echo "server starting (log: $log)"
+  for _ in $(seq 600); do up && break; kill -0 $! 2>/dev/null || { tail -5 "$log"; exit 1; }; sleep 1; done
+  up || { echo "server not up after 10 min" >&2; exit 1; }
+fi
+
+ANTHROPIC_BASE_URL=http://127.0.0.1:$port ANTHROPIC_AUTH_TOKEN="$METALMOE_KEY" ANTHROPIC_MODEL=$name \
+ANTHROPIC_DEFAULT_HAIKU_MODEL=$name CLAUDE_CODE_MAX_CONTEXT_TOKENS=$ctx CLAUDE_CODE_MAX_OUTPUT_TOKENS=16000 \
+API_TIMEOUT_MS=1800000 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 exec claude "$@"

@@ -94,6 +94,11 @@ ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen4 CLAUDE_CODE_MAX_CONTEXT_TOKENS=131072 CLAUDE
 API_TIMEOUT_MS=1800000 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 claude
 ```
 
+[tools/cc.sh](tools/cc.sh) `qwen|inkling[-ablated] [claude args]` does both (`-ablated`: with the uncensored edit, `METALMOE_ABLATE`): it starts the server in the background (port 8090
+for both, log in `~/.cache/metalmoe-<mode>.log`) unless it already listens, refuses while another server runs (other model
+or mode, or one it did not start), and starts Claude Code with the settings below. The key is `$METALMOE_KEY`, else one kept in
+`~/.config/metalmoe/key`. `tools/cc.sh stop` stops the server.
+
 Recommended settings, on a 36 GB machine:
 
 - `METALMOE_EXPERT_CACHE_GB=8`: the experts live in an 8 GB pool (see [Expert cache](#expert-cache)) instead of the
