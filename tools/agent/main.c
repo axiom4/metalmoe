@@ -178,6 +178,26 @@ static int compact(conv *cv, const char *instructions, int automatic) {
 }
 
 // ---------------------------------------------------------------- the agent loop
+// After TODO_NAG rounds of tool calls without TodoWrite while tasks are open, the results carry a reminder with the
+// list: local models start a list and then leave it stale.
+enum { TODO_NAG = 3 };
+static int todo_age;
+static void todo_nag(jv *results) {
+    int open = 0;
+    for (int i = 0; i < g_todos.n; i++) { const char *st = jgets(&g_todos.a[i], "status"); open += !st || strcmp(st, "completed"); }
+    if (!open || ++todo_age < TODO_NAG) return;
+    todo_age = 0;
+    sb o = {0};
+    sb_puts(&o, "<system-reminder>\nThe todo list was not updated in the last rounds of tool calls. If a task is done, call "
+                "TodoWrite now: mark it completed and the next one in_progress. Do not mention this reminder. Current list:\n");
+    for (int i = 0; i < g_todos.n; i++) {
+        const char *st = jgets(&g_todos.a[i], "status"), *c = jgets(&g_todos.a[i], "content");
+        sb_printf(&o, "[%s] %s\n", st ? st : "pending", c ? c : "");
+    }
+    sb_puts(&o, "</system-reminder>");
+    jappend(results, text_block(o.p)); free(o.p);
+}
+
 int conv_run(conv *cv) {
     int stop_hook_active = 0, cut = 0;
     for (;;) {
@@ -226,6 +246,7 @@ int conv_run(conv *cv) {
             jv res = jobj(); jset(&res, "type", jstrv("tool_result")); jset(&res, "tool_use_id", jstrv(jgets(b, "id") ? jgets(b, "id") : ""));
             if (stopped) { jset(&res, "content", jstrv("Not run: the turn was stopped before this call.")); jset(&res, "is_error", jboolv(1)); jappend(&results, res); continue; }
             jv empty = jobj(); jv *in = jget(b, "input") ? jget(b, "input") : &empty;
+            if (!cv->depth && jgets(b, "name") && !strcmp(jgets(b, "name"), "TodoWrite")) todo_age = -1;   // this round: 0
             tool_result t = tool_run(cv, jgets(b, "name") ? jgets(b, "name") : "", in, cv->depth);
             jfree(&empty);
             jset(&res, "content", jstrv(t.text));
@@ -236,6 +257,7 @@ int conv_run(conv *cv) {
         }
         api_resp_free(&r);
         if (ncalls) {
+            if (!cv->depth) todo_nag(&results);
             jv m = jobj(); jset(&m, "role", jstrv("user")); jset(&m, "content", results); jappend(&cv->msgs, m);
             if (stopped) return g_interrupt ? -2 : 0;
             continue;
