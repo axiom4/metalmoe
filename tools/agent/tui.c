@@ -1,7 +1,7 @@
 // Full-screen terminal UI: the alternate screen, a scrollable log (word-wrapped markdown with tables and highlighted
 // code), panels for the spinner, todos, queued messages and completion (slash commands, @files), a multi-line input
 // editor with a saved history (Ctrl+R searches it), find in the transcript (Ctrl+F), mouse selection that copies with
-// pbcopy, a status line and modal choices.
+// pbcopy, a status line and modal choices. On a wide terminal the latest reasoning streams in a sidebar on the right.
 // Single-threaded: while the model or a tool runs, tui_pump() is called from the I/O loops.
 #include "agent.h"
 #include <fcntl.h>
@@ -411,9 +411,13 @@ static void md_render(lines *L, const char *s, size_t n, const cells *p1, const 
 }
 
 // ---------------------------------------------------------------- the log
-typedef struct { int kind, depth; sb text; int cw, expanded; size_t clen; int cshow; lines cache; } entry;
+typedef struct { int kind, depth; sb text; int cw, expanded; size_t clen; int cshow, cside; lines cache;
+                 int sw; size_t slen; lines side; } entry;   // side: E_THINK wrapped for the sidebar, at width sw
 static entry *E; static int NE;
-static int show_all;   // Ctrl-O: results and thinking in full
+static int show_all;   // Ctrl-O: tool results in full
+// Ctrl-T hides the reasoning sidebar; side_now: it is drawn (thinking folds to a line in the log); side_scroll: lines
+// up from its end (the wheel over it); side_x: its first screen column (1-based), 0 when not drawn
+static int side_off, side_now, side_scroll, side_prev, side_x;
 static int scroll_lines, prev_total;
 
 // Edit and Write results: "+   12 code" lines on a green or red background, the code highlighted
@@ -437,9 +441,9 @@ static void diff_cells(cells *t, const char *s, size_t n) {
     }
 }
 static void entry_lines(entry *e, int width) {
-    if (e->cw == width && e->clen == e->text.n && e->cshow == show_all) return;
+    if (e->cw == width && e->clen == e->text.n && e->cshow == show_all && e->cside == side_now) return;
     lfree(&e->cache);
-    e->cw = width; e->clen = e->text.n; e->cshow = show_all;
+    e->cw = width; e->clen = e->text.n; e->cshow = show_all; e->cside = side_now;
     cells t = {0}, p1 = {0}, p2 = {0};
     for (int d = 0; d < e->depth; d++) { cadd(&p1, "    ", 4, 0); cadd(&p2, "    ", 4, 0); }
     const char *s = e->text.p ? e->text.p : ""; size_t n = e->text.n;
@@ -448,16 +452,27 @@ static void entry_lines(entry *e, int width) {
     switch (e->kind) {
     case E_USER: cadd(&p1, "> ", 2, A_BOLD | COL(C_GRAY)); cadd(&p2, "  ", 2, 0); cadd(&t, s, n, COL(C_GRAY)); break;
     case E_TEXT: cstr(&p1, "● ", 0); cadd(&p2, "  ", 2, 0); md_render(&all, s, n, &p1, &p2, width); break;
-    case E_THINK: cstr(&p1, "✻ ", A_DIM | A_ITAL); cadd(&p2, "  ", 2, 0); cadd(&t, s, n, A_DIM | A_ITAL); break;
+    case E_THINK:
+        cstr(&p1, "✻ ", A_DIM | A_ITAL); cadd(&p2, "  ", 2, 0);
+        if (side_now) cstr(&t, "Reasoning in the sidebar", A_DIM | A_ITAL);
+        else cadd(&t, s, n, A_DIM | A_ITAL);
+        break;
     case E_TOOL: {
         cstr(&p1, "● ", COL(C_GREEN)); cadd(&p2, "  ", 2, 0);
         const char *par = memchr(s, '(', n); size_t k = par ? (size_t)(par - s) : n;
         cadd(&t, s, k, A_BOLD); cadd(&t, s + k, n - k, A_DIM);
         break;
     }
-    case E_RESULT: case E_DIFF: case E_ERROR:
+    case E_RESULT: case E_DIFF: case E_ERROR: case E_TODO:
         cstr(&p1, "  ⎿  ", A_DIM); cadd(&p2, "     ", 5, 0);
         if (e->kind == E_ERROR) cadd(&t, s, n, COL(C_RED));
+        else if (e->kind == E_TODO)   // "k/n done", then a task a line: done struck through, the current one bold
+            for (size_t i = 0; i < n; ) {
+                const char *nl = memchr(s + i, '\n', n - i); size_t le = nl ? (size_t)(nl - s) : n;
+                unsigned a = !strncmp(s + i, "☒", 3) ? A_DIM | A_STRIKE : !strncmp(s + i, "▶", 3) ? A_BOLD : i ? 0 : A_DIM;
+                cadd(&t, s + i, le - i + (nl ? 1 : 0), a);
+                i = le + (nl ? 1 : 0);
+            }
         else if (e->kind == E_RESULT) cadd(&t, s, n, A_DIM);
         else diff_cells(&t, s, n);
         break;
@@ -468,7 +483,7 @@ static void entry_lines(entry *e, int width) {
     int keep = all.n;
     if (!show_all && e->kind == E_RESULT && all.n > 8) keep = 6;
     if (!show_all && e->kind == E_DIFF && all.n > 30) keep = 24;
-    if (!show_all && e->kind == E_THINK && all.n > 4) {   // the last lines: the reasoning as it moves on
+    if (e->kind == E_THINK && all.n > 4) {   // the last lines: the reasoning as it moves on (narrow terminal)
         for (int i = 0; i < all.n - 4; i++) free(all.l[i]);
         memmove(all.l, all.l + all.n - 4, 4 * sizeof *all.l); all.n = 4;
         keep = 4;
@@ -483,7 +498,7 @@ static void entry_lines(entry *e, int width) {
     }
     free(all.l);
     // a blank line before each top-level block, not between a tool and its result
-    if (e->kind != E_RESULT && e->kind != E_DIFF && e->kind != E_ERROR && !(e->depth && e->kind != E_TOOL)) {
+    if (e->kind != E_RESULT && e->kind != E_DIFF && e->kind != E_ERROR && e->kind != E_TODO && !(e->depth && e->kind != E_TOOL)) {
         lines b = {0}; lpush(&b, xstrdup(""));
         for (int i = 0; i < e->cache.n; i++) lpush(&b, e->cache.l[i]);
         free(e->cache.l); e->cache = b;
@@ -505,8 +520,8 @@ void tui_append(int idx, const char *s, size_t n) { if (idx >= 0 && idx < NE) sb
 void tui_set(int idx, const char *s) { if (idx >= 0 && idx < NE) { E[idx].text.n = 0; sb_puts(&E[idx].text, s); } }
 static int sel_on;
 void tui_clear(void) {
-    for (int i = 0; i < NE; i++) { free(E[i].text.p); lfree(&E[i].cache); }
-    free(E); E = NULL; NE = 0; scroll_lines = 0; sel_on = 0;
+    for (int i = 0; i < NE; i++) { free(E[i].text.p); lfree(&E[i].cache); lfree(&E[i].side); }
+    free(E); E = NULL; NE = 0; scroll_lines = 0; sel_on = 0; side_scroll = 0;
 }
 void tui_notice(const char *fmt, ...) {
     va_list a; va_start(a, fmt); char *s = NULL;
@@ -786,10 +801,20 @@ static char *plain_line(const char *s, unsigned a, int width) {   // one row, cu
 }
 static int todo_rows(lines *L) {
     if (todos_v.t != J_ARR || !todos_v.n) return 0;
-    int open = 0;
-    for (int i = 0; i < todos_v.n; i++) { const char *st = jgets(&todos_v.a[i], "status"); open |= !st || strcmp(st, "completed"); }
-    if (!open) return 0;
-    for (int i = 0; i < todos_v.n && L->n < 9; i++) {
+    int done = 0, cur = -1, first_open = -1;   // cur: the task in progress, else the first open one
+    for (int i = 0; i < todos_v.n; i++) {
+        const char *st = jgets(&todos_v.a[i], "status");
+        if (st && !strcmp(st, "completed")) done++;
+        else if (st && !strcmp(st, "in_progress")) { if (cur < 0) cur = i; }
+        else if (first_open < 0) first_open = i;
+    }
+    if (cur < 0) cur = first_open;
+    if (done == todos_v.n) return 0;
+    char *hd = xasprintf("  Todos %d/%d done", done, todos_v.n);
+    lpush(L, plain_line(hd, A_DIM, W)); free(hd);
+    int first = todos_v.n > 8 && cur > 2 ? cur - 2 : 0;   // 8 rows at most, following the current task
+    if (first > todos_v.n - 8 && todos_v.n > 8) first = todos_v.n - 8;
+    for (int i = first; i < todos_v.n && L->n < 9; i++) {
         const jv *t = &todos_v.a[i]; const char *st = jgets(t, "status"), *c = jgets(t, "content");
         int done = st && !strcmp(st, "completed"), prog = st && !strcmp(st, "in_progress");
         char *s = xasprintf("  %s %s", done ? "☒" : prog ? "▶" : "☐", c ? c : "");
@@ -861,6 +886,24 @@ static char *status_row(void) {
     cells none = {0};
     char *s = emit(&none, l.c, l.n); free(l.c); free(r.c);
     return s;
+}
+// an E_THINK entry wrapped for the sidebar, cached while width and text stay
+static const lines *side_lines(entry *e, int sw) {
+    if (e->sw == sw && e->slen == e->text.n) return &e->side;
+    lfree(&e->side); e->sw = sw; e->slen = e->text.n;
+    const char *s = e->text.p ? e->text.p : ""; size_t n = e->text.n;
+    while (n && (s[n - 1] == '\n' || s[n - 1] == ' ')) n--;
+    cells t = {0}, p = {0}; cadd(&p, " ", 1, 0); cadd(&t, s, n, A_ITAL);
+    wrap(&e->side, &t, &p, &p, sw);
+    free(t.c); free(p.c);
+    return &e->side;
+}
+// the sidebar's row past the log's: the separator at column lw + 1, then its line
+static void side_row(sb *f, const lines *side, int row, int lw, int sw) {
+    if (!sw) return;
+    sb_printf(f, "\x1b[%dG\x1b[0;2m│\x1b[0m", lw + 1);
+    if (row < side->n) sb_puts(f, side->l[row]);
+    sb_puts(f, "\x1b[0m");
 }
 void tui_redraw(void) {
     if (!tui_active) return;
@@ -942,9 +985,43 @@ void tui_redraw(void) {
     for (int i = 0; i < (dlg ? dl.n : inl.n); i++) lpush(&bot, dlg ? dl.l[i] : inl.l[i]);
     lpush(&bot, status_row());
     int log_h = H - bot.n; if (log_h < 1) log_h = 1;
+    // the reasoning sidebar, right of the log (W >= 100, a third of the width): every thinking block of the session,
+    // a rule between them, its end in view unless scrolled with the wheel over it
+    int think = 0, sw = 0;
+    for (int i = 0; i < NE; i++) think += E[i].kind == E_THINK;
+    if (!side_off && think && W >= 100) { sw = W / 3; if (sw > 70) sw = 70; }
+    side_now = sw > 0;
+    int lw = W - (sw ? sw + 1 : 0);
+    side_x = sw ? lw + 2 : 0;
+    lines side = {0};   // rows to draw; the lines are borrowed from the entries' caches, the header and rules owned
+    char *owned[64]; int nown = 0;
+    if (sw) {
+        const char **sl = NULL; int st = 0, cap = 0;
+        char *rule = NULL; { cells r = {0}, none = {0}; cstr(&r, " ", 0); for (int k = 0; k < sw - 2; k++) cstr(&r, "─", A_DIM); rule = emit(&none, r.c, r.n); free(r.c); }
+        for (int i = 0; i < NE; i++) {
+            if (E[i].kind != E_THINK) continue;
+            const lines *L = side_lines(&E[i], sw);
+            if (st + L->n + 1 > cap) { cap = 2 * (st + L->n + 1); sl = realloc(sl, cap * sizeof *sl); if (!sl) abort(); }
+            if (st) sl[st++] = rule;
+            for (int k = 0; k < L->n; k++) sl[st++] = L->l[k];
+        }
+        int view = log_h - 1;
+        if (side_scroll) side_scroll += st - side_prev;   // stay put while the reasoning streams in
+        side_prev = st;
+        if (side_scroll > st - view) side_scroll = st - view;
+        if (side_scroll < 0) side_scroll = 0;
+        cells h = {0}, none = {0};
+        cstr(&h, " ✻ Reasoning", A_BOLD | COL(C_GRAY));
+        cstr(&h, side_scroll ? " · scrolled (wheel down)" : " (wheel scrolls · ctrl+t hides)", A_DIM);
+        owned[nown++] = emit(&none, h.c, h.n); free(h.c);
+        lpush(&side, owned[0]);
+        for (int k = st - view - side_scroll > 0 ? st - view - side_scroll : 0; k < st && side.n < log_h; k++) lpush(&side, (char *)sl[k]);
+        owned[nown++] = rule;
+        free(sl);
+    }
     // the log, from the bottom
     int total = 0;
-    for (int i = 0; i < NE; i++) { entry_lines(&E[i], W); total += E[i].cache.n; }
+    for (int i = 0; i < NE; i++) { entry_lines(&E[i], lw); total += E[i].cache.n; }
     if (scroll_lines) scroll_lines += total - prev_total;   // stay put while text streams in
     prev_total = total;
     if (fs_on) {
@@ -964,7 +1041,11 @@ void tui_redraw(void) {
     int li = 0, ei = 0, eo = 0, hp = 0;   // walk to line `first`
     for (int row = 0; row < log_h; row++) {
         int want = first + row;
-        if (want < 0) { put_row(&f, ""); sb_puts(&f, "\r\n"); continue; }
+        if (want < 0) {
+            put_row(&f, "");
+            side_row(&f, &side, row, lw, sw);
+            sb_puts(&f, "\r\n"); continue;
+        }
         while (ei < NE && li + E[ei].cache.n - eo <= want) { li += E[ei].cache.n - eo; ei++; eo = 0; }
         char *own = NULL; const char *raw = ei < NE ? E[ei].cache.l[eo + want - li] : "";
         if (fs_on) {
@@ -979,8 +1060,11 @@ void tui_redraw(void) {
             free(own); own = m; raw = own;
         }
         put_row(&f, raw); free(own);
+        side_row(&f, &side, row, lw, sw);
         sb_puts(&f, "\r\n");
     }
+    free(side.l);
+    for (int i = 0; i < nown; i++) free(owned[i]);
     for (int i = 0; i < bot.n; i++) { put_row(&f, bot.l[i]); if (i + 1 < bot.n) sb_puts(&f, "\r\n"); }
     if (!dlg) sb_printf(&f, "\x1b[%d;%dH\x1b[?25h", log_h + in_top + crow + 1, ccol + 1);
     out(f.p, f.n);
@@ -1176,8 +1260,11 @@ static int edit_key(key *k) {
     }
     case K_PGUP: scroll_lines += H / 2; break;
     case K_PGDN: scroll_lines -= H / 2; if (scroll_lines < 0) scroll_lines = 0; break;
-    case K_WUP: scroll_lines += 3; break;
-    case K_WDOWN: scroll_lines -= 3; if (scroll_lines < 0) scroll_lines = 0; break;
+    case K_WUP: if (side_x && k->mx >= side_x) side_scroll += 3; else scroll_lines += 3; break;
+    case K_WDOWN:
+        if (side_x && k->mx >= side_x) { side_scroll -= 3; if (side_scroll < 0) side_scroll = 0; }
+        else { scroll_lines -= 3; if (scroll_lines < 0) scroll_lines = 0; }
+        break;
     case K_STAB: {   // auto -> plan -> ask -> accept edits -> auto
         static const int next[NMODES] = { [MODE_BYPASS] = MODE_PLAN, [MODE_PLAN] = MODE_DEFAULT, [MODE_DEFAULT] = MODE_ACCEPT_EDITS, [MODE_ACCEPT_EDITS] = MODE_BYPASS };
         C.mode = next[C.mode]; tui_mode_changed = 1; break;
@@ -1192,6 +1279,7 @@ static int edit_key(key *k) {
         case 'w': { size_t e = cur; while (cur && in.p[cur - 1] == ' ') cur--; while (cur && in.p[cur - 1] != ' ' && in.p[cur - 1] != '\n') cur = prev_cp(cur); in_delete(cur, e); break; }
         case 'j': in_insert("\n", 1); break;
         case 'o': show_all = !show_all; break;
+        case 't': side_off = !side_off; break;
         case 'l': { const char *s = "\x1b[2J"; out(s, strlen(s)); break; }
         }
         break;

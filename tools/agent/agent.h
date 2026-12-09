@@ -98,7 +98,7 @@ const char *engine_error(void);
 extern FILE *g_errf;                   // the terminal's stderr (fd 2 goes to the engine log)   // set by Esc: the request or tool in progress stops
 
 // ---------- terminal UI ----------
-enum { E_USER, E_TEXT, E_THINK, E_TOOL, E_RESULT, E_INFO, E_ERROR, E_DIFF, E_WARN };
+enum { E_USER, E_TEXT, E_THINK, E_TOOL, E_RESULT, E_INFO, E_ERROR, E_DIFF, E_WARN, E_TODO };   // E_TODO: a TodoWrite list
 int tui_start(void);       // 0: full screen; -1: not a terminal
 void tui_stop(void);
 int tui_add(int kind, int depth, const char *s);          // a log entry; returns its index

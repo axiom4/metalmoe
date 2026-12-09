@@ -222,8 +222,9 @@ metalmoe_agent -c                             # continue the last session here; 
   `~/.metalmoe/logs/engine.log`. `--url http://127.0.0.1:8090` uses a running server instead.
 - **Screen**: the alternate screen with a scrollable transcript (PgUp/PgDn, mouse wheel), streamed markdown
   (headings, nested and task lists, quotes, links, tables drawn with borders, fenced code highlighted for C-like
-  languages, Python, shell, JSON and diffs), Edit and Write shown as diffs with line numbers on green and red, thinking
-  and long tool results folded (Ctrl+O expands), a spinner with the streamed tokens, the todo list, a multi-line input
+  languages, Python, shell, JSON and diffs), Edit and Write shown as diffs with line numbers on green and red, long tool
+  results folded (Ctrl+O expands), the reasoning in a sidebar on the right (100+ columns; the wheel over it scrolls,
+  Ctrl+T hides it; narrower, its last 4 lines in the log), a spinner with the streamed tokens, the todo list, a multi-line input
   (Alt+Enter, Ctrl+J or `\` at the end for a new line, bracketed paste) and a status line: mode, model, git branch,
   context use, tok/s and the last turn's time.
 - **Keys**: Esc interrupts the reply or the tool. A message typed meanwhile is queued and shown above the input (Up on

@@ -474,7 +474,11 @@ static tool_result t_todo(const jv *in, sb *disp) {
     jfree(&g_todos); g_todos = jcopy(t);
     tui_todos(&g_todos);
     int done = 0; for (int i = 0; i < t->n; i++) { const char *s = jgets(&t->a[i], "status"); done += s && !strcmp(s, "completed"); }
-    sb_printf(disp, "%d/%d done", done, t->n);
+    sb_printf(disp, "%d/%d done", done, t->n);   // then the list, as tui shows E_TODO
+    for (int i = 0; i < t->n; i++) {
+        const char *s = jgets(&t->a[i], "status");
+        sb_printf(disp, "\n%s %s", s && !strcmp(s, "completed") ? "☒" : s && !strcmp(s, "in_progress") ? "▶" : "☐", jgets(&t->a[i], "content"));
+    }
     return ok(xstrdup("Todos have been updated. Keep using the todo list to track progress, and go on with the current task."));
 }
 static tool_result t_ask(const jv *in, sb *disp) {
@@ -629,7 +633,8 @@ tool_result tool_run(conv *cv, const char *name, const jv *input, int depth) {
     // the transcript
     if (r.is_error && !disp.n) tui_add(E_ERROR, depth, r.text);
     else if (disp.n || r.is_error) {
-        int kind = (!strcmp(name, "Edit") || !strcmp(name, "Write")) && !r.is_error ? E_DIFF : r.is_error ? E_ERROR : E_RESULT;
+        int kind = (!strcmp(name, "Edit") || !strcmp(name, "Write")) && !r.is_error ? E_DIFF : r.is_error ? E_ERROR :
+                   !strcmp(name, "TodoWrite") ? E_TODO : E_RESULT;
         tui_add(kind, depth, disp.p);
     }
     (void)ent;

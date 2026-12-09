@@ -365,7 +365,7 @@ static int slash(const char *line) {   // 1: handled; 0: not a command; -1: exit
         sb_puts(&o, "Commands:\n");
         for (int i = 0; i < ncmds; i++) sb_printf(&o, "  /%-14s %s\n", cmd_names[i], cmd_descs[i]);
         sb_puts(&o, "\nKeys: Enter send · Alt+Enter, Ctrl+J or \\ at the end: new line · Esc: interrupt · Shift+Tab: permission mode\n"
-                    "Ctrl+O: expand results and thinking · PgUp/PgDn, wheel: scroll · Up/Down: history · Ctrl+C twice or Ctrl+D: quit\n"
+                    "Ctrl+O: expand tool results · Ctrl+T: reasoning sidebar (wheel over it scrolls) · PgUp/PgDn, wheel: scroll · Up/Down: history · Ctrl+C twice or Ctrl+D: quit\n"
                     "Ctrl+R: search the prompt history · Ctrl+F: find in the transcript · drag with the mouse: copy (pbcopy)\n"
                     "@ then a path: attach a file (Tab or Enter picks) · Tab: complete a command · Esc Esc on an empty input: rewind\n"
                     "Typing while the model works queues the message (Up takes the last one back to edit).");
