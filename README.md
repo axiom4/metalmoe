@@ -695,6 +695,7 @@ Environment variables:
 | `METALMOE_EXPERT_CACHE_GB=n` | keep the routed experts in an n GB cache instead of wiring all 18.1 GB (see Expert cache); needs gate, up and down of the same size (not Q5_K_M's q6_K down) |
 | `METALMOE_SHADOW=file` | with the cache: run cache misses on a low-bit copy of the experts instead of waiting for the disk (see Shadow experts); `self` for the test |
 | `METALMOE_ABLATE=file` | apply a directional-ablation edit to the block outputs: Qwen4 `edit.safetensors` (see Uncensored edit), Inkling 2 via `tools/ink2_edit.py` (see Inkling 2) |
+| `METALMOE_LOOP=a:b:n` | Qwen4 as a looped transformer: blocks a..b run n times in all (shared weights, own caches and states, no PLE on repeats; 63 visits at most). Experimental, the model was not trained so: perplexity over 1024 tokens rose 0.3-3% for 4..7, 8..11, 4..11 and 2..13 twice, and decoding slowed 10-40% |
 | `METALMOE_KV=q8` | K/V cache in q8_0 instead of half (disk snapshots of the other format are refused) |
 | `METALMOE_NO_NGRAM=1` | speculative steps use only the MTP draft |
 

@@ -106,7 +106,7 @@ static void map_shadow(gpu *g, metalmoe *m) {
     for (int il = 0; il < m->n_layer; il++) {
         const W *mw[3] = { &m->L[il].gate_exps, &m->L[il].up_exps, &m->L[il].down_exps };
         for (int k = 0; k < 3; k++) {
-            char name[96]; snprintf(name, sizeof name, "blk.%d.%s.weight", il, nm[k]);
+            char name[96]; snprintf(name, sizeof name, "blk.%d.%s.weight", m->L[il].src, nm[k]);
             const gtensor *t = gguf_tensor(&g->shf, name);
             if (!t || t->ne[0] != (uint64_t)mw[k]->ne0 || t->ne[1] != (uint64_t)mw[k]->ne1 || t->ne[2] != (uint64_t)mw[k]->ne2 ||
                 !row_bytes(t->type, t->ne[0]) || (t->type != T_Q2_K && t->type != T_Q3_K && t->type != T_Q4_K)) {

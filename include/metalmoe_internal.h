@@ -11,7 +11,7 @@ typedef struct { const void *d; uint32_t type; int64_t ne0, ne1, ne2; } W;   // 
 #endif
 
 typedef struct {
-    int recurrent, ple, compress;
+    int recurrent, ple, compress, src;   // src: GGUF block index (METALMOE_LOOP repeats blocks)
     W hc_attn_norm, hc_attn_up, hc_attn_down_inject, hc_ffn_norm, hc_ffn_up, hc_ffn_down_inject;
     // linear attention (Gated DeltaNet)
     W qkvz, conv1d, dt_bias, ssm_a, beta_alpha, ssm_norm, ssm_out;

@@ -46,7 +46,7 @@ static W shaped(W w, const char *name, int64_t ne0, int64_t ne1, int64_t ne2) {
     }
     return w;
 }
-#define GETL(field, suffix, a, b, c) l->field = shaped(getl(m, il, suffix, 1), suffix, a, b, c)
+#define GETL(field, suffix, a, b, c) l->field = shaped(getl(m, l->src, suffix, 1), suffix, a, b, c)
 
 static void load_layer(metalmoe *m, int il) {
     layer *l = &m->L[il];
@@ -177,6 +177,26 @@ static void load_ablate(metalmoe *m) {
 }
 uint64_t metalmoe_weights_key(const metalmoe *m) { return m->abl_key; }
 
+// METALMOE_LOOP=a:b:n: blocks a..b run n times in all, a looped transformer. The repeats share the weights, with their own
+// caches and recurrent states; they skip PLE (one conv history, fed once per token). Experimental: Qwen4 was not trained so.
+static void load_loop(metalmoe *m) {
+    const char *s = getenv("METALMOE_LOOP"); int a, b, n;
+    if (!s || !*s) return;
+    need(sscanf(s, "%d:%d:%d", &a, &b, &n) == 3 && a >= 0 && a <= b && b < m->n_layer && n >= 1, "METALMOE_LOOP a:b:n");
+    int span = b - a + 1, add = (n - 1) * span, tail = m->n_layer - b - 1;
+    need(m->n_layer + add < MAX_LAYERS, "METALMOE_LOOP: 63 layer visits at most (one slot stays for the MTP layer)");
+    memmove(m->L + b + 1 + add, m->L + b + 1, tail * sizeof *m->L);
+    memmove(m->abl + b + 1 + add, m->abl + b + 1, tail * sizeof *m->abl);
+    memmove(m->abl_s + b + 1 + add, m->abl_s + b + 1, tail * sizeof *m->abl_s);
+    for (int i = 0; i < add; i++) {
+        int d = b + 1 + i, o = a + i % span;
+        m->L[d] = m->L[o]; m->L[d].ple = 0; m->abl[d] = m->abl[o]; m->abl_s[d] = m->abl_s[o];
+    }
+    m->n_layer += add;
+    m->abl_key = (m->abl_key ^ ((uint64_t)a << 40 | (uint64_t)b << 20 | (uint64_t)n)) * 1099511628211ull;   // other snapshots
+    fprintf(stderr, "METALMOE_LOOP: blocks %d..%d x%d, %d layer visits\n", a, b, n, m->n_layer);
+}
+
 metalmoe *metalmoe_load(const char *path, int n_ctx) {
     metalmoe *m = calloc(1, sizeof *m);
     if (gguf_open(&m->shard[0], path)) { fprintf(stderr, "cannot open %s\n", path); return NULL; }
@@ -215,6 +235,7 @@ metalmoe *metalmoe_load(const char *path, int n_ctx) {
     const gkv *rl = arr_of(g0, A "attention.recurrent_layers", GT_BOOL, m->n_layer),
               *cr = arr_of(g0, A "attention.compress_ratios", GT_I32, m->n_layer), *pl = arr_of(g0, A "ple.layers", GT_I32, 0);
     for (int i = 0; i < m->n_layer; i++) {
+        m->L[i].src = i;
         m->L[i].recurrent = rl->v.a.p[i] != 0;
         int32_t c; memcpy(&c, cr->v.a.p + 4 * i, 4);
         need(c >= 0 && c <= 64 && (c == 0 || 4 % c == 0), "compress_ratios (0, 1, 2 or 4: pools tile the attention key chunks)");
@@ -252,6 +273,7 @@ metalmoe *metalmoe_load(const char *path, int n_ctx) {
 
     for (int il = 0; il < m->n_layer; il++) load_layer(m, il);
     load_ablate(m);
+    load_loop(m);
 
     m->n_ctx = n_ctx;
     m->tokens = calloc(n_ctx, sizeof(int32_t));
@@ -287,20 +309,21 @@ int metalmoe_load_mtp(metalmoe *m, const char *path) {
     if (gguf_open(f, path)) { fprintf(stderr, "cannot open %s\n", path); return -1; }
     m->n_shards++;
     const gkv *cr = gguf_find(f, "qwen4exp.attention.compress_ratios");
-    if (!cr || cr->type != GT_ARR || cr->v.a.et != GT_I32 || cr->v.a.n <= (uint64_t)m->n_layer) {
+    if (!cr || cr->type != GT_ARR || cr->v.a.et != GT_I32 || cr->v.a.n <= (uint64_t)m->L[m->n_layer - 1].src + 1) {
         fprintf(stderr, "%s: no nextn layer\n", path); return -1;
     }
-    int il = m->n_layer; int32_t c; memcpy(&c, cr->v.a.p + 4 * il, 4);
+    int il = m->n_layer, fi = m->L[il - 1].src + 1;   // fi: its GGUF block, after the file's last (METALMOE_LOOP)
+    int32_t c; memcpy(&c, cr->v.a.p + 4 * fi, 4);
     need(c >= 0 && c <= 64 && (c == 0 || 4 % c == 0), "nextn compress ratio");
-    m->L[il] = (layer){ .compress = c };
+    m->L[il] = (layer){ .compress = c, .src = fi };
     load_layer(m, il);
     int64_t E = m->n_embd, HD = E * m->hc;
-    m->mtp_eh = shaped(getl(m, il, "nextn.eh_proj.weight", 1), "nextn.eh_proj.weight", 2 * E, E, 1);
-    m->mtp_enorm = shaped(getl(m, il, "nextn.enorm.weight", 1), "nextn.enorm.weight", E, 1, 1);
-    m->mtp_hnorm = shaped(getl(m, il, "nextn.hnorm.weight", 1), "nextn.hnorm.weight", HD, 1, 1);
-    m->mtp_head_norm = shaped(getl(m, il, "nextn.hc_head_norm.weight", 1), "nextn.hc_head_norm.weight", HD, 1, 1);
-    m->mtp_head_down = shaped(getl(m, il, "nextn.hc_head_down.weight", 1), "nextn.hc_head_down.weight", HD, m->hc_lr, 1);
-    m->mtp_head_up = shaped(getl(m, il, "nextn.hc_head_up.weight", 1), "nextn.hc_head_up.weight", m->hc_lr, HD, 1);
+    m->mtp_eh = shaped(getl(m, fi, "nextn.eh_proj.weight", 1), "nextn.eh_proj.weight", 2 * E, E, 1);
+    m->mtp_enorm = shaped(getl(m, fi, "nextn.enorm.weight", 1), "nextn.enorm.weight", E, 1, 1);
+    m->mtp_hnorm = shaped(getl(m, fi, "nextn.hnorm.weight", 1), "nextn.hnorm.weight", HD, 1, 1);
+    m->mtp_head_norm = shaped(getl(m, fi, "nextn.hc_head_norm.weight", 1), "nextn.hc_head_norm.weight", HD, 1, 1);
+    m->mtp_head_down = shaped(getl(m, fi, "nextn.hc_head_down.weight", 1), "nextn.hc_head_down.weight", HD, m->hc_lr, 1);
+    m->mtp_head_up = shaped(getl(m, fi, "nextn.hc_head_up.weight", 1), "nextn.hc_head_up.weight", m->hc_lr, HD, 1);
     m->has_mtp = 1;
     // fault its pages in now, in parallel: each draft picks new experts, and a cold page costs more than the layer
     // (decode steps of 3.5 ms turned into 33 ms). token_embd / output are the main model's: skip the copies.
