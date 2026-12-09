@@ -484,6 +484,15 @@ static void gather_block(metalmoe *m, const int32_t *toks, int T, int slot) {
     if (getenv("METALMOE_PROF")) fprintf(stderr, "gather T=%d: %.1f ms\n", T, (t1_.tv_sec - t0_.tv_sec) * 1e3 + (t1_.tv_nsec - t0_.tv_nsec) * 1e-6);
 }
 
+// gather_block on other threads while this one encodes: the block reads stg only when the GPU runs it.
+// Wait (gather_wait) before the commit and before n_past moves.
+static dispatch_group_t gather_async(metalmoe *m, const int32_t *toks, int T, int slot) {
+    dispatch_group_t gr = dispatch_group_create();
+    dispatch_group_async(gr, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ gather_block(m, toks, T, slot); });
+    return gr;
+}
+static void gather_wait(dispatch_group_t gr) { if (gr) dispatch_group_wait(gr, DISPATCH_TIME_FOREVER), dispatch_release(gr); }   // no ARC here
+
 // Encodes the block into b (T, pos0, ckpt set by the caller) up to its logits, leaving the encoder open.
 // pend: first the MTP entry still pending for the previous block's last position, with token I[i_tok + 2 T_MAX]
 // (before the block overwrites the residual rows it reads), so plain decode keeps the MTP cache complete.
@@ -531,12 +540,14 @@ static id<MTLCommandBuffer> encode_block_open(metalmoe *m, pass *bp, int slot, i
 // GPU side: encode and commit the block gathered in stg[slot]; advances n_past. The caller waits on the returned buffer.
 // ckpt: see pass. n_logits: logits of the last n_logits tokens (<= MV_MAX_T), rows of logits.
 // n_mtp: then the MTP layer over entries 0..n_mtp-1 of the block, tokens I[i_tok + slot * T_MAX ..] (set by the caller).
-static id<MTLCommandBuffer> encode_block(metalmoe *m, int T, int slot, int ckpt, int n_logits, int n_mtp, int pend) {
+static id<MTLCommandBuffer> encode_block(metalmoe *m, int T, int slot, int ckpt, int n_logits, int n_mtp, int pend,
+                                         dispatch_group_t gr) {
     gpu *g = m->gpu;
     pass b = { .m = m, .g = g, .T = T, .pos0 = m->n_past, .ckpt = ckpt };
     encode_block_open(m, &b, slot, n_logits, pend);
     if (n_mtp > 0) encode_mtp(&b, g->res, n_mtp, b.pos0, g->i_tok + slot * T_MAX);
     [b.e endEncoding];
+    gather_wait(gr);
     [b.cb commit];
     m->n_past += T; g->last_T = T;
     return b.cb;
@@ -570,18 +581,17 @@ static float *eval_once(metalmoe *m, const int32_t *toks, int n) {
     // the remainder block goes first: its gather cannot overlap anything, the full blocks' gathers overlap the GPU
     int first = n - (n - 1) / T_MAX * T_MAX;
     // with MTP, entry i = (row i, token i + 1) of each block; the last position's entry waits for the next token
-    #define BLOCK(j0, T, slot, pend) (mtp_tokens(m, toks + (j0) + 1, (j0) + (T) < n ? (T) : (T) - 1, slot), \
-        encode_block(m, T, slot, 0, 1, m->has_mtp ? ((j0) + (T) < n ? (T) : (T) - 1) : 0, pend))
+    #define BLOCK(j0, T, slot, pend, gr) (mtp_tokens(m, toks + (j0) + 1, (j0) + (T) < n ? (T) : (T) - 1, slot), \
+        encode_block(m, T, slot, 0, 1, m->has_mtp ? ((j0) + (T) < n ? (T) : (T) - 1) : 0, pend, gr))
     int pend = g->mtp_pending;   // the previous call's last position: its MTP entry takes toks[0]
     if (pend) ((int32_t *)g->I.contents)[g->i_tok + 2 * T_MAX] = toks[0];
     g->mtp_pending = 0;
-    gather_block(m, toks, first, 0);
-    id<MTLCommandBuffer> cur = BLOCK(0, first, 0, pend);
+    id<MTLCommandBuffer> cur = BLOCK(0, first, 0, pend, gather_async(m, toks, first, 0));
     for (int j = first, k = 1; ; j += T_MAX, k++) {
         id<MTLCommandBuffer> next = nil;
         if (j < n) {
             gather_block(m, toks + j, T_MAX, k & 1);
-            next = BLOCK(j, T_MAX, k & 1, 0);
+            next = BLOCK(j, T_MAX, k & 1, 0, NULL);
         }
         if (finish(cur)) { if (next) [next waitUntilCompleted]; return NULL; }
         if (!next) break;
@@ -701,12 +711,12 @@ static int ngram_once(metalmoe *m, int32_t tok, const int32_t *d, int k, int32_t
     int pend = g->mtp_pending;
     if (pend) ((int32_t *)g->I.contents)[g->i_tok + 2 * T_MAX] = tok;
     g->mtp_pending = 0;
-    gather_block(m, blk, T, 0);
+    dispatch_group_t gr = gather_async(m, blk, T, 0);
     pass b = { .m = m, .g = g, .T = T, .pos0 = m->n_past, .ckpt = T - 1 };
     b.cb = encode_block_open(m, &b, 0, T, pend);
     for (int i = 0; i < T; i++) { if (i) concurrent(&b); argmax_gpu(&b, g->logits + i * V, so + MV_MAX_T + i, b.pos0 + i + 1); }
     encode_mtp(&b, g->res, k, b.pos0, so);
-    [b.e endEncoding]; [b.cb commit];
+    [b.e endEncoding]; gather_wait(gr); [b.cb commit];
     m->n_past += T; g->last_T = T;
     if (finish(b.cb)) return -1;
     int a = 0;
@@ -745,14 +755,14 @@ static int spec_once(metalmoe *m, int32_t tok, int32_t *out) {
     uint32_t so = g->i_tok + T_MAX;
     int32_t *sp = (int32_t *)g->I.contents + so, blk[2] = { tok, g->draft };
     sp[0] = g->draft;
-    gather_block(m, blk, 2, 0);
+    dispatch_group_t gr = gather_async(m, blk, 2, 0);
     pass b = { .m = m, .g = g, .T = 2, .pos0 = m->n_past, .ckpt = 1 };
     b.cb = encode_block_open(m, &b, 0, 2, 0);
     argmax_gpu(&b, g->logits, so + 2, b.pos0 + 1);
     concurrent(&b); argmax_gpu(&b, g->logits + V, so + 1, b.pos0 + 2);
     encode_mtp(&b, g->res, 2, b.pos0, so);
     argmax_gpu(&b, g->mtp_logits, so + 3, b.pos0 + 3);
-    [b.e endEncoding]; [b.cb commit];
+    [b.e endEncoding]; gather_wait(gr); [b.cb commit];
     m->n_past += 2; g->last_T = 2;
     if (finish(b.cb)) return -1;
     int n = 2;

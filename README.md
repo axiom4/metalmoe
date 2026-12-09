@@ -395,7 +395,9 @@ Two regimes, picked by block size (`MV_MAX_T` = 8):
 | attention | split-K: keys split over threadgroups, partial softmaxes merged | flash attention on the tensor units; sparse gather past ~8k tokens |
 
 The encoder is concurrent: each dispatch waits for the earlier ones (a barrier) unless the host marks it independent.
-Decode runs about 1090 dispatches per token, 780 of them after a barrier. Router and indexer always use f32 activations:
+Decode runs about 1090 dispatches per token, 780 of them after a barrier. A decode or speculative step gathers its
+embedding and PLE rows on other threads while the main thread encodes the block (0.6 ms each; decode 15.8 -> 15.3 ms
+per token). Router and indexer always use f32 activations:
 their top-k picks flip on near ties. The router kernel also records each position's smallest margin and route signature.
 
 A failed command buffer is recovered: the state is rebuilt by replaying the token history as one prefill, then the
