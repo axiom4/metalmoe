@@ -14,7 +14,7 @@ extern int att_split_keys, att_split_max;   // about this many keys per split, a
     X(ssm_conv) X(l2_heads) X(delta_rule) X(gdn_prep) X(gdn_chunk) X(gdn_norm) \
     X(attn_prep) X(attn) X(attn_merge) X(fa) X(fa_sparse) X(idx_prep) X(idx_pool) X(idx_select) \
     X(router_topk) X(moe_lists) X(moe_offs) X(swiglu) X(moe_sum) X(ple_gate) X(ple_conv) \
-    X(embed_q8_0) X(mtp_concat) X(argmax_row) X(attn_prep_q8) X(attn_q8) X(fa_q8) X(fa_sparse_q8) \
+    X(embed_q8_0) X(mtp_concat) X(argmax_row) X(attn_prep_q8) X(attn_q8) X(fa_q8) X(fa_sparse_q8) X(fa_d128) X(mv1_q4_K) X(mvg1_q4_K) X(attn1) X(glim_post) \
     X(ink_rms) X(ink_mix) X(ink_ctrl) X(ink_conv) X(ink_qk) X(ink_attn) X(ink_attn_dec) X(ink_attn_comb) X(ink_fa) X(ink_resid) X(ink_copy) X(ink_router) X(ink_situ) X(ink_moe_sum) \
     X(ds_mix) X(ds_kv) X(ds_qk) X(ds_attn) X(ds_comb) X(ds_silu) X(ds_joint) X(ds_gru) X(ds_z)
 
@@ -31,6 +31,7 @@ typedef struct {
     PIPELINES(X)
 #undef X
     kpipe mv[WT_N], mv8[WT_N], mm[WT_N], mh64[WT_N], mh128[WT_N];   // matvec (up to 4, 8 tokens); simdgroup matmul; tensor matmul, 64 / 128 columns
+    kpipe mvg[WT_N];          // gate + up matvec with SwiGLU (up to 4 tokens)
     int tensor_mm;            // 1: matmul2d on the tensor units, 0: simdgroup_float8x8 (METALMOE_MM=simd)
     int kv_q8; size_t kv_rb;  // K/V cache rows: q8_0 (METALMOE_KV=q8) or half; bytes per position
 

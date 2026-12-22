@@ -40,8 +40,8 @@ static double run(id<MTLLibrary> lib, const char *kname, id<MTLBuffer> W, size_t
     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
     [e setComputePipelineState:mkpipe(lib, kname)];
     [e setBuffer:W offset:0 atIndex:0]; [e setBuffer:A offset:0 atIndex:1]; [e setBuffer:I offset:0 atIndex:2];
-    if (!strncmp(kname, "mv_", 3)) {
-        uint32_t L = N_IN / 32 < 32 ? N_IN / 32 : 32;
+    if (!strncmp(kname, "mv", 2)) {
+        uint32_t L = kname[2] == '1' ? 8 : N_IN / 32 < 32 ? N_IN / 32 : 32;   // mv1: 8 lanes, one token
         MV p = { .n_in = N_IN, .n_out = N_OUT, .x_off = 0, .x_stride = N_IN, .y_off = y, .y_stride = N_OUT, .lanes = L, .n_tok = T, .x_div = 1 };
         [e setBytes:&p length:sizeof p atIndex:3];
         [e dispatchThreadgroups:MTLSizeMake((N_OUT + 256 / L - 1) / (256 / L), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -103,9 +103,10 @@ int main(void) {
         snprintf(kn, sizeof kn, "mm_%s", types[ti].name);    double e_mm = run(lib, kn, W, rb, T_MM, x, ref);
         snprintf(kn, sizeof kn, "mh64_%s", types[ti].name);  double e_64 = run(lib, kn, W, rb, T_MM, x, ref);
         snprintf(kn, sizeof kn, "mh128_%s", types[ti].name); double e_128 = run(lib, kn, W, rb, T_MM, x, ref);
-        int b = dd > 0 || e_mv > 1e-5 || e_mm > 1e-5 || e_64 > 2e-3 || e_128 > 2e-3;   // mh: half activations
-        printf("%-5s rms quant error %.4f | dequant vs ggml %.1e | mv %.1e mm %.1e mh64 %.1e mh128 %.1e %s\n", types[ti].name,
-               sqrt(qe / qr), dd, e_mv, e_mm, e_64, e_128, b ? "FAILED" : "ok");
+        double e_1 = t == T_Q4_K ? run(lib, "mv1_q4_K", W, rb, 1, x, ref) : 0;
+        int b = dd > 0 || e_1 > 1e-5 || e_mv > 1e-5 || e_mm > 1e-5 || e_64 > 2e-3 || e_128 > 2e-3;   // mh: half activations
+        printf("%-5s rms quant error %.4f | dequant vs ggml %.1e | mv %.1e mm %.1e mh64 %.1e mh128 %.1e mv1 %.1e %s\n", types[ti].name,
+               sqrt(qe / qr), dd, e_mv, e_mm, e_64, e_128, e_1, b ? "FAILED" : "ok");
         bad |= b;
     }
     free(w); free(x); free(dq); free(gg); free(ref);

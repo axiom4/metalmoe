@@ -21,6 +21,7 @@ typedef struct {
     uint32_t tbl_off;   // != 0: expert e's weights are slot I[tbl_off + e] (expert cache)
     uint32_t shadow;    // with tbl_off, shadow experts: 1 only experts with a slot (I[tbl_off + e] >= 0), 2 only those
                         // without one, from W at expert e (the low-bit copy)
+    int64_t glu_off;    // mvg_*: the up matrix's row is glu_off bytes from the gate's; y = silu(gate . x) * (up . x)
 } MV;
 
 // tiled matmul. Columns are tokens, or (use_list, MoE) the entries of expert e's list: entry v -> x row v / x_div, y row v.
@@ -53,6 +54,9 @@ typedef struct {
 typedef struct {
     uint32_t D, NH, NKV, n_rot, pos0, T, qf_off, k_off, v_off, q_off, gate_off, att_off, qn_off, kn_off; float eps, base;
     uint32_t use_sel, kpool, top_pools, nw, n_split, part_off, split_keys, split_max;
+    // Muse Glimmer: q_sep, q rows [T][QD] at qf_off and the gate already at gate_off (no interleave); rope_norm, GPT-J
+    // pairs (2i, 2i+1) at the plain position (no mrope); n_swa > 0, a token at p sees keys k > p - n_swa
+    uint32_t q_sep, rope_norm, n_swa;
 } ATT;
 
 // QSA indexer: NH heads of D dims; pools j_lo .. are completed by this block; sc_stride floats of scores per token
@@ -130,6 +134,7 @@ typedef struct {
 } IATT;
 // residual: push: blk[t] = norm(cur[t]), cur = a; else cur += a (T rows of E)
 typedef struct { uint32_t T, E, cur_off, a_off, blk_off, push; } IRES;
+typedef struct { uint32_t E, cur_off, o_off, x_off, post_off, next_off; float post_eps, next_eps; } GPOST;   // glim_post
 // MoE: sigmoid router with selection bias, SITU, weighted sum with per-expert scales (S offsets, ~0u: none)
 typedef struct {
     uint32_t T, NE, K, E, FF, lg_off, ids_off, w_off, b_off, gus_off, ds_off, gu_off, h_off, eo_off, y_off;
@@ -149,6 +154,20 @@ typedef struct { uint32_t H, KV, D, pos0, q_off, k_off, qn_off, kn_off; } DSQK;
 // block attention: threadgroup (kv head, split), one simdgroup; the G * R queries of the group over the nc context keys
 // (cells lo .. lo + nc - 1, ring of cells) and the R block keys; partials [kv head][split][G * R][D + 2]
 typedef struct { uint32_t H, KV, D, R, nc, lo, cells, kc_off, vc_off, q_off, k_off, v_off, part_off, nsplit, chunk, att_off; } DSATT;
+#ifndef __METAL_VERSION__
+// Splits of the decode attention (kernel attn): each threadgroup of QT tokens derives its split length from its own
+// keys (window start of its first token to its last token), so take the most splits any group needs to cover them.
+static inline uint32_t att_splits(uint32_t pos0, uint32_t T, uint32_t QT, uint32_t n_swa, uint32_t split_keys, uint32_t split_max) {
+    uint32_t ns = 1;
+    for (uint32_t t0 = 0; t0 < T; t0 += QT) {
+        uint32_t n0 = pos0 + t0 + 1, n_max = pos0 + (t0 + QT < T ? t0 + QT : T), w0 = n_swa && n0 > n_swa ? n0 - n_swa : 0;
+        uint32_t nk = n_max - w0, per = (nk + split_max - 1) / split_max;
+        uint32_t len = ((per > split_keys ? per : split_keys) + 7) / 8 * 8, s = (nk + len - 1) / len;   // 8: KCH
+        if (s > ns) ns = s;
+    }
+    return ns;
+}
+#endif
 // Markov head step r (1-based): ids[r - 1] is the previous token; w1 bf16 rows in buffer 3 from w1_off (elements)
 typedef struct { uint32_t E, R, r, st_off, joint_off, hx_off, fr_off, c_off, b_off, mk_off, z_off, hb_off, hob_off; uint64_t w1_off; } DSMK;
 

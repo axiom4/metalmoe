@@ -33,6 +33,7 @@ int load_pipelines(gpu *g) {
         char nm[32];
         snprintf(nm, sizeof nm, "mv_%s", wt[i]);    g->mv[i] = mkpipe(g, lib, nm);
         snprintf(nm, sizeof nm, "mv8_%s", wt[i]);   g->mv8[i] = mkpipe(g, lib, nm);
+        snprintf(nm, sizeof nm, "mvg_%s", wt[i]);   g->mvg[i] = mkpipe(g, lib, nm);
         snprintf(nm, sizeof nm, "mm_%s", wt[i]);    g->mm[i] = mkpipe(g, lib, nm);
         snprintf(nm, sizeof nm, "mh64_%s", wt[i]);  g->mh64[i] = mkpipe(g, lib, nm);
         snprintf(nm, sizeof nm, "mh128_%s", wt[i]); g->mh128[i] = mkpipe(g, lib, nm);

@@ -1,0 +1,29 @@
+// Muse Glimmer 1.5 (GGUF architecture "muse-glimmer", e.g. Muse-Glimmer-1.5-30B): dense transformer, 3 sliding-window
+// layers (RoPE) then 1 global layer (no RoPE), GQA with a sigmoid output gate, pre and post norms, SwiGLU FFN,
+// logits scaled then tanh-capped. Metal only (src/glimmer.m); llama.cpp is the reference (tests/glim_logits_test.c).
+// Reference: llama.cpp src/models/muse-glimmer.cpp.
+#pragma once
+#include "tokenizer.h"
+#include <stdint.h>
+#include <stdio.h>
+
+typedef struct glim glim;
+
+int glim_is_model(const char *path);              // the GGUF's architecture is muse-glimmer
+glim *glim_load(const char *path, int n_ctx);     // weights mapped, Metal ready; NULL on error
+void glim_reset(glim *m);                         // back to an empty context
+const tokenizer *glim_tok(const glim *m);
+int glim_n_vocab(const glim *m);
+int glim_n_past(const glim *m);
+float *glim_eval_gpu(glim *m, const int32_t *tok, int n);   // n tokens at glim_n_past; logits of the last, NULL on error
+void glim_prof_dump(void);                                  // METALMOE_PROF=1: GPU time per stage since the last dump
+
+// GPU state snapshots for a prompt cache (the K/V rows are the whole state). kv = 0: just the position, restorable
+// while rows below it are untouched (rewinding the same conversation); kv = 1: the rows too, restorable after anything.
+typedef struct glim_snap glim_snap;
+glim_snap *glim_gpu_snap(glim *m, int kv);
+int glim_gpu_restore(glim *m, const glim_snap *s);   // 0 when restored
+void glim_snap_free(glim_snap *s);
+int glim_snap_n(const glim_snap *s);
+int glim_snap_write(const glim_snap *s, FILE *f);    // 0 when written
+glim_snap *glim_snap_read(glim *m, FILE *f);         // NULL when it does not fit this model and context

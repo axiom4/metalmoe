@@ -27,10 +27,11 @@ kernel void l2_heads(device float *A [[buffer(0)]], constant LIN &p [[buffer(1)]
 }
 // One threadgroup of 4*Dk threads per value head. Row j of the state lives in registers, split over 4 lanes
 // (32 columns each); tokens in order; then the gated RMS norm of the head output.
+// q and k come raw from ssm_conv: l2-normalised here as l2_heads does (same sum order), one dispatch fewer per layer.
 kernel void delta_rule(device float *A [[buffer(0)]], device const float *S [[buffer(1)]], device float *state [[buffer(2)]],
                        constant LIN &p [[buffer(3)]], device float *ck [[buffer(4)]],
                        uint hv [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float sh[32], qk[256];
+    threadgroup float sh[32], qk[256], ss2[8];
     uint Dk = p.Dk, hk = hv % p.HK, VD = Dk * p.HV, j = tid >> 2, part = tid & 3, c0 = part * (Dk / 4), nt = 4 * Dk;
     device float *row = state + (hv * Dk + j) * Dk + c0;
     float r[32];
@@ -38,7 +39,18 @@ kernel void delta_rule(device float *A [[buffer(0)]], device const float *S [[bu
     float dtb = S[p.dtb_off + hv], aa = S[p.a_off + hv], nw = S[p.nw_off + j], scale = rsqrt((float)Dk);
     for (uint t = 0; t < p.T; t++) {
         device const float *q = A + p.out_off + t * p.C + hk * Dk, *k = q + p.HK * Dk;
-        if (tid < 2 * Dk) qk[tid] = tid < Dk ? q[tid] : k[tid - Dk];   // qk = [q | k]
+        float v = 0;
+        if (tid < 2 * Dk) {   // qk = [q | k]; simdgroups 0..Dk/32-1 hold q, the next ones k
+            v = tid < Dk ? q[tid] : k[tid - Dk];
+            float s2 = simd_sum(v * v);
+            if ((tid & 31) == 0) ss2[tid >> 5] = s2;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 2 * Dk) {
+            float s2 = 0;
+            for (uint i = 0; i < Dk / 32; i++) s2 += ss2[(tid < Dk ? 0 : Dk / 32) + i];
+            qk[tid] = v * rsqrt(s2 + p.eps);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float beta = sigm(A[p.ba_off + t * 2 * p.HV + hv]);
         float x = A[p.ba_off + t * 2 * p.HV + p.HV + hv] + dtb;

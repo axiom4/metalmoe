@@ -1,6 +1,6 @@
 // metalmoe_agent: startup, the system prompt, the agent loop, compaction, subagents, slash commands, print mode.
 // The model runs in this process (engine.c): no server, no port.
-// usage: metalmoe_agent [-m qwen|inkling|qwen-ablated|inkling-ablated|file.gguf] [prompt]   interactive, full screen
+// usage: metalmoe_agent [-m qwen|inkling|qwen-ablated|inkling-ablated|glimmer|file.gguf] [prompt]   interactive, full screen
 //        metalmoe_agent -p "prompt"             print mode: one answer on stdout, no dialogs ("-": stdin)
 //        options: -c (continue the last session here), -r [id] (resume), --permission-mode m,
 //                 --dangerously-skip-permissions, --url URL (a Messages API server instead), --selftest
@@ -731,7 +731,7 @@ static int selftest(void) {
 // ---------------------------------------------------------------- main
 static void usage(void) {
     fprintf(stderr, "usage: metalmoe_agent [options] [prompt]\n"
-        "  -m, --model m         qwen, inkling, qwen-ablated, inkling-ablated or a .gguf (default $METALMOE_AGENT_MODEL, else qwen)\n"
+        "  -m, --model m         qwen, inkling, qwen-ablated, inkling-ablated, glimmer or a .gguf (default $METALMOE_AGENT_MODEL, else qwen)\n"
         "  -p, --print           answer the prompt (or stdin) on stdout and exit\n"
         "  -c, --continue        continue the last session in this directory\n"
         "  -r, --resume [id]     resume a session (default: pick one)\n"

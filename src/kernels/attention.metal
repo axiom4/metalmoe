@@ -29,12 +29,19 @@ kernel void attn_prep_t(device float *A [[buffer(0)]], device const float *S [[b
     uint D = p.D, t = g / (p.NH + p.NKV), h = g % (p.NH + p.NKV), pos = p.pos0 + t;
     bool isq = h < p.NH;
     uint hh = isq ? h : h - p.NH, QD = p.NH * D, KD = p.NKV * D;
-    float v = isq ? A[p.qf_off + t * 2 * QD + hh * 2 * D + tid] : A[p.k_off + t * KD + hh * D + tid];
+    uint qrow = p.q_sep ? t * QD + hh * D : t * 2 * QD + hh * 2 * D;
+    float v = isq ? A[p.qf_off + qrow + tid] : A[p.k_off + t * KD + hh * D + tid];
     float s = tg_sum(v * v, sh, tid, D);
     x[tid] = v * rsqrt(s / D + p.eps) * S[(isq ? p.qn_off : p.kn_off) + tid];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint half_ = p.n_rot / 2;
-    if (tid < half_) {                                   // NEOX rope on the first n_rot dims
+    if (p.rope_norm) {                                   // GPT-J rope: pairs (2i, 2i + 1), each thread its own pair
+        if (tid < half_) {
+            float th = float(pos) * pow(p.base, -2.0f * tid / p.n_rot), c = cos(th), sn = sin(th);
+            float a = x[2 * tid], b = x[2 * tid + 1];
+            x[2 * tid] = a * c - b * sn; x[2 * tid + 1] = a * sn + b * c;
+        }
+    } else if (tid < half_) {                            // NEOX rope on the first n_rot dims
         float th = mrope_pos(mp, pos, tid) * pow(p.base, -2.0f * tid / p.n_rot), c = cos(th), sn = sin(th);
         float a = x[tid], b = x[tid + half_];
         x[tid] = a * c - b * sn; x[tid + half_] = a * sn + b * c;
@@ -44,7 +51,7 @@ kernel void attn_prep_t(device float *A [[buffer(0)]], device const float *S [[b
         A[p.q_off + t * QD + hh * D + tid] = x[tid];
         uint G = p.NH / p.NKV;
         qh[(((ulong)(hh / G) * p.T + t) * G + hh % G) * D + tid] = half(x[tid]);
-        A[p.gate_off + t * QD + hh * D + tid] = A[p.qf_off + t * 2 * QD + hh * 2 * D + D + tid];
+        if (!p.q_sep) A[p.gate_off + t * QD + hh * D + tid] = A[p.qf_off + qrow + D + tid];
     } else {
         uint e = hh * D + tid;
         float kx = x[tid], vx = A[p.v_off + t * KD + e];
@@ -80,8 +87,10 @@ kernel void attn_t(device float *A [[buffer(0)]], device const uchar *kc [[buffe
     uint t_last = min(t0 + QT, p.T) - 1, n_max = p.pos0 + t_last + 1;  // keys any simdgroup needs
     // keys per split from n_max alone (not T or pos0): a token gets the same partition, so the same sums, in any block
     // (a T=2 MTP verify matches T=1 bit for bit); splits past its keys stay empty
-    uint len = (max(p.split_keys, (n_max + p.split_max - 1) / p.split_max) + KCH - 1) / KCH * KCH;
-    uint k_lo = min(s_id * len, n_max), k_hi = min(k_lo + len, n_max);
+    // sliding window: keys from the window start of the group's first token (n_swa == 0: from 0)
+    uint n0 = p.pos0 + t0 + 1, w0 = p.n_swa && n0 > p.n_swa ? n0 - p.n_swa : 0, nkeys = n_max - w0;
+    uint len = (max(p.split_keys, (nkeys + p.split_max - 1) / p.split_max) + KCH - 1) / KCH * KCH;
+    uint k_lo = min(w0 + s_id * len, n_max), k_hi = min(k_lo + len, n_max);
     device const uint *srow = sel + min(t, p.T - 1) * p.nw;
     float qv[8], acc[8];
     for (uint i = 0; i < per; i++) { qv[i] = live ? A[p.q_off + t * QD + h * D + lane + 32 * i] : 0; acc[i] = 0; }
@@ -98,7 +107,7 @@ kernel void attn_t(device float *A [[buffer(0)]], device const uchar *kc [[buffe
             float a = 0;
             for (uint i = 0; i < per; i++) a += qv[i] * ks[j * D + lane + 32 * i];
             uint k = j < nk ? kpos[j] : n_max;
-            s[j] = (k < n && qsa_keep(p, srow, n - 1, k)) ? simd_sum(a) * scale : -INFINITY;
+            s[j] = (k < n && (!p.n_swa || k + p.n_swa >= n) && qsa_keep(p, srow, n - 1, k)) ? simd_sum(a) * scale : -INFINITY;
             mc = max(mc, s[j]);
         }
         float mn = max(m, mc);
@@ -159,6 +168,32 @@ kernel void attn_t(device float *A [[buffer(0)]], device const uchar *kc [[buffe
 #define ATTN(Q8, NAME) template [[host_name(NAME)]] kernel void attn_t<Q8>(device float *, device const uchar *, device const uchar *, \
     constant ATT &, device const uint *, uint, uint, uint, uint, uint);
 ATTN(false, "attn") ATTN(true, "attn_q8")
+// attn for one token, D = 128, half K/V, no QSA (Muse Glimmer decode): the same threadgroups,
+// splits and partials, but each simdgroup (one q head) reads its keys and values straight from the cache, no barriers.
+kernel void attn1(device float *A [[buffer(0)]], device const half4 *kc [[buffer(1)]], device const half4 *vc [[buffer(2)]],
+                  constant ATT &p [[buffer(3)]], uint g [[threadgroup_position_in_grid]],
+                  uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint D = 128;
+    uint s_id = g % p.n_split, kh = g / p.n_split, h = kh * (p.NH / p.NKV) + sg, KD = p.NKV * D / 4;
+    uint n = p.pos0 + 1, w0 = p.n_swa && n > p.n_swa ? n - p.n_swa : 0;
+    uint len = (max(p.split_keys, (n - w0 + p.split_max - 1) / p.split_max) + KCH - 1) / KCH * KCH;   // as attn
+    uint k_lo = min(w0 + s_id * len, n), k_hi = min(k_lo + len, n);
+    float4 q = *(device const float4 *)(A + p.q_off + h * D + 4 * lane) * rsqrt((float)D), acc = 0;
+    float m = -INFINITY, l = 0;
+    for (uint k = k_lo; k < k_hi; k++) {
+        ulong at = (ulong)k * KD + kh * (D / 4) + lane;
+        float s = simd_sum(dot(q, float4(kc[at]))), mn = max(m, s), cr = exp(m - mn), pr = exp(s - mn);
+        acc = acc * cr + pr * float4(vc[at]); l = l * cr + pr; m = mn;
+    }
+    if (p.n_split == 1) {
+        device const float4 *gate = (device const float4 *)(A + p.gate_off + h * D + 4 * lane);
+        *(device float4 *)(A + p.att_off + h * D + 4 * lane) = acc / l / (1.0f + exp(-*gate));
+    } else {
+        device float *o = A + p.part_off + ((ulong)h * p.n_split + s_id) * (D + 2);
+        *(device packed_float4 *)(o + 4 * lane) = acc;
+        if (lane == 0) { o[D] = m; o[D + 1] = l; }
+    }
+}
 // merge the n_split partial softmaxes of attn. Threadgroup g = token g / NH, q head g % NH; thread d = output dim.
 kernel void attn_merge(device float *A [[buffer(0)]], constant ATT &p [[buffer(3)]],
                        uint g [[threadgroup_position_in_grid]], uint d [[thread_index_in_threadgroup]]) {
@@ -180,12 +215,12 @@ kernel void attn_merge(device float *A [[buffer(0)]], constant ATT &p [[buffer(3
 // Thread tid owns row tid / 4, columns (tid % 4) * 8 .. +8 of each FA_BQ x FA_BK score tile.
 #define FA_BQ 32
 #define FA_BK 32
-#define FA_D 256
 // SP = false: every key up to the last token of the group, K/V tiles read straight from the cache.
 // SP = true (QSA past top_k): only the pools any of the group's tokens selected (or sees densely, or has in its tail),
 // 8 pools = 32 keys per tile, their K then V rows gathered into threadgroup memory; each row still masks its own selection.
 // Q8: the K/V tiles are gathered (dequantized) into threadgroup memory as in SP.
-template <bool SP, bool Q8>
+// D: head dim. n_swa > 0: keys from the window start of the group's first token, each row masks its own window.
+template <bool SP, bool Q8, int D>
 kernel void fa_t(device float *A [[buffer(0)]], device const uchar *kc [[buffer(1)]], device const uchar *vc [[buffer(2)]],
                  constant ATT &p [[buffer(3)]], device const half *qh [[buffer(4)]], device const uint *sel [[buffer(5)]],
                  uint g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
@@ -193,9 +228,8 @@ kernel void fa_t(device float *A [[buffer(0)]], device const uchar *kc [[buffer(
     threadgroup float ss[FA_BQ * FA_BK], rs[FA_BQ];
     threadgroup half ps[FA_BQ * FA_BK];
     constexpr bool ST = SP || Q8;   // K/V tiles staged in threadgroup memory
-    threadgroup half kv[ST ? FA_BK * FA_D : 4];
+    threadgroup half kv[ST ? FA_BK * D : 4];
     threadgroup uint kpos[FA_BK];
-    const int D = FA_D;
     uint G = p.NH / p.NKV, QT = FA_BQ / G, KD = p.NKV * D, QD = p.NH * D;
     uint kh = g % p.NKV, t0 = (g / p.NKV) * QT, nt = min(QT, p.T - t0), rows = nt * G;
     uint n_max = p.pos0 + t0 + nt;
@@ -208,8 +242,8 @@ kernel void fa_t(device float *A [[buffer(0)]], device const uchar *kc [[buffer(
     auto tQ = tensor<device half, dextents<int32_t, 2>, tensor_inline>((device half *)qh + ((ulong)kh * p.T + t0) * G * D,
                                                                         dextents<int32_t, 2>(D, rows));
     auto tS = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(ss, dextents<int32_t, 2>(FA_BK, FA_BQ));
-    constexpr auto dS = matmul2d_descriptor(FA_BQ, FA_BK, FA_D, false, true, false);
-    constexpr auto dO = matmul2d_descriptor(FA_BQ, FA_D, FA_BK, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto dS = matmul2d_descriptor(FA_BQ, FA_BK, D, false, true, false);
+    constexpr auto dO = matmul2d_descriptor(FA_BQ, D, FA_BK, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<dS, execution_simdgroups<4>> opS;
     matmul2d<dO, execution_simdgroups<4>> opO;
     typedef tensor<device half, dextents<int32_t, 2>, tensor_inline> dev_t;
@@ -236,7 +270,7 @@ kernel void fa_t(device float *A [[buffer(0)]], device const uchar *kc [[buffer(
         float s[8], mx = -INFINITY;
         for (int i = 0; i < 8; i++) {
             uint c = cq + i, k = SP ? kpos[c] : k0 + c;
-            s[i] = rlive && (int)c < nk && k < nvis && qsa_keep(p, srow, nvis - 1, k) ? ss[r * FA_BK + c] * scale : -INFINITY;
+            s[i] = rlive && (int)c < nk && k < nvis && (!p.n_swa || k + p.n_swa >= nvis) && qsa_keep(p, srow, nvis - 1, k) ? ss[r * FA_BK + c] * scale : -INFINITY;
             mx = max(mx, s[i]);
         }
         mx = max(mx, simd_shuffle_xor(mx, 1)); mx = max(mx, simd_shuffle_xor(mx, 2));
@@ -265,7 +299,7 @@ kernel void fa_t(device float *A [[buffer(0)]], device const uchar *kc [[buffer(
     };
 
     if (!SP) {
-        for (uint k0 = 0; k0 < n_max; k0 += FA_BK) tile(k0, (int)min((uint)FA_BK, n_max - k0));
+        for (uint k0 = p.n_swa && p.pos0 + t0 + 1 > p.n_swa ? p.pos0 + t0 + 1 - p.n_swa : 0; k0 < n_max; k0 += FA_BK) tile(k0, (int)min((uint)FA_BK, n_max - k0));
     } else {
         // union of the pools the group's tokens attend, walked in pool order, 8 pools per tile
         uint kp = p.kpool, npool = (n_max + kp - 1) / kp, pend[8], np = 0;
@@ -299,6 +333,7 @@ kernel void fa_t(device float *A [[buffer(0)]], device const uchar *kc [[buffer(
         A[p.att_off + o] = cO[i] * rs[row] * sigm(A[p.gate_off + o]);
     }
 }
-#define FA(SP, Q8, NAME) template [[host_name(NAME)]] kernel void fa_t<SP, Q8>(device float *, device const uchar *, \
+#define FA(SP, Q8, D, NAME) template [[host_name(NAME)]] kernel void fa_t<SP, Q8, D>(device float *, device const uchar *, \
     device const uchar *, constant ATT &, device const half *, device const uint *, uint, uint);
-FA(false, false, "fa") FA(true, false, "fa_sparse") FA(false, true, "fa_q8") FA(true, true, "fa_sparse_q8")
+FA(false, false, 256, "fa") FA(true, false, 256, "fa_sparse") FA(false, true, 256, "fa_q8") FA(true, true, 256, "fa_sparse_q8")
+FA(false, false, 128, "fa_d128")

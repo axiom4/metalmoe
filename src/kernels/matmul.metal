@@ -34,6 +34,40 @@ kernel void NAME(device const uchar *W [[buffer(0)]], device float *A [[buffer(1
         A[p.y_off + ys * p.y_stride + row] = v;                                                        \
     }                                                                                                  \
 }
+// SwiGLU in one pass (decode, up to 4 tokens): gate and up rows share the x loads, no swiglu dispatch and barrier after.
+// No shadow experts (their up copy lives elsewhere): the host falls back to two matvecs and swiglu.
+#define MVG_KERNEL(NAME, CHUNK, ROWBYTES)                                                             \
+kernel void NAME(device const uchar *W [[buffer(0)]], device float *A [[buffer(1)]],                  \
+                 device const int *ids [[buffer(2)]], constant MV &p [[buffer(3)]],                    \
+                 uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) { \
+    uint L = p.lanes, row = tg.x * (256 / L) + tid / L, j = tid % L, slot = tg.y;                      \
+    int ex = p.e_stride ? ids[slot] : 0, ws = p.tbl_off ? ids[p.tbl_off + ex] : ex;                    \
+    device const uchar *w = W + p.w_off + (ulong)ws * p.e_stride + (ulong)row * (ROWBYTES), *u = w + p.glu_off; \
+    device const float *x = A + p.x_off + (slot / p.x_div) * p.x_stride;                               \
+    float a[4] = {}, b[4] = {};                                                                        \
+    if (row < p.n_out)                                                                                 \
+        for (uint c = j; c < p.n_in / 32; c += L) {                                                    \
+            float4 wc[8], uc[8]; CHUNK(w, c, wc); CHUNK(u, c, uc);                                     \
+            for (uint t = 0; t < p.n_tok; t++) {                                                       \
+                a[t] += dot32(wc, x + t * p.x_stride + c * 32); b[t] += dot32(uc, x + t * p.x_stride + c * 32); \
+            }                                                                                          \
+        }                                                                                              \
+    for (uint t = 0; t < p.n_tok; t++) {                                                               \
+        float v = a[t], v2 = b[t];                                                                     \
+        for (uint o = L / 2; o > 0; o >>= 1) v += simd_shuffle_xor(v, o), v2 += simd_shuffle_xor(v2, o); \
+        if (row >= p.n_out || j) continue;                                                             \
+        A[p.y_off + (slot + t) * p.y_stride + row] = silu(v) * v2;                                     \
+    }                                                                                                  \
+}
+MVG_KERNEL(mvg_q8_0, chunk_q8_0, (p.n_in / 32) * 34)
+MVG_KERNEL(mvg_q4_K, chunk_q4_K, (p.n_in / 256) * 144)
+MVG_KERNEL(mvg_q2_K, chunk_q2_K, (p.n_in / 256) * 84)
+MVG_KERNEL(mvg_q3_K, chunk_q3_K, (p.n_in / 256) * 110)
+MVG_KERNEL(mvg_q5_K, chunk_q5_K, (p.n_in / 256) * 176)
+MVG_KERNEL(mvg_q6_K, chunk_q6_K, (p.n_in / 256) * 210)
+MVG_KERNEL(mvg_bf16, chunk_bf16, p.n_in * 2)
+MVG_KERNEL(mvg_f32, chunk_f32, p.n_in * 4)
+MVG_KERNEL(mvg_nvfp4, chunk_nvfp4, (p.n_in / 64) * 36)
 MV_KERNEL(mv_q8_0, chunk_q8_0, (p.n_in / 32) * 34, 4)
 MV_KERNEL(mv8_q8_0, chunk_q8_0, (p.n_in / 32) * 34, MV_MAX_T)
 MV_KERNEL(mv_q4_K, chunk_q4_K, (p.n_in / 256) * 144, 4)
@@ -52,6 +86,46 @@ MV_KERNEL(mv_f32, chunk_f32, p.n_in * 4, 4)
 MV_KERNEL(mv8_f32, chunk_f32, p.n_in * 4, MV_MAX_T)
 MV_KERNEL(mv_nvfp4, chunk_nvfp4, (p.n_in / 64) * 36, 4)
 MV_KERNEL(mv8_nvfp4, chunk_nvfp4, (p.n_in / 64) * 36, MV_MAX_T)
+
+// q4_K matvec of one token, dense weights (Muse Glimmer decode): 8 lanes per row, 32 rows per threadgroup; a lane takes
+// 64 values at a time (both nibbles of 32 bytes, read as two uint4), and the mins cost one sum of x per 32 values:
+// row . x = d sum_j s_j (q_j . x_j) - dm sum_j m_j sum(x_j). About 85% of the memory bandwidth on an M5 Max (mv_q4_K: 50%).
+// GLU: the up matrix (glu_off bytes on) over the same x too, y = silu(gate . x) * (up . x).
+#define MV1_LANES 8
+template <bool GLU>
+kernel void mv1_q4(device const uchar *W [[buffer(0)]], device float *A [[buffer(1)]], constant MV &p [[buffer(3)]],
+                   uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    uint j = tid % MV1_LANES, row = tg * (256 / MV1_LANES) + tid / MV1_LANES;
+    if (row >= p.n_out) return;
+    device const uchar *w = W + p.w_off + (ulong)row * (p.n_in / 256 * 144);
+    device const float4 *x = (device const float4 *)(A + p.x_off);
+    float a[2] = {};
+    for (uint c = j; c < p.n_in / 64; c += MV1_LANES) {
+        float4 x0[8], x1[8], t0 = 0, t1 = 0;
+        for (int l = 0; l < 8; l++) { x0[l] = x[c * 16 + l]; t0 += x0[l]; }
+        for (int l = 0; l < 8; l++) { x1[l] = x[c * 16 + 8 + l]; t1 += x1[l]; }
+        float2 sx = float2(t0.x + t0.y + t0.z + t0.w, t1.x + t1.y + t1.z + t1.w);
+        uint k = c & 3, sh = 16 * (k & 1);   // chunks 2k (low nibbles) and 2k + 1 (high) of superblock c / 4
+        for (int i = 0; i < (GLU ? 2 : 1); i++) {
+            device const uint4 *b = (device const uint4 *)(w + (c >> 2) * 144 + (i ? p.glu_off : 0));
+            uint4 h = b[0], q0 = b[1 + 2 * k], q1 = b[2 + 2 * k];
+            uint sc = k < 2 ? h.y & 0x3F3F3F3Fu : (h.w & 0x0F0F0F0Fu) | ((h.y >> 2) & 0x30303030u);          // as q4k_scale
+            uint mn = k < 2 ? h.z & 0x3F3F3F3Fu : ((h.w >> 4) & 0x0F0F0F0Fu) | ((h.z >> 2) & 0x30303030u);
+            float2 d = float2(as_type<half2>(h.x)), s = float2(as_type<uchar2>(ushort(sc >> sh))), m = float2(as_type<uchar2>(ushort(mn >> sh)));
+            uint4 l0 = q0 & 0x0F0F0F0Fu, l1 = q1 & 0x0F0F0F0Fu, h0 = (q0 >> 4) & 0x0F0F0F0Fu, h1 = (q1 >> 4) & 0x0F0F0F0Fu;
+            float2 v = 0;
+            for (int l = 0; l < 4; l++)
+                v += float2(dot(float4(as_type<uchar4>(l0[l])), x0[l]) + dot(float4(as_type<uchar4>(l1[l])), x0[4 + l]),
+                            dot(float4(as_type<uchar4>(h0[l])), x1[l]) + dot(float4(as_type<uchar4>(h1[l])), x1[4 + l]));
+            a[i] += d.x * dot(s, v) - d.y * dot(m, sx);
+        }
+    }
+    float2 v = float2(a[0], a[1]);
+    for (uint o = MV1_LANES / 2; o > 0; o >>= 1) v += simd_shuffle_xor(v, o);
+    if (j == 0) A[p.y_off + row] = GLU ? silu(v.x) * v.y : v.x;
+}
+template [[host_name("mv1_q4_K")]] kernel void mv1_q4<false>(device const uchar *, device float *, constant MV &, uint, uint);
+template [[host_name("mvg1_q4_K")]] kernel void mv1_q4<true>(device const uchar *, device float *, constant MV &, uint, uint);
 
 // ---------------------------------------------------------------- matmul (T large): 64 rows x 32 columns per threadgroup
 // Columns are tokens, or (MoE) the entries of expert e's list: entry v -> x row v / x_div, y row v.

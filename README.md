@@ -94,7 +94,7 @@ ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen4 CLAUDE_CODE_MAX_CONTEXT_TOKENS=131072 CLAUDE
 API_TIMEOUT_MS=1800000 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 claude
 ```
 
-[tools/cc.sh](tools/cc.sh) `qwen|inkling[-ablated] [claude args]` does both (`-ablated`: with the uncensored edit, `METALMOE_ABLATE`): it starts the server in the background (port 8090
+[tools/cc.sh](tools/cc.sh) `qwen|inkling[-ablated]|glimmer [claude args]` does both (`-ablated`: with the uncensored edit, `METALMOE_ABLATE`): it starts the server in the background (port 8090
 for both, log in `~/.cache/metalmoe-<mode>.log`) unless it already listens, refuses while another server runs (other model
 or mode, or one it did not start), and starts Claude Code with the settings below in the current directory (link it into the `PATH`, e.g.
 `ln -s "$PWD/tools/cc.sh" ~/.local/bin/cc.sh`, to run it from a project). The key is `$METALMOE_KEY`, else one kept in
@@ -214,7 +214,7 @@ metalmoe_agent -p "what does main.c do?"      # one answer on stdout
 metalmoe_agent -c                             # continue the last session here;  -r [id]: resume one
 ```
 
-- **Model**: `-m`, else `$METALMOE_AGENT_MODEL`, else qwen (with the MTP file and `METALMOE_EXPERT_CACHE_GB=8`);
+- **Model**: `-m`, else `$METALMOE_AGENT_MODEL`, else qwen (with the MTP file and `METALMOE_EXPERT_CACHE_GB=auto`);
   the context is `CLAUDE_CODE_MAX_CONTEXT_TOKENS` (131072), the output limit `CLAUDE_CODE_MAX_OUTPUT_TOKENS`
   (32000; compaction starts at window − limit − 13k, about 86k), snapshots in `~/.cache/metalmoe` or
   `~/.cache/metalmoe-inkling`, web search with `METALMOE_SEARXNG=url`.
@@ -319,6 +319,7 @@ flowchart LR
 | [src/inkling2.c](src/inkling2.c) | Inkling 2 (`inkling2_loop`): loading and CPU reference forward (see Inkling 2) |
 | [src/inkling2_metal.m](src/inkling2_metal.m), [src/kernels/inkling2.metal](src/kernels/inkling2.metal) | Inkling 2 Metal path: host (blocks of 512 tokens, shared matmuls and expert lists) and kernels (depth mix, loop control, short conv, relative-bias attention and its flash-attention prefill, sigmoid router, SITU) |
 | [src/ink2_dspark.c](src/ink2_dspark.c), [src/kernels/dspark.metal](src/kernels/dspark.metal) | Inkling 2 DSpark drafter: safetensors loading, CPU reference, `ink2_spec_next`; its kernels (context from the taps, block attention, Markov head) |
+| [src/glimmer.m](src/glimmer.m) | Muse Glimmer: loading, Metal blocks (shared matmul and attention kernels), K/V snapshots |
 | [tools/ppl.c](tools/ppl.c) | perplexity of a text (prefill, then teacher-forced decode), speeds, expert cache counters |
 | [tools/metalmoe_server.c](tools/metalmoe_server.c) | Anthropic Messages API for Claude Code: chat template, tool calls, SSE, prompt cache |
 | [tools/agent/](tools/agent/) | metalmoe_agent: terminal UI, agent loop, tools, permissions, hooks, MCP, sessions |
@@ -595,6 +596,32 @@ With the edit the logits move away from the stock model's (corr 0.94-0.99 over t
 mostly the same); there is no GGUF of the edited model to compare against exactly. A Qwen4 edit file is refused by
 the Inkling loader and the other way round.
 
+## Muse Glimmer 1.5
+
+`Muse-Glimmer-1.5-30B` (GGUF architecture `muse-glimmer`, one file, Metal only): a dense transformer of 52 layers,
+three with a 2048-token sliding window then one global, with a gated attention output. The server, `metalmoe_agent -m
+glimmer` and `tools/cc.sh glimmer` run it; llama.cpp is the reference (`glim_logits_test`: same tokens, logits corr
+0.999 or better past the window, prefill and decode).
+
+```sh
+tools/cc.sh glimmer     # expects models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf
+```
+
+Memory: 15.7 GB of weights and 52 KB of K/V per position (7 GB at 131072). A prompt-cache snapshot keeps only the
+last 2048 rows of the sliding-window layers. No speculative decoding, no images, no ablation edit, one worker.
+
+Speed on the M5 Max, runs alternated with `llama-bench` while other apps also used the GPU (`glim_logits_test model bench`):
+
+| | MetalMoE | llama.cpp |
+|---|---|---|
+| prefill, 2048 tokens | 450-580 tok/s | 410-440 tok/s |
+| prefill, 8192 tokens | ~330 tok/s | ~310 tok/s |
+| decode, empty context | ~23 tok/s | ~24.5 tok/s |
+| decode, 2048 tokens in context | ~21.5 tok/s | not measured |
+
+Decode is bound by memory: each token reads 14.9 GB of weights, about 39 of its 45 ms, at some 380 GB/s where a
+read-only kernel reached 404. Prefill attention runs on the tensor units (`fa_d128`); one-token steps use `mv1_q4_K` and `attn1`.
+
 ## Speculative decoding with MTP
 
 The MTP layer is one extra transformer layer (attention + MoE) with its own caches. From the target's residual streams
@@ -674,6 +701,7 @@ Most tests take the first model shard; the ones marked llama.cpp need it install
 | `tok_test model [files]` | tokenizer vs llama.cpp (llama.cpp) |
 | `ink2_logits_test model [prompt]` | Inkling 2: tokens vs `llama_tokenize`, CPU path vs llama.cpp per position; `INK2_GPU=1`: Metal path on a 2610-token prompt, one block call then 8 decode steps (llama.cpp) |
 | `ink2_gpu_test model [n]` | Inkling 2: Metal vs CPU path, prompt block then n decode steps; `bench`: GPU only, 2048-token prefill and 64 decode steps; `attn`: one 3001-token prefill vs 3000 + a decode step (prefill and decode attention kernels, rel err under 1e-3); `snap`: snapshot restores (after the SWA ring wrapped, after another sequence, through a file) give bit-identical logits |
+| `glim_logits_test model [prompt]` | Muse Glimmer: tokens vs `llama_tokenize`, Metal logits vs llama.cpp on a prompt longer than the sliding window (one block call, then 8 decode steps), and a snapshot restore gives bit-identical logits; `GLIM_CHUNK=k`: in calls of k tokens; `bench`: ours alone, `GLIM_BENCH_N` (2048) tokens then 32 decode steps (llama.cpp) |
 | `ink2_dspark_test model mtp [gpu] [n] [prompt]` | Inkling 2 DSpark drafter: CPU, drafts against greedy decoding (accepted per depth); `gpu`: speculative vs plain decoding, the same tokens, tokens per step, speed |
 | `logits_test model [prompt]` | CPU path vs llama.cpp per position; `METALMOE_GPU=1`: Metal path (llama.cpp) |
 | `ref_prefill_test model file` | blocked prefill vs llama.cpp batched, last-token logits (llama.cpp) |
@@ -695,7 +723,7 @@ Environment variables:
 | `METALMOE_IMG_MAX_TOKENS=n` | cells per image at most (1024; llama.cpp allows 4096, but the CPU encoder's attention grows as the square) |
 | `SPEC_DIFF=1` | `spec_test` prints the per-row logit difference between verify rows and plain decode |
 | `SPEC_TEMP=t` | `spec_test` samples at temperature t (seed 1, min-p 0.05) on both paths; `SPEC_TOPK` (20) and `SPEC_TOPP` (0.95) set top-k and top-p |
-| `METALMOE_EXPERT_CACHE_GB=n` | keep the routed experts in an n GB cache instead of wiring all 18.1 GB (see Expert cache); needs gate, up and down of the same size (not Q5_K_M's q6_K down) |
+| `METALMOE_EXPERT_CACHE_GB=n` | keep the routed experts in an n GB cache instead of wiring all 18.1 GB (see Expert cache); `auto`: sized at load to the memory left (GPU working set and reclaimable pages, less 6 GB); needs gate, up and down of the same size (not Q5_K_M's q6_K down) |
 | `METALMOE_SHADOW=file` | with the cache: run cache misses on a low-bit copy of the experts instead of waiting for the disk (see Shadow experts); `self` for the test |
 | `METALMOE_ABLATE=file` | apply a directional-ablation edit to the block outputs: Qwen4 `edit.safetensors` (see Uncensored edit), Inkling 2 via `tools/ink2_edit.py` (see Inkling 2) |
 | `METALMOE_LOOP=a:b:n` | Qwen4 as a looped transformer: blocks a..b run n times in all (shared weights, own caches and states, no PLE on repeats; 63 visits at most). Experimental, the model was not trained so: perplexity over 1024 tokens rose 0.3-3% for 4..7, 8..11, 4..11 and 2..13 twice, and decoding slowed 10-40% |

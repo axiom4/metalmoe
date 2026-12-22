@@ -355,6 +355,21 @@ kernel void ink_resid(device float *A [[buffer(0)]], constant IRES &p [[buffer(1
     device float *b = A + p.blk_off + t * p.E;
     for (uint i = tid; i < p.E; i += TG) { b[i] = cur[i] * k; cur[i] = a[i]; }
 }
+// Muse Glimmer, threadgroup t: cur += rms(o) * post, then x = rms(cur) * next (S offsets): the end of one sublayer and
+// the norm that starts the next, in one dispatch
+kernel void glim_post(device float *A [[buffer(0)]], device const float *S [[buffer(1)]], constant GPOST &p [[buffer(2)]],
+                      uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float sh[32];
+    device float *cur = A + p.cur_off + t * p.E, *x = A + p.x_off + t * p.E;
+    device const float *o = A + p.o_off + t * p.E;
+    float ss = 0, v[64];   // E <= 64 * TG
+    for (uint i = tid; i < p.E; i += TG) ss += o[i] * o[i];
+    float k = rsqrt(tg_sum(ss, sh, tid, TG) / p.E + p.post_eps);
+    ss = 0;
+    for (uint i = tid; i < p.E; i += TG) { float c = cur[i] + o[i] * k * S[p.post_off + i]; cur[i] = c; v[i / TG] = c; ss += c * c; }
+    k = rsqrt(tg_sum(ss, sh, tid, TG) / p.E + p.next_eps);
+    for (uint i = tid; i < p.E; i += TG) x[i] = v[i / TG] * k * S[p.next_off + i];
+}
 // cur = a over T * E floats
 kernel void ink_copy(device float *A [[buffer(0)]], constant IRES &p [[buffer(1)]], uint i [[thread_position_in_grid]]) {
     if (i < p.T * p.E) A[p.cur_off + i] = A[p.a_off + i];

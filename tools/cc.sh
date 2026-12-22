@@ -1,5 +1,5 @@
 #!/bin/bash
-# Run Claude Code on a local model: tools/cc.sh qwen|inkling|qwen-ablated|inkling-ablated [claude args...]
+# Run Claude Code on a local model: tools/cc.sh qwen|inkling|qwen-ablated|inkling-ablated|glimmer [claude args...]
 # Starts build/metalmoe_server in the background if it is not already listening, then runs claude.
 # -ablated applies the uncensored directional-ablation edit (METALMOE_ABLATE).
 # The server keeps running after claude exits (its prompt cache stays warm); stop it with: tools/cc.sh stop
@@ -16,8 +16,11 @@ case "$mode" in
   inkling|inkling-ablated)
     name=inkling abl=models/inkling-uncensored-edit.safetensors
     srv=(./build/metalmoe_server models/Inkling-2-Mini-UD-Q4_K_M.gguf -s "$HOME/.cache/metalmoe-inkling") ;;
+  glimmer)
+    name=glimmer abl=
+    srv=(./build/metalmoe_server models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf -s "$HOME/.cache/metalmoe-glimmer") ;;
   stop) pkill -f build/metalmoe_server && echo stopped || echo "no server"; exit 0 ;;
-  *)    echo "usage: $0 qwen|inkling|qwen-ablated|inkling-ablated|stop [claude args...]" >&2; exit 2 ;;
+  *)    echo "usage: $0 qwen|inkling|qwen-ablated|inkling-ablated|glimmer|stop [claude args...]" >&2; exit 2 ;;
 esac
 shift
 unset METALMOE_ABLATE

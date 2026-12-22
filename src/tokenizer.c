@@ -110,6 +110,7 @@ tokenizer *tok_load(const gguf *g) {
     const gkv *kp = gguf_find(g, "tokenizer.ggml.pre");
     t->gpt4o = kp && kp->type == GT_STR && kp->v.s.n == 8 && !memcmp(kp->v.s.s, "inkling2", 8);
     t->im_end = tok_find(t, "<|im_end|>");
+    if (t->im_end < 0) t->im_end = tok_find(t, "<|eot|>");   // Muse Glimmer's end of turn (its eos is <|end_of_text|>)
     t->endoftext = tok_find(t, "<|endoftext|>");
     // GPT-2 bytes_to_unicode
     int k = 0;

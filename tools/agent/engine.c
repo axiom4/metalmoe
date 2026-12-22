@@ -39,7 +39,7 @@ int engine_start(const char *name) {
         model = xasprintf("%s/models/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf", root);
         mtp = xasprintf("%s/models/mtp-Qwen4-35B-A3B-Q8_0.gguf", root);
         snap = xasprintf("%s/.cache/metalmoe", home);
-        setenv("METALMOE_EXPERT_CACHE_GB", "8", 0);   // 36 GB machine: the experts in an 8 GB pool
+        setenv("METALMOE_EXPERT_CACHE_GB", "auto", 0);   // the experts in a pool sized to the memory free at load
         if (ablated) { char *a = xasprintf("%s/models/uncensored-edit.safetensors", root); setenv("METALMOE_ABLATE", a, 1); free(a); }
         if (!strcmp(C.model, "local")) { free(C.model); C.model = xstrdup("qwen4"); }
     } else if (!strcmp(base, "inkling")) {
@@ -48,8 +48,12 @@ int engine_start(const char *name) {
         snap =xasprintf("%s/.cache/metalmoe-inkling", home);
         if (ablated) { char *a = xasprintf("%s/models/inkling-uncensored-edit.safetensors", root); setenv("METALMOE_ABLATE", a, 1); free(a); }
         if (!strcmp(C.model, "local")) { free(C.model); C.model = xstrdup("inkling"); }
+    } else if (!strcmp(name, "glimmer")) {   // no drafter, no ablation edit
+        model = xasprintf("%s/models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf", root);
+        snap = xasprintf("%s/.cache/metalmoe-glimmer", home);
+        if (!strcmp(C.model, "local")) { free(C.model); C.model = xstrdup("glimmer"); }
     } else if (strstr(name, ".gguf")) model = abs_path(name);   // any GGUF the engine reads, no MTP
-    else { snprintf(err, sizeof err, "unknown model %s: qwen, inkling, qwen-ablated, inkling-ablated or a .gguf path", name); free(root); return -1; }
+    else { snprintf(err, sizeof err, "unknown model %s: qwen, inkling, qwen-ablated, inkling-ablated, glimmer or a .gguf path", name); free(root); return -1; }
     free(root);
     struct stat st;
     if (stat(model, &st)) { snprintf(err, sizeof err, "model file not found: %s", model); return -1; }

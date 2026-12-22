@@ -171,6 +171,29 @@ static void matmul_exp(pass *b, const W *w, uint32_t x, uint32_t y, uint32_t xs,
             x_div, n_out, tbl, 2);
 }
 
+// Decode SwiGLU y = silu(gate x) * (up x) in one mvg dispatch (shared expert: ex 0, up to 4 tokens; routed experts:
+// ex 1, x row slot / K). mat >= 0: from the expert cache pool, where up sits one matrix after gate. Returns 0 when it
+// does not apply (shapes or buffers differ, prefill); the caller then runs the two matvecs and swiglu.
+static int glu_run(pass *b, const W *gw, const W *uw, uint32_t x, uint32_t y, int ex, int mat, uint32_t tbl) {
+    gpu *g = b->g; int T = b->T, K = b->m->n_expert_used;
+    if (T > (ex ? MV_MAX_T : 4) || gw->type != uw->type || gw->ne0 != uw->ne0 || gw->ne1 != uw->ne1) return 0;
+    uint32_t n_in = (uint32_t)gw->ne0, n_out = (uint32_t)gw->ne1;
+    uint64_t es = ex ? row_bytes(gw->type, n_in) * n_out : 0;
+    MV p = { .n_in = n_in, .n_out = n_out, .e_stride = es, .x_off = x, .x_stride = n_in, .y_off = y, .y_stride = n_out,
+             .lanes = mv_lanes(n_in), .n_tok = ex ? 1 : T, .x_div = ex ? K : 1 };
+    id<MTLBuffer> buf;
+    if (mat >= 0) { buf = g->pool; p.e_stride = 3 * es; p.glu_off = (int64_t)es; p.tbl_off = tbl; }
+    else {
+        wchunk *c = chunk_of(g, gw);
+        if (c != chunk_of(g, uw)) return 0;
+        buf = c->buf; p.w_off = (uint64_t)((const uint8_t *)gw->d - c->base);
+        p.glu_off = (const uint8_t *)uw->d - (const uint8_t *)gw->d;
+    }
+    bind(b, 0, buf); bind(b, 1, g->act); bind(b, 2, g->I); ARGS(b, 3, p);
+    run3(b, g->mvg[wtype(gw->type)], (n_out + 256 / p.lanes - 1) / (256 / p.lanes), ex ? (NSUInteger)T * K : 1, 1, 256);
+    return 1;
+}
+
 // ---------------------------------------------------------------- hyper-connections
 static HC hc_params(pass *b) {
     gpu *g = b->g; metalmoe *m = b->m;
@@ -239,11 +262,11 @@ static void encode_deltanet(pass *b, int il) {
               .ckpt = b->ckpt };
     bind(b, 0, g->act); bind(b, 1, g->S); bind(b, 2, g->conv_state[il]); ARGS(b, 3, p); bind(b, 4, g->ck_conv[il]);
     grid(b, g->ssm_conv, C);
-    ARGS(b, 1, p);
-    run(b, g->l2_heads, T * 2 * HK, Dk);
+    bool chunked = g->tensor_mm && T > MV_MAX_T && Dk == 128;
+    if (chunked) { ARGS(b, 1, p); run(b, g->l2_heads, T * 2 * HK, Dk); }   // delta_rule normalises q, k itself
     stage(b, 3, "conv_l2");
     bind(b, 0, g->act); bind(b, 1, g->S); bind(b, 2, g->ssm_state[il]); ARGS(b, 3, p); bind(b, 4, g->ck_ssm[il]);
-    if (g->tensor_mm && T > MV_MAX_T && Dk == 128) {   // 64-token chunks, 32 state columns per threadgroup
+    if (chunked) {   // 64-token chunks, 32 state columns per threadgroup
         run(b, g->gdn_prep, (NSUInteger)((T + 63) / 64) * HV, 128);
         run(b, g->gdn_chunk, HV * (Dk / 32), 128);
         run(b, g->gdn_norm, (NSUInteger)T * HV, Dk);
@@ -309,11 +332,9 @@ static void encode_attention(pass *b, int il) {
     } else {   // QT query tokens share each K/V tile: 32 * (NH/NKV) * QT threads <= 1024
         int QT = T >= 4 && 32 * G * 4 <= 1024 ? 4 : 1;
         // split-K: NKV threadgroups alone leave most of the GPU idle at long context
-        // as in the kernel: KCH-aligned splits of at least att_split_keys keys, at most mx of them for the last token
-        uint32_t mx = att_split_max < ATT_SPLIT_CAP ? att_split_max : ATT_SPLIT_CAP, n_max = b->pos0 + T;
-        uint32_t len = ((att_split_keys > (n_max + mx - 1) / mx ? att_split_keys : (n_max + mx - 1) / mx) + 7) / 8 * 8;
+        uint32_t mx = att_split_max < ATT_SPLIT_CAP ? att_split_max : ATT_SPLIT_CAP;
         p.split_keys = att_split_keys; p.split_max = mx;
-        p.n_split = T <= MV_MAX_T ? (n_max + len - 1) / len : 1;
+        p.n_split = T <= MV_MAX_T ? att_splits(b->pos0, T, QT, 0, att_split_keys, mx) : 1;
         ARGS(b, 3, p);
         run(b, g->kv_q8 ? g->attn_q8 : g->attn, (NSUInteger)((T + QT - 1) / QT) * m->n_head_kv * p.n_split, 32 * G * QT);
         if (p.n_split > 1) run(b, g->attn_merge, T * m->n_head, m->head_dim);
@@ -330,8 +351,12 @@ static void encode_moe(pass *b, int il) {
     // decode: four levels of independent matvecs instead of twelve serial dispatches; the shared expert hides under
     // the router and the routed experts
     matmul_f32(b, &l->gate_inp, g->cur, g->lg, T, 0, 0, 0);   // router: half activations flip near-tie picks
-    concurrent(b); matmul(b, &l->gate_shexp, g->cur, g->sa, T, 0, 0, 0);
-    concurrent(b); matmul(b, &l->up_shexp, g->cur, g->sb, T, 0, 0, 0);
+    concurrent(b);
+    int sh_glu = glu_run(b, &l->gate_shexp, &l->up_shexp, g->cur, g->sa, 0, -1, 0);
+    if (!sh_glu) {
+        matmul(b, &l->gate_shexp, g->cur, g->sa, T, 0, 0, 0);
+        concurrent(b); matmul(b, &l->up_shexp, g->cur, g->sb, T, 0, 0, 0);
+    }
     W gs = l->gate_inp_shexp; gs.ne1 = 1;   // the shared-expert gate: one output
     concurrent(b); matmul(b, &gs, g->cur, g->sg, T, 0, 1, 0);
     // expert cache prefetch: the next layer's router on this layer's input guesses its picks (pre-gating);
@@ -342,11 +367,14 @@ static void encode_moe(pass *b, int il) {
               .a_off = g->ea, .b_off = g->eb, .n_ab = T * K * FF, .eo_off = g->eo, .sh_off = g->sh, .sg_off = g->sg,
               .out_off = g->blk, .list_off = g->i_list, .cnt_off = g->i_cnt, .list_stride = T_MAX,
               .mg_pos = il < m->n_layer ? (uint32_t)b->pos0 : ~0u, .layer = il };
-    MOE ps = p; ps.a_off = g->sa; ps.b_off = g->sb; ps.n_ab = T * m->n_ff_shexp;
-    bind(b, 0, g->act); ARGS(b, 1, ps);
-    grid(b, g->swiglu, T * m->n_ff_shexp);
+    if (!sh_glu) {
+        MOE ps = p; ps.a_off = g->sa; ps.b_off = g->sb; ps.n_ab = T * m->n_ff_shexp;
+        bind(b, 0, g->act); ARGS(b, 1, ps);
+        grid(b, g->swiglu, T * m->n_ff_shexp);
+    }
     bind(b, 0, g->act); bind(b, 1, g->I); ARGS(b, 2, p); bind(b, 3, g->rmg); bind(b, 4, g->ecnt);
-    concurrent(b); run(b, g->router_topk, T, 256);
+    if (!sh_glu) concurrent(b);   // fused: router_topk waits only on the router logits (barrier after the matvecs)
+    run(b, g->router_topk, T, 256);
     if (pf) {
         MOE pp = p; pp.lg_off = g->lg2; pp.ids_off = g->i_pred; pp.w_off = g->w2; pp.mg_pos = ~0u;
         ARGS(b, 2, pp);
@@ -361,11 +389,16 @@ static void encode_moe(pass *b, int il) {
     uint32_t tbl = g->i_tbl + il * NE;   // cached experts: wait until the loader thread has this layer's picks
     if (c) b->e = ecache_handshake(g, b->cb, b->e, il, T * K, pf);
     const W *sw = c && g->shadow && T * K <= SHADOW_LOAD_MAX ? g->sw[il] : NULL;   // prefill: every pick gets a slot
-    matmul_exp(b, &l->gate_exps, g->cur, g->ea, E, K, FF, c ? 0 : -1, tbl, sw ? &sw[0] : NULL);
-    concurrent(b); matmul_exp(b, &l->up_exps, g->cur, g->eb, E, K, FF, c ? 1 : -1, tbl, sw ? &sw[1] : NULL);
+    int ex_glu = !sw && glu_run(b, &l->gate_exps, &l->up_exps, g->cur, g->ea, 1, c ? 0 : -1, tbl);
+    if (!ex_glu) {
+        matmul_exp(b, &l->gate_exps, g->cur, g->ea, E, K, FF, c ? 0 : -1, tbl, sw ? &sw[0] : NULL);
+        concurrent(b); matmul_exp(b, &l->up_exps, g->cur, g->eb, E, K, FF, c ? 1 : -1, tbl, sw ? &sw[1] : NULL);
+    }
     concurrent(b); matmul(b, &l->down_shexp, g->sa, g->sh, T, 0, 0, 0);
-    bind(b, 0, g->act); ARGS(b, 1, p);
-    grid(b, g->swiglu, T * K * FF);
+    if (!ex_glu) {
+        bind(b, 0, g->act); ARGS(b, 1, p);
+        grid(b, g->swiglu, T * K * FF);
+    }
     matmul_exp(b, &l->down_exps, g->ea, g->eo, FF, 1, E, c ? 2 : -1, tbl, sw ? &sw[2] : NULL);
     stage(b, 8, "experts");
     bind(b, 0, g->act); ARGS(b, 1, p);

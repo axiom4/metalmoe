@@ -13,6 +13,7 @@
 #include "metal_gpu.h"
 #include "quant.h"
 #include <dispatch/dispatch.h>
+#include <mach/mach.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -47,7 +48,26 @@ struct ecache {
 
 size_t ecache_bytes(void) {
     const char *s = getenv("METALMOE_EXPERT_CACHE_GB");
+    if (s && !strcmp(s, "auto")) return 1;   // on; ecache_init measures the size
     return s ? (size_t)(atof(s) * 1e9) : 0;
+}
+
+// METALMOE_EXPERT_CACHE_GB=auto: what is free once every other buffer exists, the smaller of the GPU working set left
+// and the pages macOS can hand out (free, inactive, purgeable, speculative), minus a reserve for the page cache the
+// misses are read through, the prompt snapshots and other apps
+static size_t ecache_auto_bytes(gpu *g) {
+    const size_t reserve = 6000000000ull;
+    size_t gpu_left = g->dev.recommendedMaxWorkingSetSize > g->dev.currentAllocatedSize
+                    ? g->dev.recommendedMaxWorkingSetSize - g->dev.currentAllocatedSize : 0;
+    vm_statistics64_data_t v; mach_msg_type_number_t n = HOST_VM_INFO64_COUNT; vm_size_t page;
+    size_t sys = gpu_left;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&v, &n) == KERN_SUCCESS &&
+        host_page_size(mach_host_self(), &page) == KERN_SUCCESS)
+        sys = (size_t)(v.free_count + v.inactive_count + v.purgeable_count + v.speculative_count) * page;
+    size_t avail = gpu_left < sys ? gpu_left : sys, bytes = avail > reserve ? avail - reserve : 0;
+    fprintf(stderr, "expert cache auto: GPU working set left %.1f GB, reclaimable memory %.1f GB, reserve %.1f GB\n",
+            gpu_left / 1e9, sys / 1e9, reserve / 1e9);
+    return bytes;
 }
 
 int ecache_is_expert(const metalmoe *m, const void *d) {
@@ -175,6 +195,7 @@ void ecache_init(gpu *g, metalmoe *m) {
             }
     }
     int all = m->n_layer * m->n_expert;
+    if (bytes == 1) bytes = ecache_auto_bytes(g);   // auto: clamped below to one layer .. every expert
     c->n_slot = (int)(bytes / (3 * c->mb));
     if (c->n_slot < m->n_expert) c->n_slot = m->n_expert;   // one layer's picks must fit at once
     if (c->n_slot > all) c->n_slot = all;
