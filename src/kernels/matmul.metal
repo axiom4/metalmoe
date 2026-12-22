@@ -87,6 +87,14 @@ MV_KERNEL(mv8_f32, chunk_f32, p.n_in * 4, MV_MAX_T)
 MV_KERNEL(mv_nvfp4, chunk_nvfp4, (p.n_in / 64) * 36, 4)
 MV_KERNEL(mv8_nvfp4, chunk_nvfp4, (p.n_in / 64) * 36, MV_MAX_T)
 
+// scales and mins of chunks 2k and 2k + 1 of the superblock whose first 16 bytes are h; returns (d, dmin) (as q4k_scale)
+static inline float2 q4k_scales(uint4 h, uint k, thread float2 &s, thread float2 &m) {
+    uint sc = k < 2 ? h.y & 0x3F3F3F3Fu : (h.w & 0x0F0F0F0Fu) | ((h.y >> 2) & 0x30303030u);
+    uint mn = k < 2 ? h.z & 0x3F3F3F3Fu : ((h.w >> 4) & 0x0F0F0F0Fu) | ((h.z >> 2) & 0x30303030u);
+    uint sh = 16 * (k & 1);
+    s = float2(as_type<uchar2>(ushort(sc >> sh))); m = float2(as_type<uchar2>(ushort(mn >> sh)));
+    return float2(as_type<half2>(h.x));
+}
 // q4_K matvec of one token, dense weights (Muse Glimmer decode): 8 lanes per row, 32 rows per threadgroup; a lane takes
 // 64 values at a time (both nibbles of 32 bytes, read as two uint4), and the mins cost one sum of x per 32 values:
 // row . x = d sum_j s_j (q_j . x_j) - dm sum_j m_j sum(x_j). About 85% of the memory bandwidth on an M5 Max (mv_q4_K: 50%).
@@ -105,13 +113,11 @@ kernel void mv1_q4(device const uchar *W [[buffer(0)]], device float *A [[buffer
         for (int l = 0; l < 8; l++) { x0[l] = x[c * 16 + l]; t0 += x0[l]; }
         for (int l = 0; l < 8; l++) { x1[l] = x[c * 16 + 8 + l]; t1 += x1[l]; }
         float2 sx = float2(t0.x + t0.y + t0.z + t0.w, t1.x + t1.y + t1.z + t1.w);
-        uint k = c & 3, sh = 16 * (k & 1);   // chunks 2k (low nibbles) and 2k + 1 (high) of superblock c / 4
+        uint k = c & 3;   // chunks 2k (low nibbles) and 2k + 1 (high) of superblock c / 4
         for (int i = 0; i < (GLU ? 2 : 1); i++) {
             device const uint4 *b = (device const uint4 *)(w + (c >> 2) * 144 + (i ? p.glu_off : 0));
             uint4 h = b[0], q0 = b[1 + 2 * k], q1 = b[2 + 2 * k];
-            uint sc = k < 2 ? h.y & 0x3F3F3F3Fu : (h.w & 0x0F0F0F0Fu) | ((h.y >> 2) & 0x30303030u);          // as q4k_scale
-            uint mn = k < 2 ? h.z & 0x3F3F3F3Fu : ((h.w >> 4) & 0x0F0F0F0Fu) | ((h.z >> 2) & 0x30303030u);
-            float2 d = float2(as_type<half2>(h.x)), s = float2(as_type<uchar2>(ushort(sc >> sh))), m = float2(as_type<uchar2>(ushort(mn >> sh)));
+            float2 s, m, d = q4k_scales(h, k, s, m);
             uint4 l0 = q0 & 0x0F0F0F0Fu, l1 = q1 & 0x0F0F0F0Fu, h0 = (q0 >> 4) & 0x0F0F0F0Fu, h1 = (q1 >> 4) & 0x0F0F0F0Fu;
             float2 v = 0;
             for (int l = 0; l < 4; l++)
@@ -249,6 +255,44 @@ MH(128, 11, "mh128_q3_K") MH(128, 13, "mh128_q5_K") MH(128, 14, "mh128_q6_K")
 MH(64, 8, "mh64_q8_0")  MH(64, 12, "mh64_q4_K")  MH(64, 30, "mh64_bf16")  MH(64, 0, "mh64_f32")
 MH(128, 8, "mh128_q8_0") MH(128, 12, "mh128_q4_K") MH(128, 30, "mh128_bf16") MH(128, 0, "mh128_f32")
 MH(64, 40, "mh64_nvfp4") MH(128, 40, "mh128_nvfp4")
+
+// mh for dense q4_K weights (Muse Glimmer): 64 x 64 weight tiles, each thread using both nibbles of the 16 bytes it
+// reads, so half the loads and barriers. The cost hardly depends on the columns up to 32 (dequantizing dominates).
+template <int NR1>
+kernel void mq4(device const uchar *W [[buffer(0)]], device float *A [[buffer(1)]], constant MM &p [[buffer(3)]], device half *X [[buffer(4)]],
+                uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    using namespace mpp::tensor_ops;
+    threadgroup half sa[64 * 64];
+    uint r0 = tg.x * 64, c0 = tg.y * NR1, ar = tid >> 1, ah = tid & 1;
+    int nc = (int)min((uint)NR1, p.T - c0);
+    typedef tensor<device half, dextents<int32_t, 2>, tensor_inline> dt;
+    auto tA = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sa, dextents<int32_t, 2>(64, 64));
+    constexpr auto desc = matmul2d_descriptor(64, NR1, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto cT = op.template get_destination_cooperative_tensor<decltype(tA), dt, float>();
+    for (uint16_t i = 0; i < cT.get_capacity(); i++) if (cT.is_valid_element(i)) cT[i] = 0;
+    device const uchar *row = W + p.w_off + (ulong)min(r0 + ar, p.n_out - 1) * p.row_bytes;   // rows past the end: not stored
+    threadgroup half4 *y = (threadgroup half4 *)(sa + ar * 64 + ah * 16);
+    for (uint c = 0; c < p.n_in / 64; c++) {
+        device const uint4 *b = (device const uint4 *)(row + (c >> 2) * 144);
+        float2 s, m, d = q4k_scales(b[0], c & 3, s, m); s *= d.x; m *= d.y;
+        uint4 q = b[1 + 2 * (c & 3) + ah], lo = q & 0x0F0F0F0Fu, hi = (q >> 4) & 0x0F0F0F0Fu;
+        for (int i = 0; i < 4; i++) {
+            y[i] = half4(s.x * float4(as_type<uchar4>(lo[i])) - m.x);
+            y[8 + i] = half4(s.y * float4(as_type<uchar4>(hi[i])) - m.y);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        dt tX(X + (ulong)c0 * p.n_in + c * 64, dextents<int32_t, 2>(64, nc), array<int32_t, 2>({1, (int)p.n_in}));
+        op.run(tA, tX, cT);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint16_t i = 0; i < cT.get_capacity(); i++) if (cT.is_valid_element(i)) {
+        auto id = cT.get_multidimensional_index(i);
+        if (r0 + id[1] < p.n_out && (int)id[0] < nc) A[p.y_off + (ulong)(c0 + id[0]) * p.y_stride + r0 + id[1]] = cT[i];
+    }
+}
+#define MQ4(NR1, NAME) template [[host_name(NAME)]] kernel void mq4<NR1>(device const uchar *, device float *, constant MM &, device half *, uint2, uint);
+MQ4(32, "mq32_q4_K") MQ4(64, "mq64_q4_K") MQ4(128, "mq128_q4_K")
 
 // X[r][k] = half(A[x_off + src(r) * x_stride + k]), src(r) = r (dense) or I[prow_off + r] / x_div (MoE packed rows)
 kernel void pack_half(device const float *A [[buffer(0)]], device const int *I [[buffer(1)]], constant PK &p [[buffer(2)]],

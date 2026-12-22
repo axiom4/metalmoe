@@ -2,7 +2,7 @@
 // compared. The default prompt is ~2600 tokens (past the 2048-token sliding window): all but the last 8 tokens in one
 // call (blocks of 512), then 8 single tokens (decode), compared after each call. llama.cpp runs first and is freed
 // before ours loads. GLIM_CHUNK=k: calls of k tokens each instead.
-// usage: glim_logits_test model.gguf ["prompt" | bench]
+// usage: glim_logits_test model.gguf ["prompt" | bench | spec]
 #include "glimmer.h"
 #include "llama.h"
 #include <math.h>
@@ -34,9 +34,54 @@ static int bench(const char *path) {
     return 0;
 }
 
+// ours alone: greedy decoding with n-gram drafts against plain, on a prompt that asks for a copy. Verify blocks run half
+// activations, one-token steps f32: a different token is accepted only on a near tie of the plain logits.
+static int spec(const char *path) {
+    enum { NG = 160 };
+    char s[8192]; int o = sprintf(s, "<|begin_of_text|><|start|>user<|message|>Print this list again, but with line 9 left out.\n");
+    for (int i = 0; i < 30; i++) o += sprintf(s + o, "item %d: the %s fox has %d hens\n", i, i % 3 ? "red" : "brown", i * 7 % 101);
+    o += sprintf(s + o, "<|eot|><|start|>assistant to=user<|message|>");
+    int32_t h[8192], ref[NG], out[GLIM_SPEC_MAX];
+    glim *m = glim_load(path, 8192);
+    if (!m) return 1;
+    int n = tok_encode(glim_tok(m), s, o, h, 4096, 1), nv = glim_n_vocab(m), g = 1, steps = 0;
+    float gap[NG];   // plain: best logit minus the second
+    for (int pass = 0; pass < 2; pass++) {   // the first pass pages the weights in
+        glim_reset(m);
+        float *lg = glim_eval_gpu(m, h, n);
+        double t0 = now();
+        for (int i = 0; lg && i < (pass ? NG : 4); i++) {
+            int a = argmax(lg, nv); float b = -1e30f;
+            for (int j = 0; j < nv; j++) if (j != a && lg[j] > b) b = lg[j];
+            ref[i] = a; gap[i] = lg[a] - b;
+            lg = glim_eval_gpu(m, &ref[i], 1);
+        }
+        if (!lg) return 1;
+        if (pass) printf("plain %.1f tok/s | ", NG / (now() - t0));
+    }
+    glim_reset(m);
+    float *lg = glim_eval_gpu(m, h, n);
+    if (!lg) return 1;
+    h[n] = argmax(lg, nv);
+    double t0 = now();
+    while (g < NG) {
+        int k = glim_spec_next(m, h, n + g, 0, 0, 0, 1, 0, out);
+        if (k < 1 || glim_n_past(m) != n + g + k - 1) { printf("spec_next failed\n"); return 1; }
+        memcpy(h + n + g, out, k * sizeof *out); g += k; steps++;
+    }
+    int same = 0;
+    while (same < NG && h[n + same] == ref[same]) same++;
+    int ok = (same == NG || gap[same] < 0.3) && steps < NG / 2;
+    printf("n-gram drafts %.1f tok/s, %.1f tokens per step | identical %d/%d", (g - 1) / (now() - t0), (double)(g - 1) / steps, same, NG);
+    if (same < NG) printf(" (plain top-2 gap there %.3f)", gap[same]);
+    printf(" %s\n", ok ? "OK" : "FAILED");
+    return !ok;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "usage: glim_logits_test model.gguf [prompt]\n"); return 2; }
     if (argc > 2 && !strcmp(argv[2], "bench")) return bench(argv[1]);
+    if (argc > 2 && !strcmp(argv[2], "spec")) return spec(argv[1]);
     const char *prompt = argv[2];
     if (argc <= 2) {   // numbered lines, so the far context matters for the next number
         char *s = malloc(1 << 17);

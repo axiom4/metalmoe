@@ -64,7 +64,7 @@ static const float *getf(glim *m, int il, const char *suf, int64_t n) {
 }
 
 // ---------------------------------------------------------------- encoding helpers (as in inkling2_metal.m)
-typedef struct { glim *m; gpu *g; id<MTLCommandBuffer> cb; id<MTLComputeCommandEncoder> e; int T, pos0, par, first; } pass;
+typedef struct { glim *m; gpu *g; id<MTLCommandBuffer> cb; id<MTLComputeCommandEncoder> e; int T, pos0, par, first; uint32_t packed; } pass;
 static void bind(pass *b, int i, id<MTLBuffer> buf) { [b->e setBuffer:buf offset:0 atIndex:i]; }
 #define ARGS(b, i, p) [(b)->e setBytes:&(p) length:sizeof(p) atIndex:(i)]
 static void run3(pass *b, kpipe p, NSUInteger gx, NSUInteger gy, NSUInteger gz, NSUInteger threads) {
@@ -75,8 +75,8 @@ static void run3(pass *b, kpipe p, NSUInteger gx, NSUInteger gy, NSUInteger gz, 
 }
 static void run(pass *b, kpipe p, NSUInteger groups, NSUInteger threads) { run3(b, p, groups, 1, 1, threads); }
 static void grid(pass *b, kpipe p, NSUInteger n) { run(b, p, (n + 255) / 256, 256); }
-// dispatches between par_begin and par_end are independent (decode only: prefill matmuls share the xh pack buffer)
-static void par_begin(pass *b) { b->par = b->T <= MV_MAX_T; b->first = 1; }
+// matmuls between par_begin and par_end are independent and read the same x: it is packed into xh once
+static void par_begin(pass *b) { b->par = 1; b->first = 1; b->packed = NONE; }
 static void par_end(pass *b) { b->par = 0; }
 
 static double prof_t[8]; static const char *prof_n[8]; static int prof_on = -1;
@@ -99,29 +99,30 @@ static void matmul(pass *b, const W *w, uint32_t x, uint32_t y) {
     int wt = wtype(w->type);
     uint32_t n_in = (uint32_t)w->ne0, no = (uint32_t)w->ne1;
     uint64_t off = (uint64_t)((const uint8_t *)w->d - c->base);
-    bool tensor = T > MV_MAX_T && g->tensor_mm;
-    if (tensor) {
+    bool q4 = w->type == 12, tensor = T > (q4 ? 1 : MV_MAX_T) && g->tensor_mm;   // mq32 beats the matvec from 2-3 tokens
+    if (tensor && !(b->par && b->packed == x)) {
         PK p = { .n_in = n_in, .rows = (uint32_t)T, .x_off = x, .x_stride = n_in, .prow_off = g->i_prow, .x_div = 1 };
         bind(b, 0, g->act); bind(b, 1, g->I); ARGS(b, 2, p); bind(b, 3, g->xh);
         grid(b, g->pack_half, (NSUInteger)T * n_in / 4);
+        b->packed = x; b->first = 1;   // the matmuls wait for it
     }
     bind(b, 0, c->buf); bind(b, 1, g->act); bind(b, 2, g->I);
-    if (T <= MV_MAX_T) {
+    if (T <= MV_MAX_T && !tensor) {
         MV p = { .n_in = n_in, .n_out = no, .w_off = off, .x_off = x, .x_stride = n_in, .y_off = y, .y_stride = no,
                  .lanes = mv_lanes(n_in), .n_tok = T, .x_div = 1 };
-        if (T == 1 && w->type == 12) {   // q4_K
-            ARGS(b, 3, p);
-            run3(b, g->mv1_q4_K, (no + 31) / 32, 1, 1, 256);
-            return;
-        }
         ARGS(b, 3, p);
-        run3(b, T <= 4 ? g->mv[wt] : g->mv8[wt], (no + 256 / p.lanes - 1) / (256 / p.lanes), 1, 1, 256);
+        if (T == 1 && q4) run3(b, g->mv1_q4_K, (no + 31) / 32, 1, 1, 256);
+        else run3(b, T <= 4 ? g->mv[wt] : g->mv8[wt], (no + 256 / p.lanes - 1) / (256 / p.lanes), 1, 1, 256);
         return;
     }
     MM p = { .n_in = n_in, .n_out = no, .w_off = off, .row_bytes = row_bytes(w->type, n_in), .x_off = x, .x_stride = n_in,
              .y_off = y, .y_stride = no, .T = T, .x_div = 1 };
     ARGS(b, 3, p);
-    if (tensor) { bind(b, 4, g->xh); run3(b, T <= 64 ? g->mh64[wt] : g->mh128[wt], (no + 63) / 64, (T + 127) / 128, 1, 128); }
+    if (tensor) {
+        int nc = T <= 32 && q4 ? 32 : T <= 64 ? 64 : 128;
+        kpipe k = q4 ? (nc == 32 ? g->mq32_q4_K : nc == 64 ? g->mq64_q4_K : g->mq128_q4_K) : nc == 64 ? g->mh64[wt] : g->mh128[wt];
+        bind(b, 4, g->xh); run3(b, k, (no + 63) / 64, (T + nc - 1) / nc, 1, 128);
+    }
     else run3(b, g->mm[wt], (no + 63) / 64, (T + 31) / 32, 1, 128);
 }
 // y = rms(x) * w (w NONE: no weight), T rows of E
@@ -167,7 +168,7 @@ static void layer_enc(pass *b, int il) {
         p.n_split = att_splits(b->pos0, T, QT, p.n_swa, att_split_keys, mx);
     } else p.split_max = 1;   // one split: all the group's keys
     bind(b, 1, m->kc[il]); bind(b, 2, m->vc[il]); ARGS(b, 3, p); bind(b, 5, g->act);
-    run(b, T == 1 && m->D == 128 ? g->attn1 : g->attn, (NSUInteger)((T + QT - 1) / QT) * m->KV * p.n_split, 32 * G * QT);
+    run(b, QT == 1 && T <= MV_MAX_T && m->D == 128 ? g->attn1 : g->attn, (NSUInteger)((T + QT - 1) / QT) * m->KV * p.n_split, 32 * G * QT);
     if (p.n_split > 1) run(b, g->attn_merge, T * m->H, m->D);
 attended:
     stage(b, 1, "attn");
@@ -175,17 +176,15 @@ attended:
     post_add(b, so->post_attn, so->ffn_norm);
     stage(b, 2, "attn_out");
     wchunk *cg = chunk_of(g, &l->gate);
-    if (T <= 4 && l->gate.type == l->up.type && cg == chunk_of(g, &l->up)) {   // gate, up and SwiGLU in one matvec
+    if (T <= (l->gate.type == 12 && g->tensor_mm ? 1 : 4) && l->gate.type == l->up.type && cg == chunk_of(g, &l->up)) {   // gate, up and SwiGLU in one matvec
         uint32_t n_in = (uint32_t)l->gate.ne0, no = (uint32_t)l->gate.ne1;
         MV q = { .n_in = n_in, .n_out = no, .w_off = (uint64_t)((const uint8_t *)l->gate.d - cg->base), .x_off = m->x,
                  .x_stride = n_in, .y_off = m->fa, .y_stride = no, .lanes = mv_lanes(n_in), .n_tok = T, .x_div = 1,
                  .glu_off = (const uint8_t *)l->up.d - (const uint8_t *)l->gate.d };
         bind(b, 0, cg->buf); bind(b, 1, g->act); bind(b, 2, g->I);
-        bool k1 = T == 1 && l->gate.type == 12;
         ARGS(b, 3, q);
-        if (k1) run(b, g->mvg1_q4_K, (no + 31) / 32, 256);
-        else
-        run(b, g->mvg[wtype(l->gate.type)], (no + 256 / q.lanes - 1) / (256 / q.lanes), 256);
+        if (T == 1 && l->gate.type == 12) run(b, g->mvg1_q4_K, (no + 31) / 32, 256);
+        else run(b, g->mvg[wtype(l->gate.type)], (no + 256 / q.lanes - 1) / (256 / q.lanes), 256);
     } else {
         par_begin(b); matmul(b, &l->gate, m->x, m->fa); matmul(b, &l->up, m->x, m->fb); par_end(b);
         MOE q = { .a_off = m->fa, .b_off = m->fb, .n_ab = (uint32_t)(T * m->FF) };
@@ -197,7 +196,7 @@ attended:
     stage(b, 3, "ffn");
 }
 
-static int eval_block(glim *m, const int32_t *tok, int T) {
+static int eval_once(glim *m, const int32_t *tok, int T, int rows) {
     gpu *g = &m->g; float *Ah = g->act.contents;
     size_t erb = row_bytes(m->tok_embd.type, m->E);
     for (int t = 0; t < T; t++) dequant_row(m->tok_embd.type, (const uint8_t *)m->tok_embd.d + (size_t)tok[t] * erb, Ah + m->cur + (size_t)t * m->E, m->E);
@@ -206,8 +205,8 @@ static int eval_block(glim *m, const int32_t *tok, int T) {
     rmsn(&b, m->cur, m->cur, NONE, m->eps, T);   // the embedding's own RMS norm, no weight
     rmsn(&b, m->cur, m->x, m->so[0].attn_norm, m->eps, T);
     for (int il = 0; il < m->n_layer; il++) layer_enc(&b, il);
-    b.T = 1;   // the head: the last token only
-    matmul(&b, &m->output, m->x + (uint32_t)(T - 1) * m->E, m->lg);
+    b.T = rows;
+    matmul(&b, &m->output, m->x + (uint32_t)(T - rows) * m->E, m->lg);
     stage(&b, 4, "head");
     [b.e endEncoding]; [b.cb commit]; [b.cb waitUntilCompleted];
     if (b.cb.status == MTLCommandBufferStatusError) { fprintf(stderr, "muse-glimmer GPU: %s\n", b.cb.error.localizedDescription.UTF8String); return -1; }
@@ -216,17 +215,56 @@ static int eval_block(glim *m, const int32_t *tok, int T) {
     return 0;
 }
 
-float *glim_eval_gpu(glim *m, const int32_t *tok, int n) {
-    if (n <= 0 || m->n_past + n > m->n_ctx) return NULL;
-    for (int i = 0; i < n; i++) if (tok[i] < 0 || tok[i] >= m->n_vocab) return NULL;
-    for (int i = 0; i < n; i += GL_T)
-        if (eval_block(m, tok + i, n - i < GL_T ? n - i : GL_T)) return NULL;
-    const float *lg = (const float *)m->g.act.contents + m->lg;
+// T tokens at n_past, logits of the last rows of them in lg. The K/V rows are all the state, so a failed command
+// buffer (a GPU reset caused by another process, say) is run again, once.
+static int eval_block(glim *m, const int32_t *tok, int T, int rows) { return eval_once(m, tok, T, rows) ? eval_once(m, tok, T, rows) : 0; }
+static float *logits_row(glim *m, int r) {
+    const float *lg = (const float *)m->g.act.contents + m->lg + (size_t)r * m->n_vocab;
     for (int i = 0; i < m->n_vocab; i++) {
         float x = lg[i] * m->logit_scale;
         m->logits[i] = m->softcap > 0 ? m->softcap * tanhf(x / m->softcap) : x;
     }
     return m->logits;
+}
+
+float *glim_eval_gpu(glim *m, const int32_t *tok, int n) {
+    if (n <= 0 || m->n_past + n > m->n_ctx) return NULL;
+    for (int i = 0; i < n; i++) if (tok[i] < 0 || tok[i] >= m->n_vocab) return NULL;
+    for (int i = 0; i < n; i += GL_T)
+        if (eval_block(m, tok + i, n - i < GL_T ? n - i : GL_T, 1)) return NULL;
+    return logits_row(m, 0);
+}
+
+// n-gram draft: what followed an earlier occurrence of the last tokens of h[0..n), up to kmax tokens, ending at an end
+// token: of the occurrences of the last NG_MIN tokens the one sharing the longest suffix, the latest on ties.
+// A verify block costs ~2 steps (T 2) to 2.5 (T 32), a rejected draft one or more: replayed on real replies, NG_MIN 4 never
+// lost to plain decoding (3 lost 2% on prose) and gave the most on copied code; adapting it to the acceptance gave no more
+enum { NG_MIN = 4, NG_CAP = 64 };
+static int ngram_draft(const glim *m, const int32_t *h, int n, int32_t *d, int kmax) {
+    int bj = -1, bl = NG_MIN - 1;
+    for (int j = n - 2; j >= NG_MIN - 1 && bl < NG_CAP; j--) {   // h[..j] ends like h[..n - 1]
+        if (h[j] != h[n - 1] || h[j - 1] != h[n - 2]) continue;
+        int l = 2;
+        while (l < NG_CAP && l <= j && h[j - l] == h[n - 1 - l]) l++;
+        if (l > bl) bl = l, bj = j;
+    }
+    int k = 0;
+    if (bj >= 0) while (k < kmax && bj + 1 + k < n && !(k && tok_is_eog(m->tok, d[k - 1]))) d[k] = h[bj + 1 + k], k++;
+    return k;
+}
+
+int glim_spec_next(glim *m, const int32_t *h, int n, float temp, float min_p, int top_k, float top_p, uint64_t seed, int32_t *out) {
+    int32_t blk[GLIM_SPEC_MAX];
+    int P = m->n_past, room = m->n_ctx - P - 1, k = 0;
+    if (n != P + 1 || room < 0 || h[P] < 0 || h[P] >= m->n_vocab) return -1;
+    blk[0] = h[P];
+    if (m->g.tensor_mm && !getenv("METALMOE_NO_NGRAM"))
+        k = ngram_draft(m, h, n, blk + 1, room < GLIM_SPEC_MAX - 1 ? room : GLIM_SPEC_MAX - 1);
+    if (eval_block(m, blk, k + 1, k + 1)) return -1;
+    int a = 0;
+    do out[a] = metalmoe_sample(logits_row(m, a), m->n_vocab, temp, min_p, top_k, top_p, seed, P + a + 1); while (a++ < k && out[a - 1] == blk[a]);
+    m->n_past = P + a;   // the rows after the last kept token are overwritten by the next block
+    return a;
 }
 
 // ---------------------------------------------------------------- setup
@@ -301,7 +339,7 @@ glim *glim_load(const char *path, int n_ctx) {
     m->cur = region(&top, Tm * E); m->x = region(&top, Tm * E); m->qf = region(&top, Tm * QD); m->k = region(&top, Tm * KD);
     m->v = region(&top, Tm * KD); m->gt = region(&top, Tm * QD); m->q = region(&top, Tm * QD); m->att = region(&top, Tm * QD);
     m->o = region(&top, Tm * E); m->fa = region(&top, Tm * m->FF); m->fb = region(&top, Tm * m->FF);
-    m->lg = region(&top, m->n_vocab);
+    m->lg = region(&top, (size_t)GLIM_SPEC_MAX * m->n_vocab);
     g->attp = region(&top, (size_t)MV_MAX_T * H * ATT_SPLIT_CAP * (D + 2));
     g->act = [g->dev newBufferWithLength:top * 4 options:MTLResourceStorageModeShared];
     size_t ti = 0;

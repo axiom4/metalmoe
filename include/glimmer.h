@@ -16,6 +16,11 @@ const tokenizer *glim_tok(const glim *m);
 int glim_n_vocab(const glim *m);
 int glim_n_past(const glim *m);
 float *glim_eval_gpu(glim *m, const int32_t *tok, int n);   // n tokens at glim_n_past; logits of the last, NULL on error
+// Speculative step with n-gram drafts (METALMOE_NO_NGRAM: none). h[0..n): every token so far, the last one chosen but not
+// evaluated (n == n_past + 1). Writes the 1 .. GLIM_SPEC_MAX tokens that follow to out, all but the last evaluated, and
+// returns their count (-1 on error): the samples metalmoe_sample gives with the same settings, up to rounding in near ties.
+#define GLIM_SPEC_MAX 32
+int glim_spec_next(glim *m, const int32_t *h, int n, float temp, float min_p, int top_k, float top_p, uint64_t seed, int32_t *out);
 void glim_prof_dump(void);                                  // METALMOE_PROF=1: GPU time per stage since the last dump
 
 // GPU state snapshots for a prompt cache (the K/V rows are the whole state). kv = 0: just the position, restorable

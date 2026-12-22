@@ -168,14 +168,15 @@ kernel void attn_t(device float *A [[buffer(0)]], device const uchar *kc [[buffe
 #define ATTN(Q8, NAME) template [[host_name(NAME)]] kernel void attn_t<Q8>(device float *, device const uchar *, device const uchar *, \
     constant ATT &, device const uint *, uint, uint, uint, uint, uint);
 ATTN(false, "attn") ATTN(true, "attn_q8")
-// attn for one token, D = 128, half K/V, no QSA (Muse Glimmer decode): the same threadgroups,
-// splits and partials, but each simdgroup (one q head) reads its keys and values straight from the cache, no barriers.
+// attn for D = 128, half K/V, no QSA, one token per threadgroup (Muse Glimmer decode, T <= MV_MAX_T): the same
+// threadgroups (as QT = 1), splits and partials, but each simdgroup (one q head) reads its keys and values straight from the cache, no barriers.
 kernel void attn1(device float *A [[buffer(0)]], device const half4 *kc [[buffer(1)]], device const half4 *vc [[buffer(2)]],
                   constant ATT &p [[buffer(3)]], uint g [[threadgroup_position_in_grid]],
                   uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     const uint D = 128;
-    uint s_id = g % p.n_split, kh = g / p.n_split, h = kh * (p.NH / p.NKV) + sg, KD = p.NKV * D / 4;
-    uint n = p.pos0 + 1, w0 = p.n_swa && n > p.n_swa ? n - p.n_swa : 0;
+    uint s_id = g % p.n_split, gk = g / p.n_split, kh = gk % p.NKV, t = gk / p.NKV, KD = p.NKV * D / 4;
+    uint h = t * p.NH + kh * (p.NH / p.NKV) + sg;   // q row: token t, head
+    uint n = p.pos0 + t + 1, w0 = p.n_swa && n > p.n_swa ? n - p.n_swa : 0;
     uint len = (max(p.split_keys, (n - w0 + p.split_max - 1) / p.split_max) + KCH - 1) / KCH * KCH;   // as attn
     uint k_lo = min(w0 + s_id * len, n), k_hi = min(k_lo + len, n);
     float4 q = *(device const float4 *)(A + p.q_off + h * D + 4 * lane) * rsqrt((float)D), acc = 0;

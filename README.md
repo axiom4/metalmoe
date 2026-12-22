@@ -608,7 +608,7 @@ tools/cc.sh glimmer     # expects models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf
 ```
 
 Memory: 15.7 GB of weights and 52 KB of K/V per position (7 GB at 131072). A prompt-cache snapshot keeps only the
-last 2048 rows of the sliding-window layers. No speculative decoding, no images, no ablation edit, one worker.
+last 2048 rows of the sliding-window layers. No drafter model, no images, no ablation edit, one worker.
 
 Speed on the M5 Max, runs alternated with `llama-bench` while other apps also used the GPU (`glim_logits_test model bench`):
 
@@ -621,6 +621,12 @@ Speed on the M5 Max, runs alternated with `llama-bench` while other apps also us
 
 Decode is bound by memory: each token reads 14.9 GB of weights, about 39 of its 45 ms, at some 380 GB/s where a
 read-only kernel reached 404. Prefill attention runs on the tensor units (`fa_d128`); one-token steps use `mv1_q4_K` and `attn1`.
+
+**N-gram drafts** (always on, `METALMOE_NO_NGRAM=1` turns them off): when the last 4 or more tokens occurred before,
+the up to 31 tokens that followed them are verified in one block. The block costs about 85 ms for 4 tokens and 110 for
+32, against 44 for one step, because `mq32_q4_K` spends its time dequantizing the weights, not on the columns. Server, same machine
+load: rewriting a file 10 -> 59 tok/s, a list of edits to a file 13 -> 24, prose unchanged. Verify blocks use half activations and
+one-token steps f32, so a near tie can pick another token than plain decoding.
 
 ## Speculative decoding with MTP
 
@@ -701,7 +707,7 @@ Most tests take the first model shard; the ones marked llama.cpp need it install
 | `tok_test model [files]` | tokenizer vs llama.cpp (llama.cpp) |
 | `ink2_logits_test model [prompt]` | Inkling 2: tokens vs `llama_tokenize`, CPU path vs llama.cpp per position; `INK2_GPU=1`: Metal path on a 2610-token prompt, one block call then 8 decode steps (llama.cpp) |
 | `ink2_gpu_test model [n]` | Inkling 2: Metal vs CPU path, prompt block then n decode steps; `bench`: GPU only, 2048-token prefill and 64 decode steps; `attn`: one 3001-token prefill vs 3000 + a decode step (prefill and decode attention kernels, rel err under 1e-3); `snap`: snapshot restores (after the SWA ring wrapped, after another sequence, through a file) give bit-identical logits |
-| `glim_logits_test model [prompt]` | Muse Glimmer: tokens vs `llama_tokenize`, Metal logits vs llama.cpp on a prompt longer than the sliding window (one block call, then 8 decode steps), and a snapshot restore gives bit-identical logits; `GLIM_CHUNK=k`: in calls of k tokens; `bench`: ours alone, `GLIM_BENCH_N` (2048) tokens then 32 decode steps (llama.cpp) |
+| `glim_logits_test model [prompt]` | Muse Glimmer: tokens vs `llama_tokenize`, Metal logits vs llama.cpp on a prompt longer than the sliding window (one block call, then 8 decode steps), and a snapshot restore gives bit-identical logits; `GLIM_CHUNK=k`: in calls of k tokens; `bench`: ours alone, `GLIM_BENCH_N` (2048) tokens then 32 decode steps; `spec`: greedy n-gram drafts vs plain decoding, same tokens and speed (llama.cpp) |
 | `ink2_dspark_test model mtp [gpu] [n] [prompt]` | Inkling 2 DSpark drafter: CPU, drafts against greedy decoding (accepted per depth); `gpu`: speculative vs plain decoding, the same tokens, tokens per step, speed |
 | `logits_test model [prompt]` | CPU path vs llama.cpp per position; `METALMOE_GPU=1`: Metal path (llama.cpp) |
 | `ref_prefill_test model file` | blocked prefill vs llama.cpp batched, last-token logits (llama.cpp) |
@@ -728,7 +734,7 @@ Environment variables:
 | `METALMOE_ABLATE=file` | apply a directional-ablation edit to the block outputs: Qwen4 `edit.safetensors` (see Uncensored edit), Inkling 2 via `tools/ink2_edit.py` (see Inkling 2) |
 | `METALMOE_LOOP=a:b:n` | Qwen4 as a looped transformer: blocks a..b run n times in all (shared weights, own caches and states, no PLE on repeats; 63 visits at most). Experimental, the model was not trained so: perplexity over 1024 tokens rose 0.3-3% for 4..7, 8..11, 4..11 and 2..13 twice, and decoding slowed 10-40% |
 | `METALMOE_KV=q8` | K/V cache in q8_0 instead of half (disk snapshots of the other format are refused) |
-| `METALMOE_NO_NGRAM=1` | speculative steps use only the MTP draft |
+| `METALMOE_NO_NGRAM=1` | no n-gram drafts: Qwen4 speculative steps use only the MTP draft, Muse Glimmer decodes one token per step |
 
 ## Known limits
 

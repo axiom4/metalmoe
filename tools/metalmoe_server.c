@@ -1007,7 +1007,7 @@ static void advance(gen_t *g, out_t *o, int final) {
 // ---------- prompt cache ----------
 // ---------- engine: Qwen4 (M) or Inkling 2 (I2) ----------
 static metalmoe *M; static ink2 *I2; static ink2_dspark *DS; static glim *GL;
-#define SPEC_CAP (INK2_DSPARK_MAX + 1)   // tokens per speculative step at most (Qwen4: METALMOE_SPEC_MAX)
+#define SPEC_CAP GLIM_SPEC_MAX   // tokens per speculative step at most (Qwen4: METALMOE_SPEC_MAX, Inkling 2: INK2_DSPARK_MAX + 1)
 typedef void snap_t;   // metalmoe_snap, ink2_snap or glim_snap
 static const tokenizer *e_tok(void) { return GL ? glim_tok(GL) : I2 ? ink2_tok(I2) : metalmoe_tok(M); }
 static int e_n_vocab(void) { return GL ? glim_n_vocab(GL) : I2 ? ink2_n_vocab(I2) : metalmoe_n_vocab(M); }
@@ -1365,8 +1365,8 @@ static void messages(int fd, const jv *req) {
             if (e_n_past() + SPEC_CAP + 1 > g_ctx) { stop = "max_tokens"; goto round_end; }
             int32_t last = pend[np - 1], nx[SPEC_CAP];
             hist_push(&last, 1);
-            if (g_mtp) {
-                int k = DS ? ink2_spec_next(DS, last, nx) : metalmoe_spec_next(M, last, nx);
+            if (g_mtp || GL) {   // Glimmer: n-gram drafts, no drafter to load
+                int k = GL ? glim_spec_next(GL, hist, nh, temp, g_minp, top_k, top_p, seed, nx) : DS ? ink2_spec_next(DS, last, nx) : metalmoe_spec_next(M, last, nx);
                 if (k < 0) goto fail;
                 hist_push(nx, k - 1);   // all but the last are evaluated
                 memcpy(pend, nx, k * sizeof *nx); np = k;
@@ -1926,7 +1926,7 @@ static int engine_init(const char *path, const char *mtp) {
     // the front only renders and tokenizes (count_tokens): the model is mapped, the GPU is not set up
     g_ink = is_inkling(path); g_glim = glim_is_model(path);
     if ((g_ink || g_glim) && g_mmproj) { fprintf(stderr, "%s: no image encoder (-v)\n", g_ink ? "Inkling 2" : "Muse Glimmer"); return 1; }
-    if (g_glim && (mtp || g_nw)) { fprintf(stderr, "Muse Glimmer: no speculative drafter and no workers (-n) yet\n"); return 1; }
+    if (g_glim && (mtp || g_nw)) { fprintf(stderr, "Muse Glimmer: no drafter file (n-gram drafts are built in) and no workers (-n) yet\n"); return 1; }
     if (g_glim ? !(GL = glim_load(path, g_nw ? 4096 : g_ctx)) : g_ink ? !(I2 = ink2_load(path, g_nw ? 4096 : g_ctx)) || (!g_nw && ink2_gpu_init(I2))
               : !(M = metalmoe_load(path, g_nw ? 4096 : g_ctx)) || (!g_nw && ((mtp && metalmoe_load_mtp(M, mtp)) || metalmoe_gpu_init(M)))) {
         fprintf(stderr, "cannot load the model\n"); return 1;
