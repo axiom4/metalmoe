@@ -51,6 +51,8 @@ if pgrep -f build/metalmoe_server > /dev/null; then
   if [ -z "$pid" ] || [ "$m" != "$mode" ] || ! kill -0 "$pid" 2>/dev/null || ! up; then
     echo "another server runs (other model, mode or port): stop it first ($0 stop)" >&2; exit 1
   fi
+  c=$(ps -o args= -p "$pid" | sed -n 's/.* -c \([0-9][0-9]*\).*/\1/p')   # the Mac app may have started it with a smaller context
+  ctx=${c:-$ctx}
 else
   mkdir -p "$HOME/.cache"
   log="$HOME/.cache/metalmoe-$mode.log"
