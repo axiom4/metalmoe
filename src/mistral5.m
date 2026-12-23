@@ -648,7 +648,7 @@ mi5_snap *mi5_gpu_snap(mi5 *m, int kv) {
     mi5_snap *s = calloc(1, sizeof *s);
     if (!s) return NULL;
     s->n = m->n_past; s->kv = kv; s->len = snap_walk(m, NULL, s->n, kv, 1);
-    if (!(s->d = malloc(s->len))) { free(s); return NULL; }
+    if (!(s->d = snap_mem(s->len))) { free(s); return NULL; }
     snap_walk(m, s->d, s->n, kv, 1);
     return s;
 }
@@ -661,7 +661,7 @@ int mi5_gpu_restore(mi5 *m, const mi5_snap *s) {
     if (bad) mi5_reset(m);
     return bad ? -1 : 0;
 }
-void mi5_snap_free(mi5_snap *s) { if (s) { free(s->d); free(s); } }
+void mi5_snap_free(mi5_snap *s) { if (s) { snap_unmem(s->d, s->len); free(s); } }
 int mi5_snap_n(const mi5_snap *s) { return s->n; }
 int mi5_snap_write(const mi5_snap *s, FILE *f) {
     uint32_t h[3] = { SNAP_MAGIC, (uint32_t)s->n, (uint32_t)s->kv };
@@ -673,7 +673,8 @@ mi5_snap *mi5_snap_read(mi5 *m, FILE *f) {
     if (fread(h, sizeof h, 1, f) != 1 || fread(&len, 8, 1, f) != 1 || h[0] != SNAP_MAGIC || h[2] > 1 ||
         (int)h[1] <= 0 || (int)h[1] > m->n_ctx || len != snap_walk(m, NULL, (int)h[1], (int)h[2], 0)) return NULL;
     mi5_snap *s = calloc(1, sizeof *s);
-    if (!s || !(s->d = malloc(len)) || fread(s->d, 1, len, f) != len) { mi5_snap_free(s); return NULL; }
+    if (!s) return NULL;
     s->n = h[1]; s->kv = h[2]; s->len = len;
+    if (!(s->d = snap_mem(len)) || fread(s->d, 1, len, f) != len) { mi5_snap_free(s); return NULL; }
     return s;
 }

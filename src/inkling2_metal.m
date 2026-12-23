@@ -449,7 +449,7 @@ ink2_snap *ink2_gpu_snap(ink2 *m, int kv) {
     ink2_snap *s = calloc(1, sizeof *s);
     if (!s) return NULL;
     s->n = m->n_past; s->kv = kv; s->len = snap_len(m, s->n, kv);
-    if (!(s->d = malloc(s->len))) { free(s); return NULL; }
+    if (!(s->d = snap_mem(s->len))) { free(s); return NULL; }
     snap_copy(m, s->d, s->n, kv, 1);
     return s;
 }
@@ -459,7 +459,7 @@ int ink2_gpu_restore(ink2 *m, const ink2_snap *s) {
     m->n_past = s->n;
     return 0;
 }
-void ink2_snap_free(ink2_snap *s) { if (s) { free(s->d); free(s); } }
+void ink2_snap_free(ink2_snap *s) { if (s) { snap_unmem(s->d, s->len); free(s); } }
 int ink2_snap_n(const ink2_snap *s) { return s->n; }
 int ink2_snap_write(const ink2_snap *s, FILE *f) {
     uint32_t h[3] = { SNAP_MAGIC, (uint32_t)s->n, (uint32_t)s->kv };
@@ -471,8 +471,9 @@ ink2_snap *ink2_snap_read(ink2 *m, FILE *f) {
     if (!m->gpu || fread(h, sizeof h, 1, f) != 1 || fread(&len, 8, 1, f) != 1 || h[0] != SNAP_MAGIC || h[2] > 1 ||
         (int)h[1] <= 0 || (int)h[1] > m->n_ctx || len != snap_len(m, h[1], h[2])) return NULL;
     ink2_snap *s = calloc(1, sizeof *s);
-    if (!s || !(s->d = malloc(len)) || fread(s->d, 1, len, f) != len) { if (s) free(s->d); free(s); return NULL; }
+    if (!s) return NULL;
     s->n = h[1]; s->kv = h[2]; s->len = len;
+    if (!(s->d = snap_mem(len)) || fread(s->d, 1, len, f) != len) { ink2_snap_free(s); return NULL; }
     return s;
 }
 

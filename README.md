@@ -158,8 +158,8 @@ Recommended settings, on a 36 GB machine:
   K/V (60 MB each, up to 6) at message boundaries 2048+ tokens apart and at the end of each prompt rewind a reply
   whose re-rendering tokenizes differently, a retry, or a history changed later on (an edited or trimmed tool
   result). Three snapshots with K/V rows (about 0.54 GB each at 16k tokens) keep the system prompt with the tools (a
-  new session starts after its 16k tokens) and conversations left for another one (side requests); with `-s` the
-  system-prompt ones also go to disk and load in about a second instead of a 20-45 s prefill.
+  new session starts after its 16k tokens) and conversations left for another one (side requests), the last state of
+  each; with `-s` the system-prompt ones also go to disk and load in about a second instead of a 20-45 s prefill.
 - **Web search**: Claude Code's WebSearch sends a side request with the `web_search_20250305` server tool. The model
   sees it as a `web_search(query)` function; each call runs on SearXNG (`/search?format=json`, top 8 results after
   `allowed_domains` / `blocked_domains`), the results go back to the model as a tool turn and to the client as

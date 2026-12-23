@@ -1,6 +1,7 @@
 // Metal state of the engine, shared by metal_setup.m (pipelines, weights, buffers) and metalmoe_metal.m (encoding a block).
 // Built without ARC: every Metal object lives as long as the engine.
 #import <Metal/Metal.h>
+#include <sys/mman.h>
 #include "metalmoe_internal.h"
 #include "gpu_params.h"
 
@@ -82,6 +83,11 @@ typedef struct {
 
 // shared with the Inkling 2 host (inkling2_metal.m)
 int load_pipelines(gpu *g);                                  // compile the kernels, every pipeline
+// Memory of a snapshot: up to GBs, each a little larger than the one it replaces. free() (macOS 27) keeps such blocks in the process,
+// dirty and never used again; munmap gives them back.
+static inline uint8_t *snap_mem(size_t n) { void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); return p == MAP_FAILED ? NULL : p; }
+static inline void snap_unmem(uint8_t *d, size_t n) { if (d) munmap(d, n); }
+
 void map_tensors(gpu *g, gguf *f, const gtensor **ts, int n);   // no-copy chunks over the tensors' mmap ranges
 int wtype(int t);                                            // GGUF type -> WT_* (exits when there is no GPU matmul)
 wchunk *chunk_of(gpu *g, const W *w);                        // the chunk holding w

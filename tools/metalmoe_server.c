@@ -1298,7 +1298,7 @@ static int e_snap_n(const snap_t *s) { return MI ? mi5_snap_n(s) : GL ? glim_sna
 static int e_snap_write(const snap_t *s, FILE *f) { return MI ? mi5_snap_write(s, f) : GL ? glim_snap_write(s, f) : I2 ? ink2_snap_write(s, f) : metalmoe_snap_write(s, f); }
 static snap_t *e_snap_read(FILE *f) { return MI ? (snap_t *)mi5_snap_read(MI, f) : GL ? (snap_t *)glim_snap_read(GL, f) : I2 ? (snap_t *)ink2_snap_read(I2, f) : (snap_t *)metalmoe_snap_read(M, f); }
 
-typedef struct { snap_t *s; int32_t *t; int n; } slot;
+typedef struct { snap_t *s; int32_t *t; int n, sys; } slot;   // sys: a system prompt with its tools
 static int32_t *hist; static int nh, hcap;   // the engine's token history (e_n_past tokens)
 static slot ck[NCK], stash[NSTASH];          // ck[0..nck): checkpoints of the history, by position; stash: newest first
 static int nck;
@@ -1313,7 +1313,7 @@ static void hist_push(const int32_t *t, int n) {
 static int prefix(const int32_t *a, int na, const int32_t *b, int nb) { int i = 0; while (i < na && i < nb && a[i] == b[i]) i++; return i; }
 static void slot_free(slot *s) { e_snap_free(s->s); free(s->t); memset(s, 0, sizeof *s); }
 static slot slot_new(snap_t *s, const int32_t *t, int n) {
-    slot r = { s, malloc((n + 1) * sizeof *t), n };
+    slot r = { s, malloc((n + 1) * sizeof *t), n, 0 };
     if (!r.t) abort();
     memcpy(r.t, t, n * sizeof *t);
     return r;
@@ -1355,10 +1355,17 @@ static void stash_push(void) {
     t_snap += now() - t;
     if (k) stash_front(slot_new(k, hist, nh));
 }
-// the current conversation, as of its last checkpoint, goes to the stash if long enough; the checkpoints go
-static void stash_current(void) {
+// the current conversation, as of its last checkpoint, goes to the stash if long enough, in place of its earlier states there (not
+// keep: about to be restored); the checkpoints go
+static void stash_current(const snap_t *keep) {
     if (nck && ck[nck - 1].n >= STASH_MIN && !e_restore(ck[nck - 1].s)) {
         nh = ck[nck - 1].n;
+        for (int i = 0, k = 0; i < NSTASH; i++) {
+            slot s = stash[i];
+            memset(&stash[i], 0, sizeof s);
+            if (s.s && s.s != keep && !s.sys && s.n <= nh && prefix(hist, nh, s.t, s.n) == s.n) slot_free(&s);
+            else stash[k++] = s;
+        }
         stash_push();
     }
     ck_drop_from(0);
@@ -1435,7 +1442,7 @@ static int disk_load(const int32_t *R, int n, int than) {
     if (f) fclose(f);
     if (!s || e_snap_n(s) != bn) { if (s) e_snap_free(s); free(bt); return 0; }
     utimes(best, NULL);   // recently used: pruned last
-    stash_front(slot_new(s, bt, bn));
+    stash_front(slot_new(s, bt, bn)); stash[0].sys = 1;   // only those are saved
     free(bt);
     fprintf(stderr, "loaded %d positions from %s\n", bn, best);
     return 1;
@@ -1461,12 +1468,12 @@ static int plan(const int32_t *R, int n) {
         slot s = stash[b];
         memmove(stash + 1, stash, b * sizeof *stash);
         stash[0] = s;
-        stash_current();
+        stash_current(s.s);
         if (e_restore(s.s)) { drop_all(); return 0; }
         nh = 0; hist_push(s.t, s.n);
         return nh;
     }
-    stash_current();
+    stash_current(NULL);
     e_reset(); nh = 0;
     return 0;
 }
@@ -1597,7 +1604,7 @@ static void messages(int fd, const jv *req) {
         int k = end - p < PREFILL_CHUNK ? end - p : PREFILL_CHUNK;
         if (!e_eval(et + p, k)) goto fail;
         hist_push(r.tok + p, k); p += k;
-        if (p == sys) { stash_push(); if (g_snapdir && stash[0].n == sys) disk_save(&stash[0]); }
+        if (p == sys) { stash_push(); if (stash[0].n == sys) { stash[0].sys = 1; if (g_snapdir) disk_save(&stash[0]); } }
         if (p == n - 1 || (p == end && p - (nck ? ck[nck - 1].n : 0) >= CK_GAP)) ck_add();
         if (o.stream) event(&o, "ping", &ping);
     }

@@ -321,7 +321,7 @@ glim_snap *glim_gpu_snap(glim *m, int kv) {
     glim_snap *s = calloc(1, sizeof *s);
     if (!s) return NULL;
     s->n = m->n_past; s->kv = kv; s->len = snap_len(m, s->n, kv);
-    if (s->len && !(s->d = malloc(s->len))) { free(s); return NULL; }
+    if (s->len && !(s->d = snap_mem(s->len))) { free(s); return NULL; }
     if (kv) snap_copy(m, s->d, s->n, 1);
     return s;
 }
@@ -331,7 +331,7 @@ int glim_gpu_restore(glim *m, const glim_snap *s) {
     m->n_past = s->n;
     return 0;
 }
-void glim_snap_free(glim_snap *s) { if (s) { free(s->d); free(s); } }
+void glim_snap_free(glim_snap *s) { if (s) { snap_unmem(s->d, s->len); free(s); } }
 int glim_snap_n(const glim_snap *s) { return s->n; }
 int glim_snap_write(const glim_snap *s, FILE *f) {
     uint32_t h[3] = { SNAP_MAGIC, (uint32_t)s->n, (uint32_t)s->kv };
@@ -343,7 +343,8 @@ glim_snap *glim_snap_read(glim *m, FILE *f) {
     if (fread(h, sizeof h, 1, f) != 1 || fread(&len, 8, 1, f) != 1 || h[0] != SNAP_MAGIC || h[2] > 1 ||
         (int)h[1] <= 0 || (int)h[1] > m->n_ctx || len != snap_len(m, h[1], h[2])) return NULL;
     glim_snap *s = calloc(1, sizeof *s);
-    if (!s || (len && !(s->d = malloc(len))) || fread(s->d, 1, len, f) != len) { if (s) free(s->d); free(s); return NULL; }
+    if (!s) return NULL;
     s->n = h[1]; s->kv = h[2]; s->len = len;
+    if ((len && !(s->d = snap_mem(len))) || fread(s->d, 1, len, f) != len) { glim_snap_free(s); return NULL; }
     return s;
 }
