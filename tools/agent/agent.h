@@ -61,6 +61,7 @@ void local_settings_add(const char *section, const char *key, const char *value)
 enum { PERM_ALLOW, PERM_ASK, PERM_DENY };
 int perm_check(const char *tool, const jv *input, char *why, size_t nwhy);   // rules and mode, before hooks
 int path_inside_workdirs(const char *abs);   // inside C.cwd, symlinks resolved
+void path_show(const char *abs);             // from now on the model may Read this file outside C.cwd
 char *sandbox_profile(void);                 // sandbox-exec profile for the Bash tool
 char *abs_path(const char *p);   // relative to C.cwd, normalized (no symlink resolution), malloc'd
 
@@ -135,7 +136,7 @@ jv tools_schema(int subagent, const char *only);   // only: comma list of names 
 tool_result tool_run(conv *cv, const char *name, const jv *input, int depth);
 void tool_display(const char *name, const jv *input, sb *out);   // "Bash(ls -la)"
 void tools_cleanup(void);   // kill background shells
-// a file the user names in a prompt, as Read gives it: any picture, or a text file inside the working directory; disp: for the transcript
+// a file the user names in a prompt, as Read gives it: any picture or PDF, or a text file inside the working directory; disp: for the transcript
 tool_result read_for_prompt(const char *path, sb *disp);
 jv image_block(const char *media_type, const char *b64);
 int project_files(char ***out);            // files under the working directory (rg --files), sorted

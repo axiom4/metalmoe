@@ -69,14 +69,16 @@ $(B)/glim_logits_test: tests/glim_logits_test.c $(INK2_GPU) $(HEADERS)
 $(B)/mi5_logits_test: tests/mi5_logits_test.c $(INK2_GPU) $(HEADERS)
 	cc $(CFLAGS) $(INK2_GPU) $< $(REF) $(METAL) -o $@
 # Anthropic Messages API for Claude Code, Qwen4 or Inkling 2 (metalmoe_server --selftest: no model)
-$(B)/metalmoe_server: tools/metalmoe_server.c $(INK2_GPU) $(HEADERS)
-	cc $(CFLAGS) $(INK2_GPU) $< $(METAL) -o $@ -lcurl
+# with macOS's own reader of PDF files
+MAC := tools/mac.m -framework AppKit -framework PDFKit
+$(B)/metalmoe_server: tools/metalmoe_server.c tools/mac.m tools/mac.h $(INK2_GPU) $(HEADERS)
+	cc $(CFLAGS) $(INK2_GPU) $< $(MAC) $(METAL) -o $@ -lcurl
 
 # coding agent in the terminal with the model in the same process (metalmoe_agent --selftest: no model)
 AGENT := $(wildcard tools/agent/*.c)
 # the engine is linked in: metalmoe_server's request path without its listening socket (METALMOE_EMBED)
-$(B)/metalmoe_agent: $(AGENT) tools/agent/agent.h tools/metalmoe_server.c $(INK2_GPU) $(HEADERS)
-	cc $(CFLAGS) -DMETALMOE_EMBED -Wno-unused-function $(INK2_GPU) tools/metalmoe_server.c $(AGENT) $(METAL) -o $@ -lcurl -lresolv
+$(B)/metalmoe_agent: $(AGENT) tools/agent/agent.h tools/metalmoe_server.c tools/mac.m tools/mac.h $(INK2_GPU) $(HEADERS)
+	cc $(CFLAGS) -DMETALMOE_EMBED -Wno-unused-function $(INK2_GPU) tools/metalmoe_server.c $(AGENT) $(MAC) $(METAL) -o $@ -lcurl -lresolv
 
 # image input vs llama.cpp mtmd: embeddings and logits
 $(B)/vision_test: tests/vision_test.c $(ENGINE) $(HEADERS)

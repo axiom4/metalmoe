@@ -1,6 +1,7 @@
 // Built-in tools, their schemas, and the path of every tool call: PreToolUse hooks, permission rules and dialog,
 // the run, PostToolUse hooks, the transcript.
 #include "agent.h"
+#include "../mac.h"
 #include "vision.h"
 #include <dirent.h>
 #include <errno.h>
@@ -17,8 +18,8 @@ enum { MAX_RESULT = 30000 };
 
 // ---------------------------------------------------------------- schemas
 static const char *SCHEMAS = "["
-"{\"name\": \"Read\", \"description\": \"Read a file from the local file system. Returns lines prefixed with their line numbers (cat -n format). By default reads up to 2000 lines from the start; give offset (1-based line) and limit for long files. Lines longer than 2000 characters are cut. Read a file before editing or overwriting it.\", "
- "\"input_schema\": {\"type\": \"object\", \"properties\": {\"file_path\": {\"type\": \"string\", \"description\": \"Absolute path, or relative to the working directory\"}, \"offset\": {\"type\": \"integer\", \"description\": \"First line to read, from 1\"}, \"limit\": {\"type\": \"integer\", \"description\": \"Number of lines to read\"}}, \"required\": [\"file_path\"]}},"
+"{\"name\": \"Read\", \"description\": \"Read a file from the local file system. Returns lines prefixed with their line numbers (cat -n format). By default reads up to 2000 lines from the start; give offset (1-based line) and limit for long files. Lines longer than 2000 characters are cut. A PDF file gives the text of its pages, at most 10 at a time: choose them with pages. Read a file before editing or overwriting it.\", "
+ "\"input_schema\": {\"type\": \"object\", \"properties\": {\"file_path\": {\"type\": \"string\", \"description\": \"Absolute path, or relative to the working directory\"}, \"offset\": {\"type\": \"integer\", \"description\": \"First line to read, from 1\"}, \"limit\": {\"type\": \"integer\", \"description\": \"Number of lines to read\"}, \"pages\": {\"type\": \"string\", \"description\": \"Pages of a PDF file, such as \\\"3\\\" or \\\"1-5\\\"; default the first 10\"}}, \"required\": [\"file_path\"]}},"
 "{\"name\": \"Write\", \"description\": \"Write a file, replacing it if it exists (read it first in that case). Creates parent directories. Prefer Edit for changes to an existing file.\", "
  "\"input_schema\": {\"type\": \"object\", \"properties\": {\"file_path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}}, \"required\": [\"file_path\", \"content\"]}},"
 "{\"name\": \"Edit\", \"description\": \"Replace exact text in a file (read it first). old_string must match the file exactly, including indentation, and occur exactly once unless replace_all is true: include enough surrounding lines to make it unique. Do not include the line-number prefix from Read. An empty old_string creates a new file with new_string.\", "
@@ -65,7 +66,7 @@ jv tools_schema(int subagent, const char *only) {
         if (!in_list(only, n)) continue;
         jappend(&t, jcopy(&builtin.a[i]));
         if (!strcmp(n, "Read") && !C.no_images) {
-            char *d = xasprintf("%s An image file (PNG, JPEG, GIF, WebP, HEIC...) is shown to you as a picture.", jgets(&builtin.a[i], "description"));
+            char *d = xasprintf("%s An image file (PNG, JPEG, GIF, WebP, HEIC...) is shown to you as a picture, and so are the pages of a PDF if you read at most 5.", jgets(&builtin.a[i], "description"));
             jset(&t.a[t.n - 1], "description", jstrv(d)); free(d);
         }
     }
@@ -157,6 +158,34 @@ static tool_result read_image(const char *name, const char *t, size_t n, sb *dis
     return r;
 }
 
+// a PDF: the text of its pages, and pictures of them (see pdf_blocks)
+static tool_result read_pdf(const char *name, const char *t, size_t n, const char *pages, sb *disp) {
+    int from = 1, to = 10, k = pages && *pages ? sscanf(pages, "%d-%d", &from, &to) : 2;
+    if (k == 1) to = from;
+    if (k < 1 || from < 1 || to < from) return fail("pages must be like \"3\" or \"1-5\", not \"%s\"", pages);
+    if (to - from > 9) to = from + 9;
+    sb js = {0}, o = {0};
+    int N = pdf_blocks(t, n, from, to, !C.no_images, &js);
+    jv *b = N >= from ? jparse_str(js.p) : NULL;
+    free(js.p);
+    if (!b) {
+        tool_result r = N < 0 ? fail("%s is protected by a password", name) : N ? fail("%s has only %d pages", name, N) : fail("%s is a PDF file that cannot be read", name);
+        sb_puts(disp, r.text); return r;
+    }
+    if (to > N) to = N;
+    tool_result r = { .images = jarr() };
+    for (int i = 0; i < b->n; i++) {
+        const char *s = jgets(&b->a[i], "text");
+        if (s) sb_puts(&o, s), sb_puts(&o, "\n"); else jappend(&r.images, jcopy(&b->a[i]));
+    }
+    jfree_p(b);
+    truncate_middle(&o, 3 * MAX_RESULT);
+    if (to - from + 1 < N) sb_printf(&o, "\n(These are pages %d-%d of %d. Read others with pages, at most 10 at a time.)", from, to, N);
+    r.text = o.p;
+    sb_printf(disp, "Read PDF (page%s %d-%d of %d%s)", to > from ? "s" : "", from, to, N, r.images.n ? ", with pictures" : "");
+    return r;
+}
+
 // ---------------------------------------------------------------- Read, Write, Edit
 static tool_result t_read(const jv *in, sb *disp) {
     const char *fp = jgets(in, "file_path");
@@ -167,6 +196,7 @@ static tool_result t_read(const jv *in, sb *disp) {
     if (S_ISDIR(st.st_mode)) { tool_result r = fail("%s is a directory; use Bash ls or Glob to list it", p); free(p); return r; }
     size_t n; char *t = read_file(p, &n);
     if (!t) { tool_result r = fail("Cannot read %s", p); free(p); return r; }
+    if (n > 4 && !memcmp(t, "%PDF-", 5)) { tool_result r = read_pdf(p, t, n, jgets(in, "pages"), disp); free(t); free(p); return r; }
     if (memchr(t, 0, n < 8192 ? n : 8192)) { tool_result r = read_image(p, t, n, disp); free(t); free(p); return r; }
     int off = jgeti(in, "offset", 1), lim = jgeti(in, "limit", 2000);
     if (off < 1) off = 1;
@@ -261,13 +291,16 @@ static tool_result t_edit(const jv *in, sb *disp) {
     return ok(r.p);
 }
 
-// (Edit then needs no Read.) The working directory confines the model, not the user, who may show a screenshot from the desktop;
-// text from outside stays out, as for Read
+// (Edit then needs no Read.) The working directory confines the model, not the user, who may show a screenshot or a PDF from the
+// desktop; text from outside stays out, as for Read
 tool_result read_for_prompt(const char *path, sb *disp) {
-    char *p = abs_path(path);
+    char *p = abs_path(path); const char *x = strrchr(p, '.');
     jv in = jobj(); jset(&in, "file_path", jstrv(p));
     tool_result r = t_read(&in, disp); jfree(&in);
-    if (!r.is_error && !r.images.n && !path_inside_workdirs(p)) { free(r.text); disp->n = 0; r = fail("%s is outside the working directory", p); }
+    if (!r.is_error && !path_inside_workdirs(p)) {
+        if (r.images.n || (x && !strcasecmp(x, ".pdf"))) path_show(p);
+        else { free(r.text); disp->n = 0; r = fail("%s is outside the working directory", p); }
+    }
     free(p); return r;
 }
 // the files under the working directory (rg: .gitignore applies), sorted; for @ completion

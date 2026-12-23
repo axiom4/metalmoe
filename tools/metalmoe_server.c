@@ -22,6 +22,7 @@
 #include "gpu_params.h"
 #include "vision.h"
 #include "json.h"
+#include "mac.h"
 #include <arpa/inet.h>
 #include <curl/curl.h>
 #include <dirent.h>
@@ -133,6 +134,26 @@ static uint8_t *b64(const char *s, size_t n, size_t *out) {
     }
     *out = k;
     return o;
+}
+// A content value's documents (Claude Code sends a PDF it reads this way) as the text and image blocks the templates know, also
+// inside tool results. What cannot be read stays and is named in the text.
+static void expand_docs(jv *c) {
+    for (int i = 0; c && c->t == J_ARR && i < c->n; i++) {
+        jv *b = &c->a[i], *src = jget(b, "source"), *data = jget(src, "data"), x;
+        const char *ty = jgets(b, "type"), *st = jgets(src, "type");
+        if (ty && !strcmp(ty, "tool_result")) expand_docs(jget(b, "content"));
+        if (!ty || strcmp(ty, "document") || !st || !data || data->t != J_STR) continue;
+        sb o = {0}; int N = 0;
+        if (!strcmp(st, "text")) { sb_puts(&o, "[{\"type\": \"text\", \"text\": "); jw_str(&o, data->s, data->len); sb_puts(&o, "}]"); N = 1; }
+        else if (!strcmp(st, "base64")) { size_t n; uint8_t *p = b64(data->s, data->len, &n); N = p ? pdf_blocks(p, n, 1, 0, g_mmproj != NULL, &o) : 0; free(p); }
+        if (N > 0 && !jparse_all(o.p, o.n, &x)) {   // x's blocks in the place of b
+            jv t = { .t = J_ARR };
+            for (int k = 0; k < c->n - 1 + x.n; k++) *jpush(&t) = k < i ? c->a[k] : k < i + x.n ? x.a[k - i] : c->a[k - x.n + 1];
+            i += x.n - 1;
+            jfree(b); free(c->a); free(x.a); *c = t;
+        }
+        free(o.p);
+    }
 }
 static int g_ink;    // the model is Inkling 2
 static int g_glim;   // the model is Muse Glimmer
@@ -1896,6 +1917,8 @@ static void handle(int fd) {
         reply_error(fd, 400, "invalid_request_error", "body is not a JSON object");
         goto out;
     }
+    jv *ms = jget(&req, "messages");
+    for (int i = 0; !(msg && g_nw) && ms && ms->t == J_ARR && i < ms->n; i++) expand_docs(jget(&ms->a[i], "content"));
     if (msg && g_nw) proxy(fd, &h, hl, &body, conv_key(&req));
     else if (msg) messages(fd, &req);
     else { pthread_mutex_lock(&g_tmu); count_tokens(fd, &req); pthread_mutex_unlock(&g_tmu); }
@@ -2142,6 +2165,31 @@ static int selftest(void) {
             rnd_free(&x);
         }
         g_glim = 0; g_mmproj = NULL;
+    }
+    {   // documents: a PDF of one page ("Hello") and plain text become blocks in their place, what is no PDF stays
+        #define DOC(type, data) "{\"type\": \"document\", \"source\": {\"type\": \"" type "\", \"data\": \"" data "\"}}"
+        static const char q[] = "[{\"type\": \"text\", \"text\": \"a\"}, " DOC("base64",
+            "JVBERi0xLjEKMSAwIG9iajw8L1R5cGUvQ2F0YWxvZy9QYWdlcyAyIDAgUj4+ZW5kb2JqCjIgMCBvYmo8PC9UeXBlL1BhZ2VzL0tpZHNbMyAwIF"
+            "JdL0NvdW50IDE+PmVuZG9iagozIDAgb2JqPDwvVHlwZS9QYWdlL1BhcmVudCAyIDAgUi9NZWRpYUJveFswIDAgMjAwIDIwMF0vQ29udGVudHMg"
+            "NCAwIFIvUmVzb3VyY2VzPDwvRm9udDw8L0YgNSAwIFI+Pj4+Pj5lbmRvYmoKNCAwIG9iajw8L0xlbmd0aCAzNj4+c3RyZWFtCkJUL0YgMTIgVG"
+            "YgMTAgOTkgVGQoSGVsbG8pVGogRVQKZW5kc3RyZWFtIGVuZG9iago1IDAgb2JqPDwvVHlwZS9Gb250L1N1YnR5cGUvVHlwZTEvQmFzZUZvbnQv"
+            "SGVsdmV0aWNhPj5lbmRvYmoKdHJhaWxlcjw8L1Jvb3QgMSAwIFI+Pgo=") ", " DOC("base64", "AAAA") ", "
+            "{\"type\": \"tool_result\", \"content\": [" DOC("text", "p\\nq") "]}, {\"type\": \"text\", \"text\": \"z\"}]";
+        #undef DOC
+        jv j; sb o = {0};
+        g_mmproj = "-";
+        if (!jparse_all(q, sizeof q - 1, &j)) {
+            expand_docs(&j);
+            for (int i = 0; i < j.n; i++) sb_printf(&o, "%s ", jgets(&j.a[i], "type"));
+            if (j.n == 6) sb_puts(&o, jgets(&j.a[1], "text")), jw(&o, jget(&j.a[4], "content"));
+            jfree(&j);
+        }
+        g_mmproj = NULL;
+        ok = o.p && !strcmp(o.p, "text text image document tool_result text Page 1 of 1, also shown as a picture:\nHello[{\"type\": \"text\", \"text\": \"p\\nq\"}]");
+        printf("documents: %s\n", ok ? "ok" : "WRONG");
+        if (!ok) printf("  %s\n", o.p ? o.p : "(none)");
+        bad |= !ok;
+        free(o.p);
     }
     {   // Mistral 5's output: two calls, the second cut short is text
         g_mi5 = 1;

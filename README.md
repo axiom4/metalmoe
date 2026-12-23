@@ -131,8 +131,12 @@ Recommended settings, on a 36 GB machine:
   a Jinja rendering, and the tool-call parser). Tools become the template's function list; `tool_use` blocks its
   `<tool_call><function=…><parameter=…>` XML, `tool_result` blocks tool turns. Message text is tokenized without
   control tokens, so a file that contains `<|im_end|>` stays text. Images (with `-v`) become
-  `<|vision_start|>`, one `<|image_pad|>` per 32x32-pixel cell, `<|vision_end|>`, as the template writes them;
-  documents and images without `-v` become a placeholder.
+  `<|vision_start|>`, one `<|image_pad|>` per 32x32-pixel cell, `<|vision_end|>`, as the template writes them; without it
+  a placeholder.
+- **PDF documents**: a `document` block with a base64 PDF (Claude Code's Read of one) becomes the text of its pages,
+  taken with PDFKit. With `-v` each page of a document of up to 5 pages is also shown as a picture (1400 pixels on the
+  long side), and in a longer one only the pages without text, such as scans. A file that needs a password becomes a
+  placeholder.
 - **Images** (Qwen4; the other models': [Inkling 2](#inkling-2), [Muse Glimmer](#muse-glimmer-15), [Mistral
   5](#mistral-5)): decoded with ImageIO (any format it reads, over white when transparent, a photo turned upright as its
   EXIF orientation says), resized as Qwen-VL does (sides multiples of 32, aspect kept, 8 to 1024 cells:
@@ -252,9 +256,14 @@ metalmoe_agent -c                             # continue the last session here; 
   GIF, WebP, HEIC, whatever ImageIO decodes; the first frame of an animation), as WebFetch does with an image's URL and
   MCP tools with the images they return. In a prompt, also after `/loop` or a custom command, `@picture.png` attaches
   it, and so does a picture dropped on the terminal, which writes its absolute path (names with blanks escaped or
-  quoted). A picture named by the user can be anywhere, e.g. a screenshot on the desktop; the model's own Read stays
-  inside the working directory. Sessions keep the pictures, so a resumed one still sees them. Without the encoder's
-  file, Read and the prompt say that the model cannot see the picture; with `--url` it is the server that needs `-v`.
+  quoted). A picture or a PDF named by the user can be anywhere, and the model may read it again; otherwise its Read
+  stays inside the working directory. Sessions keep the pictures, so a resumed one still sees them. Without the
+  encoder's file, Read and the prompt say that the model cannot see the picture; with `--url` it is the server that
+  needs `-v`.
+- **PDF files**: Read gives the text of the pages (`pages`: "3" or "1-5"; the first 10 when not given, at most 10 at a
+  time). When at most 5 pages are read, or a page has no text, as in a scan, the model also gets a picture of them.
+  `@file.pdf` or a PDF dropped on the terminal attaches it. Without an encoder the text still arrives. A file that needs
+  a password is refused.
 - **Autonomous**: tool calls run without asking (mode bypassPermissions, "auto"); `permissions.deny` rules stop them,
   e.g. `"deny": ["Bash(npm publish:*)", "WebFetch"]`. Shift+Tab cycles auto, plan (read-only until the plan is
   approved), ask before each change, accept edits; `defaultMode` in the settings changes the start. Rules:
@@ -284,7 +293,7 @@ metalmoe_agent -c                             # continue the last session here; 
   /init /loop /status /exit`.
 - **Sessions**: saved after each turn in `~/.metalmoe/sessions/<directory>/<id>.json`. Near the window's end
   (window − output limit − 13k) the conversation is summarized with the request the server recognizes as a compaction.
-- Not done: PDFs in Read, pasting a picture from the clipboard, notebooks, restoring files on rewind, OAuth for MCP servers.
+- Not done: pasting a picture from the clipboard, notebooks, restoring files on rewind, OAuth for MCP servers.
 
 ## Source map
 
@@ -338,6 +347,7 @@ flowchart LR
 | [tools/ppl.c](tools/ppl.c) | perplexity of a text (prefill, then teacher-forced decode), speeds, expert cache counters |
 | [tools/metalmoe_server.c](tools/metalmoe_server.c) | Anthropic Messages API for Claude Code: chat template, tool calls, SSE, prompt cache |
 | [tools/agent/](tools/agent/) | metalmoe_agent: terminal UI, agent loop, tools, permissions, hooks, MCP, sessions |
+| [tools/mac.m](tools/mac.m) | PDF pages as text and pictures (PDFKit), for the server and the agent |
 
 The kernels are concatenated into `build/kernels_src.h` at build time and compiled by Metal when the program starts.
 
@@ -851,8 +861,8 @@ Most tests take the first model shard; the ones marked llama.cpp need it install
 | `gguf_test` | GGUF parser on a synthetic file: truncations and corruptions are rejected, no model |
 | `sample_test` | `metalmoe_sample`: frequencies follow softmax(logits / t) (chi-square), determinism, min-p, top-k and top-p cuts, no model |
 | `snap_test model [mtp]` | snapshot restore without and with K/V rows and through a file: bit-identical logits; a truncated file is refused |
-| `metalmoe_server --selftest` | chat template rendering vs Jinja, images in the prompt, tool-call, thinking and stop-sequence stream parsing, domain filter, no model |
-| `metalmoe_agent --selftest` | SSE parsing, permission rules, file tools, Bash directory, Glob, Grep, pictures (Read, attached to a prompt, from an MCP server), a blocking hook, no server |
+| `metalmoe_server --selftest` | chat template rendering vs Jinja, images and PDF documents in the prompt, tool-call, thinking and stop-sequence stream parsing, domain filter, no model |
+| `metalmoe_agent --selftest` | SSE parsing, permission rules, file tools, Bash directory, Glob, Grep, pictures (Read, attached to a prompt, from an MCP server), PDF pages, a blocking hook, no server |
 | `gpu_bench model [n]` | decode speed and GPU time per token |
 | `split_bench model file` | decode attention split-K settings at long context |
 | `tok_test model [files]` | tokenizer vs llama.cpp (llama.cpp) |
@@ -916,6 +926,10 @@ Environment variables:
   forward pass: each worker costs its own K/V and scratch, and at this machine's swap (36 of 38 GB used) two workers
   paged so hard that the GPU reset command buffers (`kIOGPUCommandBufferCallbackErrorInnocentVictim`) and a request
   failed. Top-p looks at the 1024 most likely tokens at most.
+- **PDF files**: the text comes in the order PDFKit gives it, with the values of a form's fields and the notes at the
+  end of the page; the layout of tables and drawings is only in the pictures, so in documents of up to 5 pages or when
+  few pages are read. There is no OCR: the model reads a scan from its picture. Claude Code itself reads chosen pages of
+  a PDF (`pages`) with `pdftoppm`, which it needs installed (`brew install poppler`).
 - **Images**: `url` sources are not fetched. Every request decodes all the conversation's pictures again, also those in
   the prompt cache (10 ms for a screenshot of a user interface, 0.2 s for a 9 MB PNG). Qwen4's encoder runs on the CPU
   (f32, Accelerate): 5 s for a picture of 620 cells, 6 to 8 s for one of 1008, and its attention memory grows with the

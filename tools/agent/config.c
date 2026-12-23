@@ -137,6 +137,15 @@ static char *resolve(const char *abs) {
 int path_inside_workdirs(const char *abs) {
     char *r = resolve(abs); int in = under(r, C.cwd); free(r); return in;
 }
+// a file outside that the user showed the model: it may Read it again, such as a PDF's other pages. By its real path: a symlink
+// put there later does not count
+static jv shown = { .t = J_ARR };
+void path_show(const char *abs) { char *r = resolve(abs); jappend(&shown, jstrv(r)); free(r); }
+static int path_shown(const char *abs) {
+    char *r = resolve(abs); int in = 0;
+    for (int i = 0; i < shown.n; i++) in |= !strcmp(shown.a[i].s, r);
+    free(r); return in;
+}
 
 // ---------------------------------------------------------------- processes
 static double now_ms(void) { struct timeval t; gettimeofday(&t, NULL); return t.tv_sec * 1e3 + t.tv_usec / 1e3; }
@@ -506,7 +515,7 @@ int perm_check(const char *tool, const jv *in, char *why, size_t nwhy) {
     }
     const char *p = input_path(tool, in);
     if (p) {   // files: only inside the working directory, in every mode
-        char *a = abs_path(p); int inside = path_inside_workdirs(a);
+        char *a = abs_path(p); int inside = path_inside_workdirs(a) || (!strcmp(tool, "Read") && path_shown(a));
         if (!inside) snprintf(why, nwhy, "%s is outside the working directory %s: the agent works only inside it", a, C.cwd);
         free(a);
         if (!inside) return PERM_DENY;

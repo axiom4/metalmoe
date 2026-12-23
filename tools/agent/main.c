@@ -8,6 +8,7 @@
 // (32000), METALMOE_SEARXNG (web search); with --url: ANTHROPIC_AUTH_TOKEN / ANTHROPIC_API_KEY / METALMOE_KEY (else
 // ~/.config/metalmoe/key), ANTHROPIC_MODEL, API_TIMEOUT_MS. Engine messages go to ~/.metalmoe/logs/engine.log.
 #include "agent.h"
+#include "../mac.h"
 #include <curl/curl.h>
 #include <fcntl.h>
 #include <resolv.h>
@@ -403,7 +404,7 @@ static int slash(const char *line) {   // 1: handled; 0: not a command; -1: exit
         sb_puts(&o, "\nKeys: Enter send · Alt+Enter, Ctrl+J or \\ at the end: new line · Esc: interrupt · Shift+Tab: permission mode\n"
                     "Ctrl+O: expand tool results · Ctrl+T: reasoning sidebar (wheel over it scrolls) · PgUp/PgDn, wheel: scroll · Up/Down: history · Ctrl+C twice or Ctrl+D: quit\n"
                     "Ctrl+R: search the prompt history · Ctrl+F: find in the transcript · drag with the mouse: copy (pbcopy)\n"
-                    "@ then a path: attach a file (Tab or Enter picks) · drop a picture on the terminal, or @ its path: show it to the model\n"
+                    "@ then a path: attach a file (Tab or Enter picks) · drop a picture or a PDF on the terminal, or @ its path: show it to the model\n"
                     "Tab: complete a command · Esc Esc on an empty input: rewind\n"
                     "Typing while the model works queues the message (Up takes the last one back to edit).");
     } else if (!strcmp(name, "clear")) { new_session("clear"); tui_clear(); sb_puts(&o, "New conversation."); }
@@ -505,14 +506,14 @@ static char *git_branch(void) {
     proc_res_free(&r);
     return b;
 }
-static int picture_name(const char *p) {
-    static const char *ext[] = { ".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".heif", ".tif", ".tiff", ".bmp", NULL };
+static int shown_name(const char *p) {   // a picture's or a PDF's
+    static const char *ext[] = { ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".heif", ".tif", ".tiff", ".bmp", NULL };
     const char *d = strrchr(p, '.');
     for (int i = 0; d && ext[i]; i++) if (!strcasecmp(d, ext[i])) return 1;
     return 0;
 }
-// the files a prompt names go with it, as if read with Read: @path, or a picture's absolute path without @ (dropped on the
-// terminal, which writes \ before a blank in the name, or quotes the path)
+// the files a prompt names go with it, as if read with Read: @path, or a picture's or a PDF's absolute path without @ (dropped
+// on the terminal, which writes \ before a blank in the name, or quotes the path)
 static void attach_files(const char *text) {
     for (const char *s = text, *e; *s; s = e) {
         int at = *s == '@'; const char *a = s + at; char q = *a == '"' || *a == '\'' ? *a++ : 0;
@@ -521,9 +522,9 @@ static void attach_files(const char *text) {
         sb p = {0};
         for (e = a; *e && (q ? *e != q : !strchr(" \t\n,;)\"'`", *e)); e++) { if (*e == '\\' && e[1] && q != '\'') e++; sb_put(&p, e, 1); }
         while (!q && p.n && strchr(".:?!", p.p[p.n - 1])) p.p[--p.n] = 0;   // sentence punctuation after the path
-        if (p.n && (at || picture_name(p.p))) {
+        if (p.n && (at || shown_name(p.p))) {
             sb d = {0}; tool_result r = read_for_prompt(p.p, &d);
-            if (!r.is_error || d.n) {   // an error to show: a picture the model cannot see; after the others, no file was meant
+            if (!r.is_error || d.n) {   // an error to show: a picture the model cannot see, a locked PDF; after the others, no file was meant
                 char *m = xasprintf("<system-reminder>\nCalled the Read tool with the following input: {\"file_path\":\"%s\"}\n"
                                     "Result of calling the Read tool:\n%s\n</system-reminder>", p.p, r.text);
                 add_user(&MAIN, text_block(m)); free(m);
@@ -769,6 +770,21 @@ static int selftest(void) {
     CHECK(!strcmp(kinds.p, "tititit") && strstr(jgets(&mc->a[6], "text"), "     1\tx"), "attachments");
     CHECK(!strstr(all, "secret"), "text outside is not attached"); free(all); free(kinds.p);
     jfree(&MAIN.msgs); MAIN.msgs = jarr();
+    // a PDF: outside only once the user names it; few pages with pictures of them, many as text but for the one without text
+    char *pdf = xasprintf("%s/my doc.pdf", out); pdf_sample(pdf);
+    jset(&ps, "file_path", jstrv(pdf));
+    r = tool_run(&cv, "Read", &ps, 0); CHECK(r.is_error && strstr(r.text, "outside"), "a PDF outside"); free(r.text);
+    pt = xasprintf("what is in '%s'?", pdf); attach_files(pt); free(pt);
+    mc = jget(&MAIN.msgs.a[0], "content");
+    CHECK(mc->n == 2 && strstr(jgets(&mc->a[0], "text"), "Page 6 of 7:\nThis") && strstr(jgets(&mc->a[0], "text"), "w6"), "a PDF in a prompt");
+    jfree(&MAIN.msgs); MAIN.msgs = jarr();
+    jset(&ps, "pages", jstrv("2-3"));
+    r = tool_run(&cv, "Read", &ps, 0);
+    CHECK(!r.is_error && r.images.n == 2 && !strstr(r.text, "w1") && strstr(r.text, "w3") && strstr(r.text, "2-3 of 7"), "a PDF's pages");
+    jfree(&r.images); free(r.text);
+    C.no_images = "no encoder"; r = tool_run(&cv, "Read", &ps, 0); CHECK(!r.is_error && !r.images.n && strstr(r.text, "w3"), "a PDF without an encoder"); free(r.text);
+    C.no_images = NULL; jset(&ps, "pages", jstrv("8")); r = tool_run(&cv, "Read", &ps, 0); CHECK(r.is_error && strstr(r.text, "only 7"), "no such page"); free(r.text);
+    unlink(pdf); free(pdf);
     CHECK(is_command("/help") && is_command("/compact keep a/b") && !is_command("/Users/me/a.png what is it?"), "a dropped path is no command");
     char *sh = xasprintf("read a; echo '{\"id\": 1, \"result\": {}}'; read b; read c; echo '{\"id\": 2, \"result\": {\"tools\": [{\"name\": \"shot\"}]}}'; "
                          "read d; echo '{\"id\": 3, \"result\": {\"content\": [{\"type\": \"image\", \"mimeType\": \"image/png\", \"data\": \"%s\"}, "
