@@ -118,8 +118,8 @@ void tui_todos(const jv *todos);
 void tui_redraw(void);
 void tui_pump(void);       // while busy: read keys (Esc interrupts, typing goes to the input), animate
 char *tui_input(void);     // blocks for a submitted line; NULL: exit (Ctrl-D, double Ctrl-C)
-// a modal choice; returns the option index, -1 on Esc
-int tui_choose(const char *title, const char *body, const char **opts, int nopts);
+// a modal choice; returns the option index, -1 on Esc. asked: by the model, when the user may be typing something else
+int tui_choose(const char *title, const char *body, const char **opts, int nopts, int asked);
 void tui_notice(const char *fmt, ...);   // an E_INFO entry
 void tui_set_commands(const char **names, const char **descs, int n);   // slash-command completion
 void tui_clear(void);                    // empties the log

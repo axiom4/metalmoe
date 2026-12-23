@@ -278,7 +278,8 @@ metalmoe_agent -c                             # continue the last session here; 
 - **Autonomous**: tool calls run without asking (mode bypassPermissions, "auto"); `permissions.deny` rules stop them,
   e.g. `"deny": ["Bash(npm publish:*)", "WebFetch"]`. Shift+Tab cycles auto, plan (read-only until the plan is
   approved), ask before each change, accept edits; `defaultMode` in the settings changes the start. Rules:
-  `Bash(npm test:*)`, `Edit(src/**)`, `WebFetch(domain:x.com)`, `mcp__server`.
+  `Bash(npm test:*)`, `Edit(src/**)`, `WebFetch(domain:x.com)`, `mcp__server`. A question on the screen takes no key until
+  half a second has passed without one, so that words typed meanwhile do not answer it.
 - **What the Bash rules see**: `deny` rules and the refusals below look at every command in the line: after `;`, `&&` and
   `|`, in `$(…)`, brackets and here-documents, in the script of `sh -c` and `eval`, behind `VAR=x`, `env`, `nohup`,
   `xargs`, `find -exec` and the like. They do not see what a variable or `{a,b}` expands to, script files, or what other

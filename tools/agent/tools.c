@@ -570,7 +570,7 @@ static tool_result t_ask(const jv *in, sb *disp) {
     const char *opts[16]; int n = 0;
     for (int i = 0; i < o->n && n < 15; i++) if (o->a[i].t == J_STR) opts[n++] = o->a[i].s;
     opts[n++] = "Type another answer";
-    int c = tui_choose(q, NULL, opts, n);
+    int c = tui_choose(q, NULL, opts, n, 1);
     if (c < 0) { tool_result r = fail("The user dismissed the question."); r.stop = 1; return r; }
     char *ans;
     if (c == n - 1) {
@@ -586,7 +586,7 @@ static tool_result t_exit_plan(const jv *in, sb *disp) {
     if (C.mode != MODE_PLAN) return ok(xstrdup("Not in plan mode: go ahead."));
     if (!tui_active) return fail("No user is available to approve the plan.");
     const char *opts[] = { "Yes, and run automatically", "Yes, and approve each edit", "No, keep planning" };
-    int c = tui_choose("Ready to code? Here is the plan:", plan ? plan : "", opts, 3);
+    int c = tui_choose("Ready to code? Here is the plan:", plan ? plan : "", opts, 3, 1);
     if (c == 0 || c == 1) {
         C.mode = c == 0 ? MODE_BYPASS : MODE_DEFAULT;
         sb_puts(disp, "Plan approved");
@@ -637,7 +637,7 @@ static int ask_user(const char *name, const jv *in, const char *display) {
     opts[n++] = "No, and tell the model what to do differently (esc)";
     char *title = xasprintf("Allow %s?", display);
     tui_redraw();
-    int c = tui_choose(title, body, opts, n);
+    int c = tui_choose(title, body, opts, n, 1);
     int yes = c == 0 || (rule && c == 1);
     if (rule && c == 1) {
         if (!strcmp(rule, "@acceptEdits")) C.mode = MODE_ACCEPT_EDITS;

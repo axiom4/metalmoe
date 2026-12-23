@@ -1362,12 +1362,15 @@ char *tui_input(void) {
         }
     }
 }
-int tui_choose(const char *title, const char *body, const char **opts, int nopts) {
+int tui_choose(const char *title, const char *body, const char **opts, int nopts, int asked) {
     if (!tui_active) return -1;
     dialog d = { title, body, opts, nopts, 0 };
     dlg = &d;
     int r = -1;
-    for (;;) {
+    tui_redraw();
+    // what is typed before the question can be read is no answer to it: it goes to the input line, until the keyboard rests
+    for (double t = now_s(); asked && now_s() - t < 0.5 && !g_interrupt; ) if (kn || fill(50)) { tui_pump(); t = now_s(); }
+    while (!g_interrupt) {
         tui_redraw();
         key k;
         if (!read_key(&k, 500)) continue;
@@ -1380,7 +1383,7 @@ int tui_choose(const char *title, const char *body, const char **opts, int nopts
         else if (k.k == K_CTRL && k.ctrl == 'o') show_all = !show_all;
         else if (k.k == K_PASTE) free(k.paste.p);
     }
-    dlg = NULL;
+    dlg = NULL; g_interrupt = 0;
     tui_redraw();
     return r;
 }

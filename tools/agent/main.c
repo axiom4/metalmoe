@@ -458,7 +458,7 @@ static int slash(const char *line) {   // 1: handled; 0: not a command; -1: exit
         }
         if (!m) sb_puts(&o, "No other sessions in this directory.");
         else {
-            int c = tui_choose("Resume which session?", NULL, opts, m);
+            int c = tui_choose("Resume which session?", NULL, opts, m, 0);
             if (c >= 0) {
                 int idx = 0, seen = -1;
                 for (int i = 0; i < k; i++) { if (!strcmp(l[i].id, C.session_id)) continue; if (++seen == c) { idx = i; break; } }
@@ -665,7 +665,7 @@ static void rewind_dialog(void) {
         own[i] = xasprintf("%.*s%s", (int)k, txt[i], txt[i][k] ? "…" : ""); opts[i] = own[i];
     }
     int ch = tui_choose("Rewind: the conversation goes back to before this prompt, which you can edit and send again "
-                        "(files the agent changed stay as they are)", NULL, opts, n);
+                        "(files the agent changed stay as they are)", NULL, opts, n, 0);
     if (ch >= 0) {
         char *again = xstrdup(txt[ch]);
         int i = mi[ch], k = bi[ch];
@@ -1050,6 +1050,7 @@ int main(int argc, char **argv) {
     for (;;) {
         char *line = tui_input();
         if (!line) break;
+        g_interrupt = 0;   // an Esc that stopped /compact
         if (tui_rewind) { tui_rewind = 0; free(line); rewind_dialog(); continue; }
         if (is_command(line)) {
             int r = slash(line);
