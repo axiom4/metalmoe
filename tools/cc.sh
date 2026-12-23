@@ -12,7 +12,7 @@ case "$mode" in
     name=qwen4 abl=models/uncensored-edit.safetensors vis=models/mmproj-Qwen4-35B-A3B-BF16.gguf
     srv=(./build/metalmoe_server models/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
          models/mtp-Qwen4-35B-A3B-Q8_0.gguf -s "$HOME/.cache/metalmoe")
-    export METALMOE_EXPERT_CACHE_GB=8 ;;
+    export METALMOE_EXPERT_CACHE_GB=${METALMOE_EXPERT_CACHE_GB:-auto} ;;   # sized to the memory free at load
   inkling|inkling-ablated)
     name=inkling abl=models/inkling-uncensored-edit.safetensors vis=models/mmproj-Inkling-2-Mini-BF16.gguf
     srv=(./build/metalmoe_server models/Inkling-2-Mini-UD-Q4_K_M.gguf -s "$HOME/.cache/metalmoe-inkling") ;;

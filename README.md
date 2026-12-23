@@ -88,7 +88,7 @@ failed, to test recovery.
 
 ```sh
 export METALMOE_KEY=$(openssl rand -hex 16)   # the API key: the server reads it, Claude Code sends it
-METALMOE_EXPERT_CACHE_GB=8 ./build/metalmoe_server models/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf \
+METALMOE_EXPERT_CACHE_GB=auto ./build/metalmoe_server models/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf \
     models/mtp-Qwen4-35B-A3B-Q8_0.gguf -v models/mmproj-Qwen4-35B-A3B-BF16.gguf -c 131072 -s ~/.cache/metalmoe
 
 ANTHROPIC_BASE_URL=http://127.0.0.1:8090 ANTHROPIC_AUTH_TOKEN="$METALMOE_KEY" ANTHROPIC_MODEL=qwen4 \
@@ -106,9 +106,12 @@ or mode, or one it did not start), and starts Claude Code with the settings belo
 
 Recommended settings, on a 36 GB machine:
 
-- `METALMOE_EXPERT_CACHE_GB=8`: the experts live in an 8 GB pool (see [Expert cache](#expert-cache)) instead of the
-  whole mapped file. Measured: swap in use fell from 15.1 GB to 2.5 GB. With a full swap a turn takes minutes and
-  Claude Code reports `API Error: The operation timed out`.
+- `METALMOE_EXPERT_CACHE_GB=auto` (what `tools/cc.sh` sets when the variable is not there): the experts live in a pool
+  sized at load to the free memory, 12 GB at most (see [Expert cache](#expert-cache)), instead of the whole mapped file.
+  A pool of 8 GB took the swap in use from 15.1 GB to 2.5 GB; with a full swap a turn takes minutes and Claude Code
+  reports `API Error: The operation timed out`. With memory to spare `auto` decodes faster than 8 GB (36, 45 and 34
+  tok/s on three prompts against 31, 36 and 29) and takes 18 GB in all against 14: give a number when the other apps
+  need the room.
 - `-c 131072` with `CLAUDE_CODE_MAX_CONTEXT_TOKENS=131072`: Claude Code compacts at about the window minus its
   output reserve minus 13k, and its system prompt and tools take about 21k. At 65536 it compacts near 33k, so
   after a few files. The K/V for 131072 positions is about 3.5 GB.
@@ -447,6 +450,11 @@ experts), least recently used out. After each layer's router the command buffer 
 A loader thread reads the picks, `pread`s the missing experts into free slots, writes the slot table and releases
 the GPU. The expert matmuls read their weights through the table, so the output is bit-identical (`ecache_test`).
 
+`METALMOE_EXPERT_CACHE_GB=auto` sizes the pool at load: the smaller of the GPU's working set left and the pages macOS can
+hand out without swapping, less 6 GB, and for Qwen4 12 GB at most. The memory other apps were just pushed out of counts
+as free: with 17 GB in the swap an unlimited `auto` took 15-16 GB and a request with a picture took 46-49 s, against
+8-10 s with 12 GB and 4-5 s with 8.
+
 Prefetch (pre-gating): alongside each layer's router the GPU also runs the next layer's router on the same input.
 After releasing the GPU, the loader starts reading those guesses in the background; the next handshake waits only
 for the guesses it actually picked, and slots still being filled are never evicted.
@@ -535,7 +543,7 @@ experts and the MTP file stay as they are; no 70 GB conversion.
 ```sh
 curl -L -o models/uncensored-edit.safetensors \
   https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored/resolve/main/edit.safetensors
-METALMOE_ABLATE=models/uncensored-edit.safetensors METALMOE_EXPERT_CACHE_GB=8 ./build/metalmoe_server …
+METALMOE_ABLATE=models/uncensored-edit.safetensors METALMOE_EXPERT_CACHE_GB=auto ./build/metalmoe_server …
 ```
 
 The loader refuses a file that edits other tensors, only some writers of a layer, or a layer's writers differently.
@@ -897,7 +905,7 @@ Environment variables:
 | `METALMOE_IMG_MAX_TOKENS=n` | cells per image at most. Qwen4: 1024 (llama.cpp allows 4096; at 1024 the model copied 12 rows out of 12 from a full screen). Inkling 2 and Muse Glimmer: 2048 (Glimmer was trained up to 4096). Mistral 5: fixed by its picture size |
 | `SPEC_DIFF=1` | `spec_test` prints the per-row logit difference between verify rows and plain decode |
 | `SPEC_TEMP=t` | `spec_test` samples at temperature t (seed 1, min-p 0.05) on both paths; `SPEC_TOPK` (20) and `SPEC_TOPP` (0.95) set top-k and top-p |
-| `METALMOE_EXPERT_CACHE_GB=n` | keep the routed experts in an n GB cache instead of wiring all 18.1 GB (see Expert cache); `auto`: sized at load to the memory left (GPU working set and reclaimable pages, less 6 GB); needs gate, up and down of the same size (not Q5_K_M's q6_K down). Mistral 5 always uses the cache, `auto` when not set |
+| `METALMOE_EXPERT_CACHE_GB=n` | keep the routed experts in an n GB cache instead of wiring all 18.1 GB (see Expert cache); `auto`: sized at load to the memory left (GPU working set and reclaimable pages, less 6 GB; Qwen4: 12 GB at most); needs gate, up and down of the same size (not Q5_K_M's q6_K down). Mistral 5 always uses the cache, `auto` when not set |
 | `METALMOE_SHADOW=file` | with the cache: run cache misses on a low-bit copy of the experts instead of waiting for the disk (see Shadow experts); `self` for the test |
 | `METALMOE_ABLATE=file` | apply a directional-ablation edit to the block outputs: Qwen4 `edit.safetensors` (see Uncensored edit), Inkling 2 via `tools/ink2_edit.py` (see Inkling 2) |
 | `METALMOE_LOOP=a:b:n` | Qwen4 as a looped transformer: blocks a..b run n times in all (shared weights, own caches and states, no PLE on repeats; 63 visits at most). Experimental, the model was not trained so: perplexity over 1024 tokens rose 0.3-3% for 4..7, 8..11, 4..11 and 2..13 twice, and decoding slowed 10-40% |

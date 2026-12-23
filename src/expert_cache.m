@@ -54,18 +54,24 @@ size_t ecache_bytes(void) {
     return s ? (size_t)(atof(s) * 1e9) : 0;
 }
 
+// the pages macOS can hand out without swapping: free, of files, purgeable. 0: not known
+static size_t reclaimable(void) {
+    vm_statistics64_data_t v; mach_msg_type_number_t n = HOST_VM_INFO64_COUNT; vm_size_t page;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&v, &n) != KERN_SUCCESS ||
+        host_page_size(mach_host_self(), &page) != KERN_SUCCESS) return 0;
+    return (size_t)(v.free_count + v.external_page_count + v.purgeable_count) * page;
+}
 // METALMOE_EXPERT_CACHE_GB=auto: what is free once every other buffer exists, the smaller of the GPU working set left
-// and the pages macOS can hand out without swapping (free, of files, purgeable), minus a reserve for the page cache the
-// misses are read through, the prompt snapshots and other apps
+// and the reclaimable memory, minus a reserve for the page cache the misses are read through, the prompt snapshots and
+// other apps
 static size_t ecache_auto_bytes(gpu *g, size_t pending) {
     const size_t reserve = 6000000000ull;
     size_t gpu_left = g->dev.recommendedMaxWorkingSetSize > g->dev.currentAllocatedSize
                     ? g->dev.recommendedMaxWorkingSetSize - g->dev.currentAllocatedSize : 0;
-    vm_statistics64_data_t v; mach_msg_type_number_t n = HOST_VM_INFO64_COUNT; vm_size_t page;
-    size_t sys = gpu_left;
-    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&v, &n) == KERN_SUCCESS &&
-        host_page_size(mach_host_self(), &page) == KERN_SUCCESS)
-        sys = (size_t)(v.free_count + v.external_page_count + v.purgeable_count) * page;
+    size_t sys = reclaimable(), now;
+    // a server that just ended gives its memory back within some 0.3 s: read again while it grows
+    while (usleep(300000), (now = reclaimable()) > sys + 500000000) sys = now;
+    if (!sys) sys = gpu_left;
     sys = sys > pending ? sys - pending : 0;
     size_t avail = gpu_left < sys ? gpu_left : sys, bytes = avail > reserve ? avail - reserve : 0;
     fprintf(stderr, "expert cache auto: GPU working set left %.1f GB, reclaimable memory %.1f GB, reserve %.1f GB\n",
@@ -243,6 +249,9 @@ void ecache_init(gpu *g, metalmoe *m) {
                     c.fd[il][k] = f->fd, c.off[il][k] = (const uint8_t *)src[k] - f->map;
             }
     }
+    // auto: 12 GB hold what about 99% of the routings use. A larger pool gains little, and one that takes the memory other
+    // apps were just pushed out of stalls every command buffer (measured with a full swap: 46-49 s a request instead of 8-10)
+    if (bytes == 1) { bytes = ecache_auto_bytes(g, 0); if (bytes > 12000000000ull) bytes = 12000000000ull; }
     ecache_start(g, &c, bytes);
 }
 
