@@ -174,6 +174,9 @@ Recommended settings, on a 36 GB machine:
     -v "$PWD/tools/searxng/settings.yml:/etc/searxng/settings.yml:ro" searxng/searxng
   ./build/metalmoe_server … -w http://127.0.0.1:8888
   ```
+- **Clients that leave**: when the client closes the connection (Esc in Claude Code) its request stops at the next prefill
+  block or within 32 tokens, also in the middle of a tool call, and one still waiting for its turn is skipped. A client that
+  does not read its reply for 60 s is dropped.
 - One request at a time per worker (`-n`); the others wait. Other server tools (web fetch, code execution) are not offered.
 
 Measured with Claude Code 2.1 (16-20k-token system prompt and tools): first prompt 22-45 s (or the rest after the
@@ -874,7 +877,7 @@ model.
 | `gguf_test` | GGUF parser on a synthetic file: truncations and corruptions are rejected, no model |
 | `sample_test` | `metalmoe_sample`: frequencies follow softmax(logits / t) (chi-square), determinism, min-p, top-k and top-p cuts, no model |
 | `snap_test model [mtp]` | snapshot restore without and with K/V rows and through a file: bit-identical logits; a truncated file is refused |
-| `metalmoe_server --selftest` | chat template rendering vs Jinja, images and PDF documents in the prompt, tool-call, thinking and stop-sequence stream parsing, domain filter, no model |
+| `metalmoe_server --selftest` | chat template rendering vs Jinja, images and PDF documents in the prompt, tool-call, thinking and stop-sequence stream parsing, domain filter, a client that leaves, no model |
 | `metalmoe_agent --selftest` | SSE parsing, permission rules, file tools, Bash directory, Glob, Grep, pictures (Read, attached to a prompt, from an MCP server, from a private clipboard), PDF pages, a blocking hook, no server |
 | `gpu_bench model [n]` | decode speed and GPU time per token |
 | `split_bench model file` | decode attention split-K settings at long context |

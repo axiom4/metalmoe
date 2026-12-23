@@ -29,6 +29,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -865,11 +866,23 @@ static void send_all(out_t *o, const char *p, size_t n) {
         p += k; n -= k;
     }
 }
+static int gone(int fd) {   // the client has closed its end
+    char c; ssize_t k = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+    return !k || (k < 0 && errno == ECONNRESET);
+}
 static void event(out_t *o, const char *name, const sb *data) {
     sb s = {0};
     sb_printf(&s, "event: %s\ndata: ", name); sb_put(&s, data->p, data->n); sb_puts(&s, "\n\n");
     send_all(o, s.p, s.n);
     free(s.p);
+}
+// between two pieces of work: is the client still there? One that streams gets a sign of life (a tool call is sent whole, at its end)
+static void alive(out_t *o) {
+    if (gone(o->fd)) o->err = 1;
+    if (!o->stream) return;
+    sb d = {0}; sb_puts(&d, "{\"type\": \"ping\"}");
+    event(o, "ping", &d);
+    free(d.p);
 }
 static void blk_close(out_t *o) {
     if (!o->open) return;
@@ -1505,7 +1518,7 @@ static void messages(int fd, const jv *req) {
     int max = mt && mt->t == J_NUM ? atoi(mt->s) : 4096, V = e_n_vocab();
     out_t o = { .fd = fd, .stream = st && st->t == J_TRUE };
     rnd r = { .t = t, .special = -1 };
-    sb d = {0}, ping = {0};
+    sb d = {0};
     int32_t *et = NULL;
     const jv *te = jget(req, "temperature"), *tk = jget(req, "top_k"), *tpj = jget(req, "top_p");
     float temp = te && te->t == J_NUM ? (float)atof(te->s) : g_temp, top_p = tpj && tpj->t == J_NUM ? (float)atof(tpj->s) : g_topp;
@@ -1554,7 +1567,6 @@ static void messages(int fd, const jv *req) {
     }
     // prefill up to the last prompt token with checkpoints at message boundaries and there (a retry or a re-tokenized
     // reply rewinds to it), then the last; the system prompt and tools go to the stash (and disk) at their end
-    sb_puts(&ping, "{\"type\": \"ping\"}");
     float *lg = NULL;
     int sys = r.sys_end >= STASH_MIN && r.sys_end > reuse && r.sys_end < n - 1 ? r.sys_end : 0, nb = 0;
     for (int i = 0; sys && i < NSTASH; i++) if (stash[i].n == sys && prefix(r.tok, sys, stash[i].t, sys) == sys) sys = 0;
@@ -1567,7 +1579,7 @@ static void messages(int fd, const jv *req) {
         hist_push(r.tok + p, k); p += k;
         if (p == sys) { stash_push(); if (stash[0].n == sys) { stash[0].sys = 1; if (g_snapdir) disk_save(&stash[0]); } }
         if (p == n - 1 || (p == end && p - (nck ? ck[nck - 1].n : 0) >= CK_GAP)) ck_add();
-        if (o.stream) event(&o, "ping", &ping);
+        alive(&o);
     }
     if (o.err) goto out;
     if (reuse == n - 1) ck_add();
@@ -1603,7 +1615,9 @@ static void messages(int fd, const jv *req) {
                 if (k > 0) sb_put(&g.all, piece, k);
                 g.nthink += thinking(&g);
                 if (++nout >= max) { stop = "max_tokens"; goto round_end; }
-                if (nout % 32 == 0 && looping(&g.all)) { fprintf(stderr, "repetition loop: stopped\n"); goto round_end; }
+                if (nout % 32) continue;
+                if (looping(&g.all)) { fprintf(stderr, "repetition loop: stopped\n"); goto round_end; }
+                alive(&o);
             }
             advance(&g, &o, 0);
             if (o.err) goto round_end;
@@ -1718,7 +1732,7 @@ fail:
     else reply_error(fd, 500, "api_error", "inference failed");
 out:
     for (int i = 0; i < g.nic; i++) free(g.ic[i].input.p);
-    free(d.p); free(ping.p); free(g.all.p); free(o.cur.p); free(o.body.p); free(et); rnd_free(&r);
+    free(d.p); free(g.all.p); free(o.cur.p); free(o.body.p); free(et); rnd_free(&r);
 }
 
 static void count_tokens(int fd, const jv *req) {
@@ -1792,7 +1806,7 @@ static int pick_worker(uint64_t key) {
 static void proxy(int fd, const sb *h, size_t hl, const sb *body, uint64_t key) {
     int w = pick_worker(key), s = -1, restarted = 0;
     struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(g_w[w].port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
-    for (int t = 0; t < 600 && s < 0; t++) {
+    for (int t = 0; t < 600 && s < 0 && !gone(fd); t++) {   // it may have waited for the worker
         s = socket(AF_INET, SOCK_STREAM, 0);
         if (s >= 0 && !connect(s, (struct sockaddr *)&a, sizeof a)) break;
         if (s >= 0) close(s);
@@ -1811,7 +1825,12 @@ static void proxy(int fd, const sb *h, size_t hl, const sb *body, uint64_t key) 
         send_all(&o, h->p, hl); send_all(&o, body->p ? body->p : "", body->n);
         out_t c = { .fd = fd };
         char buf[65536]; ssize_t k;
-        while (!o.err && !c.err && (k = read(s, buf, sizeof buf)) > 0) send_all(&c, buf, k);
+        while (!o.err && !c.err) {
+            struct pollfd p = { s, POLLIN, 0 };
+            if (!poll(&p, 1, 1000)) { if (gone(fd)) break; continue; }
+            if ((k = read(s, buf, sizeof buf)) <= 0) break;
+            send_all(&c, buf, k);
+        }
         close(s);
     }
     pthread_mutex_lock(&g_wmu);
@@ -1883,6 +1902,7 @@ static void handle(int fd) {
     if (strcmp(method, "POST")) { sb ok = {0}; sb_puts(&ok, "{}"); reply(fd, 200, "application/json", &ok); free(ok.p); goto out; }
     int msg = !strcmp(path, "/v1/messages"), cnt = !strcmp(path, "/v1/messages/count_tokens");
     if (!msg && !cnt) { reply_error(fd, 404, "not_found_error", "unknown path"); goto out; }
+    if (msg && gone(fd)) { fprintf(stderr, "client gone before its turn\n"); goto out; }
     jv req;
     if (jparse_all(body.p ? body.p : "", cl, &req) || req.t != J_OBJ) {
         jfree(&req);
@@ -2011,6 +2031,11 @@ static int selftest(void) {
     ok = local_host(" 127.0.0.1:8090\r\n") && local_host("localhost\r\n") && local_host("[::1]:8091") &&
          !local_host("evil.com:8090") && !local_host("localhost.evil.com") && !local_host("127.0.0.10:8090");
     printf("local host: %s\n", ok ? "ok" : "WRONG");
+    bad |= !ok;
+    int pair[2];   // a client that leaves is noticed without writing to it
+    ok = !socketpair(AF_UNIX, SOCK_STREAM, 0, pair) && !gone(pair[0]);
+    close(pair[1]); ok &= gone(pair[0]); close(pair[0]);
+    printf("client gone: %s\n", ok ? "ok" : "WRONG");
     bad |= !ok;
     // headers: the key in either header, nothing shorter, longer or unprefixed; browser pages flagged
     static const char *hv[] = { "x-api-key: sek", "X-Api-Key:sek", "Authorization: Bearer sek", "authorization: bearer  sek",
@@ -2349,8 +2374,8 @@ int main(int argc, char **argv) {
     for (;;) {
         int c = accept(s, NULL, NULL);
         if (c < 0) continue;
-        struct timeval to = { 60, 0 };   // a client that connects and sends nothing must not hold the server
-        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &to, sizeof to);
+        struct timeval to = { 60, 0 };   // a client that sends nothing, or does not read its reply, must not hold the server
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &to, sizeof to); setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &to, sizeof to);
         if (!g_nw) { handle(c); close(c); continue; }
         pthread_t th;   // with workers, each connection on its own thread
         if (pthread_create(&th, NULL, conn_thread, (void *)(intptr_t)c)) { close(c); continue; }
