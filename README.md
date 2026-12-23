@@ -336,6 +336,43 @@ metalmoe_agent -c                             # continue the last session here; 
   per line. The protocol is described at the top of [jsonui.c](tools/agent/jsonui.c).
 - Not done: notebooks, restoring files on rewind, OAuth for MCP servers.
 
+## Mac app
+
+`make app` builds `build/MetalMoE.app` (SwiftUI, macOS 26 or later, no dependencies; [app/](app/)): one window, and a menu bar
+item, for what the command line does. It runs the programs of `build/` in this repository, so it can be moved to
+Applications; the repository's folder can be changed in Tools.
+
+- **Engine**: choose a model, start and stop it, with every option of the server (context, thinking, temperature, drafter,
+  image encoder, prompt cache, expert cache, workers, edit, environment variables), kept for each model. The page shows
+  the equivalent command line and warns when memory is short. It refuses to start beside another program with a model in
+  memory. A server started by `tools/cc.sh` appears as it is and can be used; `tools/cc.sh` uses the app's in the same way
+  (port 8090). Quitting the app stops its engine, unless told to keep it.
+- **Models**: the files of the four families, with downloads from Hugging Face that can be paused and go on after a restart,
+  checked against the published SHA-256; other GGUF files by address, or linked from another folder; removal to the Trash.
+- **Sessions**: the coding agent of the section above in a window, several side by side (they share the engine, one reply
+  at a time): replies, tool calls, diffs, questions, to-do list, queue, rewind, permission modes, attachments, `/` and `@`
+  completion. Earlier sessions, the terminal's too, can be resumed.
+- **Pictures**: a gallery with a photo editor: light and color, styles, automatic enhancement, crop, straighten, turn, flip,
+  resize, background removed or blurred, undo, comparison with the original. The original is never changed: the result is
+  saved as a copy or exported (PNG, JPEG, HEIC, TIFF), without the place where the photo was taken. New pictures, and
+  changes by description, are made by Apple's Image Playground, not by this engine: it needs Apple Intelligence turned on.
+  A picture can be given to the model to talk about.
+- **Documents**: a Markdown editor with the page beside it, saved as you write. A document, a reply or a whole session is
+  exported as PDF, Word, RTF, HTML, Markdown or text. Pictures and documents are kept in `~/Documents/MetalMoE`; the folder
+  can be changed in Tools.
+- **Agent settings**: permission rules, MCP servers, hooks, variables, `AGENTS.md`, commands and subagents, for every project
+  or for one. Keys that the app does not know are kept, but the file is rewritten with its keys in alphabetical order.
+- **Claude Code** in Terminal on the running engine, **prompt cache** files, **web search** (SearXNG address, test, Docker
+  container), **activity** (requests with speed and reuse, the log), **tools** (build, checks, `gguf_dump`, `gpu_bench`, `ppl`,
+  `expert_stats`).
+
+The sessions run `metalmoe_agent --json --url …`.
+
+`make check-app` runs the app's tests, with no window and no model. `build/MetalMoE.app/Contents/MacOS/MetalMoE --render DIR`
+draws the pages to pictures; `--e2e qwen DIR` loads the model and has a session write a file in DIR.
+
+Not done: signing for other Macs (the app is signed ad hoc, for the Mac that builds it) and updates.
+
 ## Source map
 
 ```mermaid
@@ -388,6 +425,7 @@ flowchart LR
 | [tools/ppl.c](tools/ppl.c) | perplexity of a text (prefill, then teacher-forced decode), speeds, expert cache counters |
 | [tools/metalmoe_server.c](tools/metalmoe_server.c) | Anthropic Messages API for Claude Code: chat template, tool calls, SSE, prompt cache |
 | [tools/agent/](tools/agent/) | metalmoe_agent: terminal UI, agent loop, tools, permissions, hooks, MCP, sessions |
+| [app/](app/) | the Mac app: engine, models, agent sessions, pictures, documents, settings |
 | [tools/mac.m](tools/mac.m) | PDF pages as text and pictures (PDFKit), for the server and the agent; the clipboard's pictures and files |
 
 The kernels are concatenated into `build/kernels_src.h` at build time and compiled by Metal when the program starts.
@@ -918,6 +956,7 @@ model.
 | `snap_test model [mtp]` | snapshot restore without and with K/V rows and through a file: bit-identical logits; a truncated file is refused |
 | `metalmoe_server --selftest` | chat template rendering vs Jinja, images and PDF documents in the prompt, tool-call, thinking and stop-sequence stream parsing, domain filter, a client that leaves, no model |
 | `metalmoe_agent --selftest` | SSE parsing, permission rules and the commands they must find, sandbox, processes that hang, sessions, file tools, Bash directory, Glob, Grep, pictures (Read, attached to a prompt, from an MCP server, from a private clipboard), PDF pages, a blocking hook, no server |
+| `make check-app` | the Mac app: engine log, sessions' events, downloads, settings files, photo edits and formats, documents in every format; no window, no model |
 | `gpu_bench model [n]` | decode speed and GPU time per token |
 | `split_bench model file` | decode attention split-K settings at long context |
 | `tok_test model [files]` | tokenizer vs llama.cpp (llama.cpp) |

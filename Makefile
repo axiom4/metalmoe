@@ -105,7 +105,19 @@ check: $(addprefix $(B)/,metalmoe_server metalmoe_agent gguf_test quant_test sam
 	$(B)/sample_test
 	$(B)/attn_kernel_test
 
-.PHONY: all check unicode clean
+# the Mac app: one window for the engine, the models, the agent and their settings (app/). It runs the programs of build/
+APP := $(B)/MetalMoE.app/Contents
+app: $(APP)/MacOS/MetalMoE $(B)/metalmoe_server $(B)/metalmoe_agent $(B)/gguf_dump
+$(APP)/MacOS/MetalMoE: $(wildcard app/*.swift) app/Info.plist | $(B)
+	mkdir -p $(APP)/MacOS
+	swiftc -O -parse-as-library -swift-version 6 -default-isolation MainActor -target arm64-apple-macos26.0 app/*.swift -o $@
+	cp app/Info.plist $(APP)/Info.plist
+	plutil -replace MetalMoERepo -string "$(CURDIR)" $(APP)/Info.plist
+	codesign --force --sign - $(B)/MetalMoE.app
+check-app: app
+	mkdir -p $(B)/home && HOME=$(CURDIR)/$(B)/home $(APP)/MacOS/MetalMoE --selftest
+
+.PHONY: all check unicode clean app check-app
 
 # DSpark drafter against the target's greedy decoding: CPU reference, or (gpu) speculative decoding on the GPU
 $(B)/ink2_dspark_test: tests/ink2_dspark_test.c $(INK2_GPU) $(HEADERS)

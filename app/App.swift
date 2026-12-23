@@ -1,0 +1,223 @@
+// MetalMoE for the Mac: the engine, the models, the coding agent and their settings in one window.
+import AppKit
+import SwiftUI
+
+enum Page: Hashable { case home, pictures, documents, engine, models, activity, claude, settings, cache, search, tools, session(UUID) }
+
+@Observable final class Store {
+    let engine = Engine(), library = Library(), job = Job(), shelf: Shelf
+    var picture: URL?      // in the editor
+    var edits: [URL: PhotoEdit] = [:]   // not saved yet
+    var document: URL?
+    var page: Page? = .home
+    var sessions: [AgentSession] = []
+    var saved: [Saved] = []
+    var message: String?
+    var chosen: String { didSet { keep(chosen, "chosen") } }          // family id, or a file of the models folder
+    var port: Int { didSet { keep(port, "port") } }
+    var searxng: String { didSet { keep(searxng, "searxng") } }
+    var keepRunning: Bool { didSet { keep(keepRunning, "keepRunning") } }
+    private var options: [String: Options]
+    private let sample: Bool
+    private func keep(_ v: Any, _ k: String) { if !sample { UserDefaults.standard.set(v, forKey: k) } }
+
+    init(sample: Bool = false) {
+        self.sample = sample; shelf = Shelf(root: sample ? FileManager.default.temporaryDirectory.appending(path: "MetalMoE-sample") : nil)
+        let d = UserDefaults.standard
+        chosen = d.string(forKey: "chosen") ?? "qwen"; port = d.object(forKey: "port") as? Int ?? 8090
+        searxng = d.string(forKey: "searxng") ?? ""; keepRunning = d.bool(forKey: "keepRunning")
+        options = d.data(forKey: "options").flatMap { try? JSONDecoder().decode([String: Options].self, from: $0) } ?? [:]
+    }
+    subscript(_ key: String) -> Options {
+        get { options[key] ?? Options() }
+        set { options[key] = newValue; if let d = try? JSONEncoder().encode(options) { keep(d, "options") } }
+    }
+    var launch: Launch? {
+        if let f = families.first(where: { $0.id == chosen }), let m = f.file(.model) { return Launch(family: f, file: m.local, options: self[chosen], port: port, searxng: searxng) }
+        guard let o = library.others.first(where: { $0.file == chosen }), let f = families.first(where: { $0.id == o.family }) else { return nil }
+        return Launch(family: f, file: o.file, options: self[chosen], port: port, searxng: searxng)
+    }
+    func startEngine() { if let l = launch { Task { await engine.start(l) } } }
+    func refresh() async { await library.refresh(); saved = Saved.list() }
+
+    func open(_ project: URL, resume: Saved? = nil) {
+        if let r = resume, let s = sessions.first(where: { $0.session == r.id }) { page = .session(s.id); return }
+        var d: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: project.path, isDirectory: &d), d.boolValue else { message = "The folder \(project.path) is not there any more."; return }
+        let s = AgentSession(project, resume: resume)
+        sessions.append(s); page = .session(s.id)
+        if engine.state == .running { s.start(port: engine.port, context: engine.context, mode: nil) }
+    }
+    func close(_ s: AgentSession) {
+        s.quit(); sessions.removeAll { $0.id == s.id }
+        if page == .session(s.id) { page = .home }
+        Task { try? await Task.sleep(for: .seconds(1)); saved = Saved.list() }   // it is saved at its end
+    }
+    /// in the session in use, else a new one in the app's own folder
+    func ask(about u: URL) {
+        let s: AgentSession
+        if let l = sessions.last { s = l; page = .session(l.id) } else {
+            do { try FileManager.default.createDirectory(at: shelf.root, withIntermediateDirectories: true) } catch { message = error.localizedDescription; return }
+            open(shelf.root); guard let l = sessions.last else { return }; s = l
+        }
+        s.attach([u])
+    }
+    func newSession() { if let u = pickFolder("Open Project") { open(u) } }
+}
+
+final class Delegate: NSObject, NSApplicationDelegate {
+    var store: Store?
+    func applicationShouldTerminateAfterLastWindowClosed(_ a: NSApplication) -> Bool { false }   // the menu bar item stays
+    func applicationShouldTerminate(_ a: NSApplication) -> NSApplication.TerminateReply {
+        guard let s = store else { return .terminateNow }
+        s.sessions.forEach { $0.quit() }; s.job.stop()
+        s.library.downloads.keys.forEach { s.library.pause($0) }
+        let e = s.engine
+        guard e.active, !e.outside, !s.keepRunning else { return .terminateNow }
+        Task { _ = await e.stopAndWait(15); a.reply(toApplicationShouldTerminate: true) }
+        return .terminateLater
+    }
+}
+
+@main struct Entrypoint {
+    static func main() {
+        let a = CommandLine.arguments
+        if a.contains("--selftest") { selftest() }
+        if let i = a.firstIndex(of: "--e2e"), i + 2 < a.count { endToEnd(model: a[i + 1], project: URL(fileURLWithPath: a[i + 2])) }
+        if let i = a.firstIndex(of: "--render"), i + 1 < a.count { render(to: URL(fileURLWithPath: a[i + 1])) }
+        MetalMoEApp.main()
+    }
+}
+
+struct MetalMoEApp: App {
+    @NSApplicationDelegateAdaptor private var delegate: Delegate
+    @State private var store = Store()
+    var body: some Scene {
+        Window("MetalMoE", id: "main") {
+            Root().environment(store).environment(\.locale, .app).frame(minWidth: 860, minHeight: 540)
+                .task { delegate.store = store; store.engine.watch(); await store.refresh() }
+        }
+        .defaultSize(width: 1100, height: 740)
+        .commands {
+            CommandGroup(replacing: .newItem) { Button("New Session…") { store.newSession() }.keyboardShortcut("n") }
+            CommandGroup(after: .newItem) { Button("New Picture") { store.picture = nil; store.page = .pictures }.keyboardShortcut("n", modifiers: [.command, .shift]) }
+            CommandMenu("Engine") { EngineButtons().environment(store) }
+        }
+        MenuBarExtra {
+            Text(store.engine.title)
+            if store.engine.state == .running, let r = store.engine.requests.last { Text("Last reply: \(r.speed, specifier: "%.0f") tokens/s") }
+            Divider()
+            EngineButtons().environment(store)
+            Divider()
+            OpenWindowButton()
+            Button("Quit MetalMoE") { NSApp.terminate(nil) }
+        } label: { Image(systemName: store.engine.state == .running ? "bolt.circle.fill" : "bolt.circle").accessibilityLabel(store.engine.title) }
+    }
+}
+extension Locale { static let app = Locale(identifier: "en_" + (Locale.current.region?.identifier ?? "US")) }   // the app speaks English; numbers and hours stay those of the user's country
+struct OpenWindowButton: View {
+    @Environment(\.openWindow) private var open
+    var body: some View { Button("Open MetalMoE") { open(id: "main"); NSApp.activate() } }
+}
+struct EngineButtons: View {
+    @Environment(Store.self) private var store
+    var body: some View {
+        Button("Start \(store.launch?.family.name ?? "Engine")") { store.startEngine() }.disabled(store.engine.active || store.launch == nil)
+        Button("Stop Engine") { store.engine.stop() }.disabled(!store.engine.active || store.engine.outside)
+    }
+}
+
+struct Root: View {
+    @Environment(Store.self) private var store
+    @State private var asking = false
+    var body: some View {
+        @Bindable var store = store
+        NavigationSplitView { Sidebar().navigationSplitViewColumnWidth(min: 200, ideal: 230) } detail: {
+            Detail().toolbar {
+                ToolbarItem(placement: .status) {
+                    HStack(spacing: 6) { Circle().fill(store.engine.color).frame(width: 8, height: 8); Text(store.engine.title).lineLimit(1) }.padding(.horizontal, 8).accessibilityElement(children: .combine)
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    if store.engine.active {
+                        Button("Stop Engine", systemImage: "stop.fill") { if store.engine.outside { asking = true } else { store.engine.stop() } }.help("Stop the engine and free its memory").disabled(store.engine.state == .stopping)
+                    } else {
+                        Button("Start Engine", systemImage: "play.fill") { store.startEngine() }.help("Load \(store.launch?.family.name ?? "the model")").disabled(store.launch == nil)
+                    }
+                }
+            }
+        }
+        .confirmationDialog("This server was not started by this window. Stop it?", isPresented: $asking) { Button("Stop Server", role: .destructive) { store.engine.stop() } } message: { Text("Whatever uses it, such as Claude Code in a terminal, loses its connection.") }
+        .alert("MetalMoE", isPresented: Binding { store.message ?? store.library.error ?? store.shelf.error != nil } set: { if !$0 { store.message = nil; store.library.error = nil; store.shelf.error = nil } }) {} message: { Text(store.message ?? store.library.error ?? store.shelf.error ?? "") }
+        .onChange(of: store.engine.state) { _, new in   // sessions that were waiting for the engine
+            if new == .running { for s in store.sessions where !s.running && s.problem == nil { s.start(port: store.engine.port, context: store.engine.context, mode: nil) } }
+        }
+    }
+}
+
+struct Sidebar: View {
+    @Environment(Store.self) private var store
+    @State private var trashing: Saved?
+    var body: some View {
+        @Bindable var store = store
+        let live = Set(store.sessions.compactMap(\.session))
+        List(selection: $store.page) {
+            Section {
+                item("Home", "house.fill", .blue, .home)
+                item("Pictures", "photo.fill", .purple, .pictures)
+                item("Documents", "doc.text.fill", .green, .documents)
+            }
+            Section("Engine") {
+                item("Engine", "bolt.fill", .indigo, .engine)
+                item("Models", "shippingbox.fill", .orange, .models).badge(store.library.downloads.values.filter(\.active).count)
+                item("Activity", "waveform.path.ecg", .teal, .activity)
+                item("Prompt Cache", "internaldrive.fill", .brown, .cache)
+            }
+            Section("Tools") {
+                item("Claude Code", "terminal.fill", .gray, .claude)
+                item("Agent Settings", "slider.horizontal.3", .cyan, .settings)
+                item("Web Search", "globe", .blue, .search)
+                item("Tools", "wrench.and.screwdriver.fill", .gray, .tools)
+            }
+            Section("Sessions") {
+                Button("New Session…", systemImage: "plus") { store.newSession() }.buttonStyle(.plain)
+                ForEach(store.sessions) { s in
+                    Label { row(s.title, s.project.lastPathComponent) } icon: { Image(systemName: s.ask != nil ? "questionmark.bubble.fill" : s.busy != nil ? "ellipsis.bubble.fill" : "bubble.left.fill") }
+                        .tag(Page.session(s.id)).contextMenu { Button("Close Session") { store.close(s) } }
+                }
+            }
+            if store.saved.contains(where: { !live.contains($0.id) }) {
+                Section("Earlier") {
+                    ForEach(store.saved.filter { !live.contains($0.id) }.prefix(30)) { s in
+                        Button { store.open(URL(fileURLWithPath: s.cwd), resume: s) } label: { Label { row(s.title, URL(fileURLWithPath: s.cwd).lastPathComponent) } icon: { Image(systemName: "bubble.left") } }
+                            .buttonStyle(.plain).help(s.cwd).contextMenu { Button("Move to Trash…", role: .destructive) { trashing = s } }
+                    }
+                }
+            }
+        }
+        .confirmationDialog("Move this session to the Trash?", isPresented: Binding { trashing != nil } set: { if !$0 { trashing = nil } }, presenting: trashing) { s in
+            Button("Move to Trash", role: .destructive) { do { try FileManager.default.trashItem(at: s.url, resultingItemURL: nil) } catch { store.message = error.localizedDescription }; store.saved = Saved.list() }
+        } message: { Text($0.title) }
+    }
+    func item(_ t: String, _ i: String, _ c: Color, _ p: Page) -> some View { Label { Text(t) } icon: { Tile(symbol: i, color: c) }.tag(p) }
+    func row(_ a: String, _ b: String) -> some View { VStack(alignment: .leading, spacing: 1) { Text(a.isEmpty ? "Untitled" : a).lineLimit(1); Text(b).font(.caption).foregroundStyle(.secondary).lineLimit(1) } }
+}
+
+struct Detail: View {
+    @Environment(Store.self) private var store
+    var body: some View {
+        switch store.page {
+        case .models: ModelsPage()
+        case .activity: ActivityPage()
+        case .claude: ClaudePage()
+        case .settings: SettingsPage()
+        case .cache: CachePage()
+        case .search: SearchPage()
+        case .tools: ToolsPage()
+        case .session(let id): if let s = store.sessions.first(where: { $0.id == id }) { SessionPage(session: s).id(id) }
+        case .pictures: PicturesPage()
+        case .documents: DocumentsPage()
+        case .engine: EnginePage()
+        case .home, nil: HomePage()
+        }
+    }
+}
