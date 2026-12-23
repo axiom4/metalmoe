@@ -191,29 +191,27 @@ int proc_run(char *const argv[], const char *cwd, const char *stdin_data, int ti
         sb_puts(merge_err ? &r->out : &r->err, strerror(e));
         return 0;
     }
-    if (stdin_data) {   // small inputs (hook JSON): write before reading
-        signal(SIGPIPE, SIG_IGN);
-        size_t n = strlen(stdin_data), off = 0;
-        while (off < n) { ssize_t k = write(pin[1], stdin_data + off, n - off); if (k <= 0) break; off += k; }
-    }
-    close(pin[1]);
-    struct pollfd fds[3] = { { pout[0], POLLIN, 0 }, { perr[0], POLLIN, 0 }, { want_fd3 ? p3[0] : -1, POLLIN, 0 } };
+    signal(SIGPIPE, SIG_IGN);
+    size_t nin = stdin_data ? strlen(stdin_data) : 0, sent = 0;
+    if (nin) fcntl(pin[1], F_SETFL, O_NONBLOCK); else { close(pin[1]); pin[1] = -1; }
+    struct pollfd fds[4] = { { pout[0], POLLIN, 0 }, { perr[0], POLLIN, 0 }, { p3[0], POLLIN, 0 }, { pin[1], POLLOUT, 0 } };
     sb *dst[3] = { &r->out, &r->err, &r->fd3 };
     int open_n = want_fd3 ? 3 : 2, status = 0, done = 0;
-    double t0 = now_ms(), kill_at = 0;
+    double t0 = now_ms(), t_done = 0, kill_at = 0;
     while (open_n > 0 || !done) {
-        int k = poll(fds, 3, 100);
+        int k = poll(fds, 4, 100);
         for (int i = 0; k > 0 && i < 3; i++) if (fds[i].fd >= 0 && fds[i].revents) {
             char t[65536]; ssize_t m = read(fds[i].fd, t, sizeof t);
             if (m > 0) { if (dst[i]->n < (8u << 20)) sb_put(dst[i], t, m); }
             else { close(fds[i].fd); fds[i].fd = -1; open_n--; }
         }
-        if (!done && waitpid(pid, &status, WNOHANG) == pid) done = 1;
-        if (done && open_n > 0) {   // the child exited; a background grandchild may keep the pipes open
-            int k2 = poll(fds, 3, 200);
-            if (k2 <= 0) { for (int i = 0; i < 3; i++) if (fds[i].fd >= 0) { close(fds[i].fd); fds[i].fd = -1; } open_n = 0; }
-            else continue;
+        if (k > 0 && fds[3].fd >= 0 && fds[3].revents) {   // the input goes in while the output comes out: neither side waits for the other
+            ssize_t m = write(pin[1], stdin_data + sent, nin - sent);
+            if (m > 0) sent += m;
+            if (sent == nin || (m < 0 && errno != EAGAIN && errno != EINTR)) { close(pin[1]); fds[3].fd = -1; }
         }
+        if (done && (k <= 0 || now_ms() - t_done > 1000)) break;   // the child exited; one it left in the background may keep the pipes open
+        if (!done && waitpid(pid, &status, WNOHANG) == pid) { done = 1; t_done = now_ms(); }
         if (tui_active) tui_pump();
         if (!done && !kill_at && (g_interrupt || (timeout_ms && now_ms() - t0 > timeout_ms))) {
             if (g_interrupt) r->interrupted = 1; else r->timed_out = 1;
@@ -221,7 +219,8 @@ int proc_run(char *const argv[], const char *cwd, const char *stdin_data, int ti
         }
         if (kill_at && !done && now_ms() > kill_at) { kill(-pid, SIGKILL); kill_at = now_ms() + 1e9; }
     }
-    for (int i = 0; i < 3; i++) if (fds[i].fd >= 0) close(fds[i].fd);
+    if (kill_at) kill(-pid, SIGKILL);   // what is left of its group
+    for (int i = 0; i < 4; i++) if (fds[i].fd >= 0) close(fds[i].fd);
     r->status = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
     for (int i = 0; i < 3; i++) if (!dst[i]->p) sb_put(dst[i], "", 0);
     return 0;

@@ -833,7 +833,13 @@ static int selftest(void) {
     CHECK(!shrink(&MAIN.msgs, "HTTP 500: x") && shrink(&MAIN.msgs, "HTTP 400: prompt is too long: 40000 tokens > 38000 maximum"), "shrink");
     trs = *jget(&MAIN.msgs.a[0], "content"); size_t left = jget(&trs.a[0], "content")->len;
     CHECK(left > 2000 && left < 20000 && jget(&trs.a[1], "text")->len == 69999, "shrink cuts the result"); jfree(&MAIN.msgs); MAIN.msgs = jarr();
-    free(big);
+    // processes: long input against long output, a time limit, a child left behind that keeps writing
+    proc_res pr; double t1 = mono(); char *cat[] = { "/bin/cat", NULL }, *yes[] = { "/usr/bin/yes", NULL }, *left_b[] = { "/bin/sh", "-c", "(for i in 1 2 3 4 5 6 7 8 9; do echo $i; sleep .3; done) & echo first", NULL };
+    sb in3 = {0}; for (int i = 0; i < 5; i++) sb_put(&in3, big, 69999);
+    CHECK(!proc_run(cat, NULL, in3.p, 5000, 0, 0, &pr) && !pr.status && pr.out.n == in3.n, "a long input"); proc_res_free(&pr); free(in3.p); free(big);
+    CHECK(!proc_run(yes, NULL, NULL, 300, 0, 0, &pr) && pr.timed_out, "time limit"); proc_res_free(&pr);
+    CHECK(!proc_run(left_b, NULL, NULL, 0, 0, 0, &pr) && !strncmp(pr.out.p, "first", 5) + (strstr(pr.out.p, "first") != NULL), "a child left behind"); proc_res_free(&pr);
+    CHECK(mono() - t1 < 4, "none of them waits");
     sleep(1); write_file(fp, "changed\n", 8);
     jset(&e, "old_string", jstrv("changed")); jset(&e, "new_string", jstrv("x"));
     r = tool_run(&cv, "Edit", &e, 0); CHECK(r.is_error && strstr(r.text, "modified since"), "stale file"); free(r.text);
