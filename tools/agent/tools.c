@@ -586,6 +586,7 @@ static char *perm_rule(const char *name, const jv *in, char **label) {
     *label = NULL;
     if (!strcmp(name, "Bash")) {
         const char *c = jgets(in, "command"); if (!c) return NULL;
+        if (!bash_simple(c)) { *label = xstrdup("Yes, and don't ask again for this exact command"); return xasprintf("Bash(%s)", c); }
         char w1[64] = {0}, w2[64] = {0}; int n = sscanf(c, "%63s %63s", w1, w2);
         char *pre = n == 2 && w2[0] != '-' && !strchr(w2, '/') && !strchr(w2, '.') ? xasprintf("%s %s", w1, w2) : xstrdup(w1);
         *label = xasprintf("Yes, and don't ask again for `%s` commands in %s", pre, C.cwd);

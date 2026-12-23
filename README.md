@@ -276,8 +276,13 @@ metalmoe_agent -c                             # continue the last session here; 
 - **Autonomous**: tool calls run without asking (mode bypassPermissions, "auto"); `permissions.deny` rules stop them,
   e.g. `"deny": ["Bash(npm publish:*)", "WebFetch"]`. Shift+Tab cycles auto, plan (read-only until the plan is
   approved), ask before each change, accept edits; `defaultMode` in the settings changes the start. Rules:
-  `Bash(npm test:*)`, `Edit(src/**)`, `WebFetch(domain:x.com)`, `mcp__server`; a compound command is denied when any
-  part is.
+  `Bash(npm test:*)`, `Edit(src/**)`, `WebFetch(domain:x.com)`, `mcp__server`.
+- **What the Bash rules see**: `deny` rules and the refusals below look at every command in the line: after `;`, `&&` and
+  `|`, in `$(…)`, brackets and here-documents, in the script of `sh -c` and `eval`, behind `VAR=x`, `env`, `nohup`,
+  `xargs`, `find -exec` and the like. They do not see what a variable or `{a,b}` expands to, script files, or what other
+  programs run (ssh, docker, npx, make): the sandbox is the barrier for those. An `allow` rule for the first words of a
+  command does not cover one with a substitution or a redirection to a file: only the exact command, `Bash` or `Bash(*)`
+  does.
 - **Confinement**, in every mode: Read, Write, Edit, Glob and Grep refuse paths outside the working directory
   (symlinks resolved). Bash runs under `sandbox-exec`: it writes only in the working directory and `$TMPDIR` (not
   `/tmp`, not `~`: tools that keep a cache in `~` need it moved, e.g. `"env": {"npm_config_cache": ".npm-cache"}`),
@@ -879,7 +884,7 @@ model.
 | `sample_test` | `metalmoe_sample`: frequencies follow softmax(logits / t) (chi-square), determinism, min-p, top-k and top-p cuts, no model |
 | `snap_test model [mtp]` | snapshot restore without and with K/V rows and through a file: bit-identical logits; a truncated file is refused |
 | `metalmoe_server --selftest` | chat template rendering vs Jinja, images and PDF documents in the prompt, tool-call, thinking and stop-sequence stream parsing, domain filter, a client that leaves, no model |
-| `metalmoe_agent --selftest` | SSE parsing, permission rules, file tools, Bash directory, Glob, Grep, pictures (Read, attached to a prompt, from an MCP server, from a private clipboard), PDF pages, a blocking hook, no server |
+| `metalmoe_agent --selftest` | SSE parsing, permission rules and the commands they must find, file tools, Bash directory, Glob, Grep, pictures (Read, attached to a prompt, from an MCP server, from a private clipboard), PDF pages, a blocking hook, no server |
 | `gpu_bench model [n]` | decode speed and GPU time per token |
 | `split_bench model file` | decode attention split-K settings at long context |
 | `tok_test model [files]` | tokenizer vs llama.cpp (llama.cpp) |

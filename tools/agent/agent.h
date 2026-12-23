@@ -60,6 +60,7 @@ void perm_add_allow(const char *rule);
 void local_settings_add(const char *section, const char *key, const char *value);
 enum { PERM_ALLOW, PERM_ASK, PERM_DENY };
 int perm_check(const char *tool, const jv *input, char *why, size_t nwhy);   // rules and mode, before hooks
+int bash_simple(const char *cmd);            // one command, which writes no file by itself: a rule for its first words covers it
 int path_inside_workdirs(const char *abs);   // inside C.cwd, symlinks resolved
 void path_show(const char *abs);             // from now on the model may Read this file outside C.cwd
 char *sandbox_profile(void);                 // sandbox-exec profile for the Bash tool

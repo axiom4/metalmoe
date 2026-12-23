@@ -1,5 +1,6 @@
 // Utilities, settings, permission rules, hooks, sessions, memory files, custom commands and agents, processes.
 #include "agent.h"
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -337,55 +338,206 @@ void config_load(void) {
 }
 
 // ---------------------------------------------------------------- permissions
-// the shell command split at ; && || | & and newlines outside quotes; "unsafe": $( ` or a redirection to a file
-typedef struct { char *s[64]; int n, unsafe; } parts;
-static void split_cmd(const char *cmd, parts *p) {
-    memset(p, 0, sizeof *p);
-    sb cur = {0}; char q = 0;
-    for (const char *c = cmd; ; c++) {
-        int end = !*c;
-        if (!end && q) { if (*c == q) q = 0; else if (*c == '\\' && q == '"' && c[1]) sb_put(&cur, c++, 1); sb_put(&cur, c, 1); continue; }
-        if (!end && (*c == '\'' || *c == '"')) { q = *c; sb_put(&cur, c, 1); continue; }
-        if (!end && (*c == '`' || (*c == '$' && c[1] == '('))) p->unsafe = 1;
-        if (!end && *c == '>') {
-            // 2>&1, >/dev/null and 2>/dev/null write nothing
-            if (!(c[1] == '&') && strncmp(c + 1, "/dev/null", 9) && strncmp(c + 1, " /dev/null", 10)) p->unsafe = 1;
+// A Bash command taken apart: every simple command in it, also inside $( ) ` ` <( ) ( ) { }, in the script of sh -c and eval, and
+// in a here-document that a shell reads. Not seen: what variables and {a,b} expand to, script files, what other programs run.
+typedef struct { char **p; int n; } strs;
+typedef struct {
+    strs raw, words;   // each command as written; its words, one blank apart, without quotes, redirections and comments (a blank, tab
+                       // or newline inside a word: \1 \2 \3)
+    strs all;          // the words, and the command behind VAR=value, env, nohup, then...; its program without the path; its
+                       // subcommand without the options before it (git -C dir push)
+    int unsafe;        // a substitution, or a redirection to a file
+    const char *bad;   // refused already here
+} parts;
+static void push(strs *l, char *s) { l->p = realloc(l->p, (l->n + 1) * sizeof *l->p); if (!l->p || !s) abort(); l->p[l->n++] = s; }
+static void parts_free(parts *p) {
+    strs *l[] = { &p->raw, &p->words, &p->all };
+    for (int k = 0; k < 3; k++) { for (int i = 0; i < l[k]->n; i++) free(l[k]->p[i]); free(l[k]->p); }
+}
+static const char BLANK[] = " \t\n";
+static void mark(sb *w, const char *s, size_t n) {
+    for (size_t i = 0; i < n; i++) { const char *b = memchr(BLANK, s[i], 3); char c = b ? (char)(1 + (b - BLANK)) : s[i]; sb_put(w, &c, 1); }
+}
+static char *unmark(const char *s, size_t n) {
+    char *r = strndup(s, n); if (!r) abort();
+    for (char *c = r; *c; c++) if (*c >= 1 && *c <= 3) *c = BLANK[*c - 1];
+    return r;
+}
+static int re_match(const char *re, const char *s) {   // re: a literal, compiled once
+    static struct { const char *re; regex_t r; } c[32]; static int n; int i = 0;
+    while (i < n && c[i].re != re) i++;
+    if (i == n) { if (n == 32 || regcomp(&c[n].r, re, REG_EXTENDED | REG_NOSUB)) abort(); c[n++].re = re; }
+    return !regexec(&c[i].r, s, 0, NULL, 0);
+}
+static int is_shell(const char *w) { return re_match("^([^ ]*/)?(ba|z|da|k|fi)?sh( |$)", w); }
+static int is_word(const char *w, size_t n, const char *is) { return strlen(is) == n && !strncmp(w, is, n); }
+static const char *base_name(const char *w, size_t n) { const char *b = w; for (size_t i = 0; i < n; i++) if (w[i] == '/') b = w + i + 1; return b; }
+// the command behind one VAR=value, keyword or wrapper with its options; NULL: none
+static const char *unwrap(const char *w) {
+    static const char *word[] = { "if", "then", "elif", "else", "while", "until", "do", "!", "{", NULL };
+    static const char *wrap[][2] = {   // and the options that take the next word
+        { "env", "uCPS" }, { "nohup", "" }, { "time", "" }, { "command", "vV" }, { "builtin", "" }, { "exec", "a" }, { "nice", "n" },
+        { "xargs", "IJLnPRSsEad" }, { "timeout", "ks" }, { "caffeinate", "tw" }, { "stdbuf", "ioe" }, { NULL, NULL } };
+    size_t n = strcspn(w, " ");
+    if (!w[n]) return NULL;
+    if (*w != '-' && memchr(w, '=', n)) return w + n + 1;
+    for (int i = 0; word[i]; i++) if (is_word(w, n, word[i])) return w + n + 1;
+    const char *b = base_name(w, n); size_t bn = w + n - b;
+    if (is_word(b, bn, "find")) {   // -exec, -execdir, -ok, -okdir
+        const char *e = strstr(w, " -exec"); if (!e) e = strstr(w, " -ok");
+        return e && (e = strchr(e + 1, ' ')) ? e + 1 : NULL;
+    }
+    for (int i = 0; wrap[i][0]; i++) if (is_word(b, bn, wrap[i][0]))
+        for (w += n; *w; w += n) {
+            n = strcspn(++w, " ");
+            if (*w == '-') { if (n == 2 && w[2] && strchr(wrap[i][1], w[1])) n += 1 + strcspn(w + 3, " "); }
+            else if (strspn(w, "0123456789.smhd") < n || *w > '9') return w;   // not a duration or a count
         }
-        int sep = end || *c == ';' || *c == '\n' || *c == '|' || (*c == '&' && c[1] == '&') ||
-                  (*c == '&' && (c == cmd || c[-1] != '>') && c[1] != '>');
-        if (!sep) { sb_put(&cur, c, 1); continue; }
-        if (cur.p) {   // trimmed
-            char *s = cur.p; while (*s == ' ' || *s == '\t') s++;
-            size_t n = strlen(s); while (n && (s[n - 1] == ' ' || s[n - 1] == '\t')) s[--n] = 0;
-            if (*s && p->n < 64) p->s[p->n++] = xstrdup(s);
-            free(cur.p); memset(&cur, 0, sizeof cur);
+    return NULL;
+}
+static char *script_of(const char *w) {   // SCRIPT in sh -c SCRIPT, and eval's words; NULL: none
+    if (!strncmp(w, "eval ", 5)) return unmark(w + 5, strlen(w + 5));
+    int c = 0;
+    for (const char *q = is_shell(w) ? strchr(w, ' ') : NULL; q; q = strchr(q, ' ')) {
+        size_t n = strcspn(++q, " ");
+        if (*q == '-') c |= q[1] != '-' && memchr(q, 'c', n);
+        else if (c) return unmark(q, n);
+    }
+    return NULL;
+}
+static const char *split_cmd(const char *c, char close, int depth, parts *p);
+// what a shell is given to run: only for the refusals, since a rule that allows the shell allows its script
+static void split_script(const char *s, int depth, parts *p) {
+    parts in = {0}; split_cmd(s, 0, depth + 1, &in);
+    for (int i = 0; i < in.all.n; i++) push(&p->all, xstrdup(in.all.p[i]));
+    if (in.bad) p->bad = in.bad;
+    parts_free(&in);
+}
+// the simple command written in [b, e); piped: another one's output is its input
+static void add_part(const char *b, const char *e, const char *w, int piped, int depth, parts *p) {
+    while (strchr(BLANK, *b)) b++;
+    while (strchr(BLANK, e[-1])) e--;
+    push(&p->raw, strndup(b, e - b)); push(&p->words, xstrdup(w));
+    for (; w; w = unwrap(w)) {
+        size_t n = strcspn(w, " "); const char *base = base_name(w, n);
+        char *t = xstrdup(base), *s = script_of(w); n -= base - w;
+        for (size_t i = 0; i < n; i++) t[i] = tolower((unsigned char)t[i]);   // the file system ignores case
+        push(&p->all, xstrdup(w)); push(&p->all, t);
+        const char *q = t + n;
+        for (int i = 0, was = 0; i < 8 && *q; i++, q += strcspn(q, " ")) {   // was: an option came before, this may be its value
+            int opt = *++q == '-';
+            if (!opt && i) push(&p->all, xasprintf("%.*s %s", (int)n, t, q));
+            if (!opt && !was) break;
+            was = opt;
         }
-        if (end) break;
-        if ((*c == '&' || *c == '|') && c[1] == *c) c++;
+        if (s) { split_script(s, depth, p); free(s); }
+        else if (piped && is_shell(w)) p->bad = "piping into a shell";
     }
 }
-static void parts_free(parts *p) { for (int i = 0; i < p->n; i++) free(p->s[i]); }
+// $( ) <( ) >( ) ` `: the commands inside, and the whole as part of a word
+static const char *subst(const char *c, int depth, parts *p, sb *w) {
+    const char *b = c;
+    p->unsafe = 1;
+    if (*c == '`') {
+        sb t = {0}; sb_puts(&t, "");
+        for (c++; *c && *c != '`'; c++) { if (*c == '\\' && c[1] && strchr("`\\$", c[1])) c++; sb_put(&t, c, 1); }
+        split_cmd(t.p, 0, depth + 1, p); free(t.p); c += *c != 0;
+    } else c = split_cmd(c + 2, ')', depth + 1, p);
+    mark(w, b, c - b);
+    return c;
+}
+// a double-quoted string or a here-document's text, up to end: only substitutions run
+static const char *quoted(const char *c, char end, int depth, parts *p, sb *w) {
+    while (*c && *c != end) {
+        if (*c == '`' || (*c == '$' && c[1] == '(')) c = subst(c, depth, p, w);
+        else if (*c == '\\' && c[1] && strchr("$`\"\\\n", c[1])) { if (c[1] != '\n') mark(w, c + 1, 1); c += 2; }
+        else mark(w, c++, 1);
+    }
+    return c;
+}
+static const char *read_word(const char *c, int depth, parts *p, sb *w) {
+    for (;;) {
+        if (*c == '`' || ((*c == '$' || *c == '<' || *c == '>') && c[1] == '(')) c = subst(c, depth, p, w);
+        else if (strchr(" \t\n;|&()<>", *c)) return c;   // or the end
+        else if (*c == '\\') { if (c[1] && c[1] != '\n') mark(w, c + 1, 1); c += 1 + (c[1] != 0); }
+        else if (*c == '"') { c = quoted(c + 1, '"', depth, p, w); c += *c != 0; }
+        else if (*c == '$' && c[1] == '"') c++;
+        else if (*c == '\'' || (*c == '$' && c[1] == '\'')) {
+            int esc = *c == '$'; const char *e = c += 1 + esc;
+            while (*e && *e != '\'') e += esc && *e == '\\' && e[1] ? 2 : 1;
+            mark(w, c, e - c); c = e + (*e != 0);
+        } else sb_put(w, c++, 1);
+    }
+}
+typedef struct { char *end; int tabs, literal; } heredoc;   // its last line; <<-; no substitutions in it
+static const char *read_heredoc(const char *c, const heredoc *h, int script, int depth, parts *p) {
+    for (const char *l = c; *l; ) {
+        const char *t = l + (h->tabs ? strspn(l, "\t") : 0); size_t n = strcspn(t, "\n");
+        const char *next = t + n + (t[n] == '\n');
+        if (is_word(t, n, h->end)) {
+            char *s = strndup(c, l - c); sb none = {0};
+            if (script) split_script(s, depth, p); else if (!h->literal) quoted(s, 0, depth, p, &none);
+            free(s); free(none.p);
+            return next;
+        }
+        l = next;
+    }
+    return c;   // without its last line it was none (1 << 2): commands
+}
+// the commands from c up to the unquoted close (0: the end); returns what follows it
+static const char *split_cmd(const char *c, char close, int depth, parts *p) {
+    const char *b = c; sb w = {0}; heredoc here[8]; int nh = 0, line = p->all.n, piped = 0;
+    if (depth > 50) { p->bad = "too many commands inside each other"; return c + strlen(c); }
+    for (;;) {
+        const char *o = *c == '&' ? c + 1 : c + strspn(c, "0123456789");   // a redirection: 2>x, &>x
+        if (*c == ' ' || *c == '\t') c++;
+        else if (*c == '\\' && c[1] == '\n') c += 2;
+        else if ((*o == '>' || (*o == '<' && *c != '&')) && o[1] != '(') {
+            size_t n = strspn(o, "<>"); int out = memchr(o, '>', n) != NULL, doc = n == 2 && !out, fd = !doc && o[n] == '&';
+            if (n == 3) { sb_puts(&w, " -c"); c = o + n; continue; }   // sh <<< SCRIPT is sh -c SCRIPT
+            c = o + n + (fd || (doc && o[n] == '-') || (out && o[n] == '|')); c += strspn(c, " \t");
+            sb t = {0}; sb_puts(&t, ""); const char *from = c; c = read_word(c, depth, p, &t);
+            if (doc && nh == 8) p->bad = "too many here-documents";
+            else if (doc) here[nh++] = (heredoc){ unmark(t.p, t.n), o[2] == '-', (size_t)(c - from) != t.n };   // quotes make it literal
+            else if (out && strcmp(t.p, "/dev/null") && !(fd && t.n && strspn(t.p, "0123456789-") == t.n)) p->unsafe = 1;
+            free(t.p);
+        }
+        else if (!strchr(";|&\n()#", *c)) { if (w.n) sb_puts(&w, " "); c = read_word(c, depth, p, &w); }
+        else {   // the command ends
+            char x = *c;
+            if (w.n) add_part(b, c, w.p, piped, depth, p);
+            if (w.n || !strchr("\n#", x)) piped = x == '|' && c[1] != '|';
+            w.n = 0;
+            if (!x || x == close) break;
+            if (x == '#') c += strcspn(c, "\n");
+            else if (x == '(') c = split_cmd(c + 1, ')', depth + 1, p);
+            else c += 1 + (c[1] == x && (x == '|' || x == '&'));
+            if (x == '\n') {
+                int script = 0; for (; line < p->all.n; line++) script |= is_shell(p->all.p[line]);
+                for (int i = 0; i < nh; i++) { c = read_heredoc(c, &here[i], script, depth, p); free(here[i].end); }
+                nh = 0; line = p->all.n;
+            }
+            b = c;
+        }
+    }
+    while (nh) free(here[--nh].end);
+    free(w.p);
+    return c + (*c != 0);
+}
 static int bash_spec_match(const char *spec, const char *cmd) {
     size_t n = strlen(spec);
     if (n >= 2 && !strcmp(spec + n - 2, ":*")) return !strncmp(cmd, spec, n - 2) && (!cmd[n - 2] || cmd[n - 2] == ' ');
     if (strchr(spec, '*')) return !fnmatch(spec, cmd, 0);
     return !strcmp(spec, cmd);
 }
-static int read_only_cmd(const char *c) {
-    static const char *ok[] = { "ls", "pwd", "cat", "head", "tail", "wc", "which", "file", "stat", "du", "df", "date",
-        "uname", "whoami", "echo", "true", "rg", "grep", "tree", "sort", "uniq", "cut", "diff", "basename", "dirname",
-        "realpath", "type", NULL };
-    static const char *git_ok[] = { "status", "diff", "log", "show", "rev-parse", "ls-files", "blame", "branch", NULL };
-    char w[64] = {0}; sscanf(c, "%63s", w);
-    if (!strcmp(w, "find")) return !strstr(c, "-exec") && !strstr(c, "-delete") && !strstr(c, "-ok") && !strstr(c, "-fprint");
-    if (!strcmp(w, "git")) {
-        char sub[64] = {0}; sscanf(c, "git %63s", sub);
-        for (int i = 0; git_ok[i]; i++) if (!strcmp(sub, git_ok[i]))
-            return strcmp(sub, "branch") || (!strstr(c, " -d") && !strstr(c, " -D") && !strstr(c, " -m"));
-        return 0;
-    }
-    for (int i = 0; ok[i]; i++) if (!strcmp(w, ok[i])) return 1;
-    return 0;
+// w: a command's words. The second list: what makes these write a file or run a program; a word that a variable or { } gives may
+// be such an option
+static int read_only_cmd(const char *w) {
+    return re_match("^((ls|pwd|cat|head|tail|wc|which|file|stat|du|df|date|uname|whoami|echo|true|rg|grep|tree|sort|uniq|cut|diff|basename|"
+                    "dirname|realpath|type|find|git (status|diff|log|show|rev-parse|ls-files|blame))( |$)|"
+                    "git branch( -([arv]|vv|-all|-list|-remotes|-show-current|-merged|-no-merged))*$)", w) &&
+           !re_match("^(sort (.* )?(-[^- ]*o|--o|--c)|uniq (.* )?[^-]|tree (.* )?-[^- ]*[oR]|rg (.* )?--(pre|hos)|file (.* )?(-[^- ]*C|--c)|"
+                     "find (.* )?-(exec|ok|delete|fprint|fls)|git (.* )?--(ou|ext)|(sort|uniq|tree|rg|file|find|git) (.* )?(\\$|-*\\{))", w);
 }
 static const char *input_path(const char *tool, const jv *in) {
     if (!strcmp(tool, "Read") || !strcmp(tool, "Edit") || !strcmp(tool, "Write")) return jgets(in, "file_path");
@@ -412,7 +564,7 @@ static int rule_match(const char *rule, const char *tool, const jv *in, const ch
     }
     int same = !strcmp(rt, tool) || (!strcmp(rt, "Edit") && is_edit_tool(tool)) || (!strcmp(rt, "Read") && (!strcmp(tool, "Glob") || !strcmp(tool, "Grep")));
     if (!same) return 0;
-    if (!par) return 1;
+    if (!par || !strcmp(par, "(*)")) return 1;
     char spec[1024]; size_t sn = strlen(par + 1);
     if (!sn || par[sn] != ')' || sn > sizeof spec) return 0;
     memcpy(spec, par + 1, sn - 1); spec[sn - 1] = 0;
@@ -426,9 +578,9 @@ static int rule_match(const char *rule, const char *tool, const jv *in, const ch
     }
     const char *p = input_path(tool, in);
     if (!p) return 0;
-    char *ap = abs_path(p), *pat = spec[0] == '/' && spec[1] == '/' ? xstrdup(spec + 1) : abs_path(spec);
-    int ok = !fnmatch(pat, ap, 0) || under(ap, pat);   // "**" and "*" both cross directories here
-    free(ap); free(pat);
+    char *ap = abs_path(p), *rp = resolve(ap), *pat = spec[0] == '/' && spec[1] == '/' ? xstrdup(spec + 1) : abs_path(spec);
+    int ok = !fnmatch(pat, ap, 0) || under(ap, pat) || !fnmatch(pat, rp, 0) || under(rp, pat);   // also through a symlink or in another case; "**" and "*" both cross directories here
+    free(ap); free(rp); free(pat);
     return ok;
 }
 static int list_match(const char *key, const char *tool, const jv *in, const char *part) {
@@ -437,75 +589,56 @@ static int list_match(const char *key, const char *tool, const jv *in, const cha
     return 0;
 }
 // commands refused in every mode, before any rule: what the sandbox (writes only in the working directory) does not
-// stop. The first word of each part, after VAR=value and wrappers, and patterns.
+// stop. The program's name, and patterns on the words.
 static const char *BANNED[] = { "sudo", "su", "doas", "mkfs", "fdisk", "diskutil", "newfs_apfs", "newfs_hfs", "shutdown",
     "reboot", "halt", "csrutil", "nvram", "launchctl", "crontab", "osascript", "security", "kextload", "kextunload",
     "dscl", "passwd", "chsh", "pmset", "spctl", "systemsetup", "killall", "pkill", "tccutil", "defaults", NULL };
 static const char *PATTERNS[][2] = {
-    { "^rm[[:space:]]+(-[^[:space:]]+[[:space:]]+)*(/|~|~/|\\$HOME/?|\\.|\\./|\\.\\.|\\.\\./|\\*|\\./\\*|/\\*)([[:space:]]|$)", "rm of /, ~, ., .. or *" },
-    { "^git[[:space:]](.*[[:space:]])?push([[:space:]].*)?[[:space:]](--force[^[:space:]]*|--mirror|--delete|-[a-zA-Z]*[fd])([[:space:]]|$)", "git push --force/--delete" },
-    { "^git[[:space:]](.*[[:space:]])?reset[[:space:]](.*[[:space:]])?--hard", "git reset --hard" },
-    { "^git[[:space:]](.*[[:space:]])?clean[[:space:]](.*[[:space:]])?-[a-zA-Z]*f", "git clean -f" },
-    { "^kill[[:space:]]+(-[^[:space:]]+[[:space:]]+)*-1([[:space:]]|$)", "kill -1 (every process)" },
-    { "^dd[[:space:]].*of=/dev/", "dd to a device" },
-    { "^(ba|z|da|k|fi)?sh[[:space:]]+<\\(", "running a downloaded script" },
+    { "^rm (.* )?(/|/?\\*|(~|\\$HOME|\\$\\{HOME\\}|\\.\\.?)(/\\*?)?)( |$)", "rm of /, ~, ., .. or *" },
+    { "^git (.* )?push (.* )?(--(force|mi|de|pru)[^ ]*|-[a-zA-Z]*[fd]|[+:][^ ]+)( |$)", "git push --force/--delete" },
+    { "^git (.* )?reset (.* )?--ha", "git reset --hard" },
+    { "^git (.* )?clean (.* )?(--f|-[a-zA-Z]*f)", "git clean -f" },
+    { "^kill (-[^ ]+ )*-1( |$)", "kill -1 (every process)" },
+    { "^dd (.* )?of=/dev/", "dd to a device" },
+    { "^(ba|z|da|k|fi)?sh <\\(", "running a downloaded script" },
     { NULL, NULL } };
-static const char *WHOLE[][2] = {
-    { "\\|[[:space:]]*(env[[:space:]]+)?(/[^[:space:]]*/)?(ba|z|da|k|fi)?sh([[:space:]]|$)", "piping into a shell" },
-    { ":[[:space:]]*\\(\\)[[:space:]]*\\{", "fork bomb" },
-    { ">[[:space:]]*/dev/(r?disk|sd)", "writing to a disk device" },
-    { NULL, NULL } };
-static int re_match(const char *re, const char *s) {
-    regex_t r; int m = 0;
-    if (!regcomp(&r, re, REG_EXTENDED | REG_NOSUB)) { m = !regexec(&r, s, 0, NULL, 0); regfree(&r); }
-    return m;
-}
 static const char *dangerous(const char *cmd, const parts *p) {
-    for (int i = 0; WHOLE[i][0]; i++) if (re_match(WHOLE[i][0], cmd)) return WHOLE[i][1];
-    for (int i = 0; i < p->n; i++) {
-        const char *s = p->s[i];
-        for (;;) {   // VAR=value, wrappers and their simple options
-            while (*s == ' ' || *s == '\t' || *s == '(' || *s == '{' || *s == '!') s++;
-            size_t n = strcspn(s, " \t");
-            int assign = memchr(s, '=', n) != NULL && s[0] != '-';
-            int wrap = (n == 3 && !strncmp(s, "env", 3)) || (n == 5 && !strncmp(s, "nohup", 5)) || (n == 4 && !strncmp(s, "time", 4)) ||
-                       (n == 7 && !strncmp(s, "command", 7)) || (n == 4 && !strncmp(s, "exec", 4)) || (n == 4 && !strncmp(s, "nice", 4)) ||
-                       (n == 5 && !strncmp(s, "xargs", 5)) || (n == 7 && !strncmp(s, "timeout", 7)) || (n && s[0] == '-' && s != p->s[i]) ||
-                       (n && s[0] >= '0' && s[0] <= '9' && s != p->s[i] && strspn(s, "0123456789.smh") == n);
-            if (!n || !(assign || wrap)) break;
-            s += n;
-        }
-        size_t n = strcspn(s, " \t");
-        const char *w = s; for (const char *q = s; q < s + n; q++) if (*q == '/') w = q + 1;   // /usr/bin/sudo
-        if (*w == '\\') w++;
-        size_t wn = s + n - w;
-        for (int k = 0; BANNED[k]; k++) if (strlen(BANNED[k]) == wn && !strncmp(w, BANNED[k], wn)) return BANNED[k];
-        if (wn > 4 && !strncmp(w, "mkfs", 4)) return "mkfs";
-        char *norm = xasprintf("%.*s%s", (int)wn, w, s + n);
-        const char *hit = NULL;
-        for (int k = 0; PATTERNS[k][0] && !hit; k++) if (re_match(PATTERNS[k][0], norm)) hit = PATTERNS[k][1];
-        free(norm);
-        if (hit) return hit;
+    if (p->bad) return p->bad;
+    if (re_match(":[[:space:]]*\\(\\)[[:space:]]*\\{", cmd)) return "fork bomb";
+    if (re_match(">[[:space:]]*/dev/(r?disk|sd)", cmd)) return "writing to a disk device";
+    for (int i = 0; i < p->all.n; i++) {
+        const char *s = p->all.p[i]; size_t n = strcspn(s, " ");
+        for (int k = 0; BANNED[k]; k++) if (is_word(s, n, BANNED[k])) return BANNED[k];
+        if (!strncmp(s, "mkfs.", 5)) return "mkfs";
+        for (int k = 0; PATTERNS[k][0]; k++) if (re_match(PATTERNS[k][0], s)) return PATTERNS[k][1];
     }
     return NULL;
+}
+// "allow" by a rule for this very command, or for all of Bash
+static int allow_exact(const char *cmd) {
+    jv *l = jget(jget(&C.settings, "permissions"), "allow"); char *r = xasprintf("Bash(%s)", cmd); int ok = 0;
+    for (int i = 0; l && l->t == J_ARR && i < l->n; i++) { const char *s = l->a[i].t == J_STR ? l->a[i].s : ""; ok |= !strcmp(s, r) || !strcmp(s, "Bash") || !strcmp(s, "Bash(*)"); }
+    free(r); return ok;
+}
+// one simple command that neither substitutes nor redirects to a file: a rule for its first words covers it
+int bash_simple(const char *cmd) {
+    parts p = {0}; split_cmd(cmd, 0, 0, &p); int ok = p.raw.n == 1 && !p.unsafe; parts_free(&p); return ok;
 }
 
 int perm_check(const char *tool, const jv *in, char *why, size_t nwhy) {
     why[0] = 0;
     if (!strcmp(tool, "Bash")) {
-        const char *cmd = jgets(in, "command");
-        parts p; split_cmd(cmd ? cmd : "", &p);
-        const char *bad = dangerous(cmd ? cmd : "", &p);
+        const char *cmd = jgets(in, "command"); if (!cmd) cmd = "";
+        parts p = {0}; split_cmd(cmd, 0, 0, &p);
+        const char *bad = dangerous(cmd, &p);
         if (bad) { parts_free(&p); snprintf(why, nwhy, "blocked as harmful (%s). Find another way or ask the user to run it", bad); return PERM_DENY; }
-        int deny = 0, ask = 0, allow = p.n > 0, ro = p.n > 0 && !p.unsafe;
-        for (int i = 0; i < p.n; i++) {
-            deny |= list_match("deny", tool, in, p.s[i]);
-            ask |= list_match("ask", tool, in, p.s[i]);
-            allow &= list_match("allow", tool, in, p.s[i]);
-            ro &= read_only_cmd(p.s[i]);
+        int deny = list_match("deny", tool, in, cmd), ask = list_match("ask", tool, in, cmd), allow = p.raw.n > 0, ro = allow && !p.unsafe;
+        for (int i = 0; i < p.raw.n + p.all.n; i++) {
+            const char *s = i < p.raw.n ? p.raw.p[i] : p.all.p[i - p.raw.n];
+            deny |= list_match("deny", tool, in, s); ask |= list_match("ask", tool, in, s);
         }
-        if (cmd) deny |= list_match("deny", tool, in, cmd), ask |= list_match("ask", tool, in, cmd);
-        if (cmd && !allow && list_match("allow", tool, in, cmd) && p.n <= 1) allow = 1;
+        for (int i = 0; i < p.raw.n; i++) allow &= list_match("allow", tool, in, p.raw.p[i]), ro &= read_only_cmd(p.words.p[i]);
+        if (!allow || p.unsafe) allow = allow_exact(cmd);   // a rule for the first words does not know what else runs or is written
         parts_free(&p);
         if (deny) { snprintf(why, nwhy, "denied by a permission rule"); return PERM_DENY; }
         if (ask) return PERM_ASK;
