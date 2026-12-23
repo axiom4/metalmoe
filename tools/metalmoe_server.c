@@ -9,9 +9,10 @@
 // Prompt cache: the engine keeps the last conversation, and a request that extends it evaluates only the new tokens. The
 // prompt is compared as text: the reply keeps the tokens the model wrote, also when rendering it again splits it in others.
 // Checkpoints at message boundaries (the last at the end of the prompt) rewind a history changed after them. The last
-// NSTASH long prefixes are kept with their K/V rows: conversations left for another one (Claude Code's short side requests
-// do not cost the main one its prefill) and the system prompt with the tools, also on disk with -s (a new session, even
-// after a restart, starts after it).
+// NSTASH long prefixes are kept with their K/V rows: conversations left for another one (STASH_MIN tokens or more: Claude
+// Code's short side requests do not cost the main one its prefill) and the system prompt with the tools (SYS_MIN), also on
+// disk with -s (a new session, even after a restart, starts after it; one in another project after the part that names no
+// folder).
 // The model is Qwen4 (metalmoe), Muse Glimmer, Mistral 5 or Inkling 2 (inkling2_loop), told apart by the GGUF's
 // architecture; each has its own template and output format. For speculative decoding Inkling takes its DSpark drafter
 // (Inkling-2-Mini's mtp.safetensors) in place of the MTP GGUF; Glimmer takes no file (n-gram drafts).
@@ -46,17 +47,18 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { NSTASH = 3, STASH_MIN = 4096, PREFILL_CHUNK = 8192, NCK = 6, CK_GAP = 2048, DISK_KEEP = 4, MAX_CALLS = 64 };
+enum { NSTASH = 3, STASH_MIN = 4096, SYS_MIN = 1024, PREFILL_CHUNK = 8192, NCK = 6, CK_GAP = 2048, DISK_KEEP = 6, MAX_CALLS = 64 };
 
 // ---------- prompt: the chat template, as tokens ----------
 // Template text is tokenized with control tokens recognized, message data without (a file that contains <|im_end|>
 // stays text). r.text keeps the whole prompt as text (the self-test compares it with the Jinja rendering).
-// sys_end: tokens before the messages; bnd[nb]: token counts at the end of each message
+// sys_end: tokens before the messages; share: of these, the ones that every project has (0: not known); bnd[nb]: token counts
+// at the end of each message
 // im[nim]: the images (-v), their pixels and the token where their cells start. The cells hold keys < 0 instead of the
 // image_pad id ([IMG] for Mistral 5), one per cell and image content, so that the prompt cache tells images apart;
 // eng_tokens gives the engine's ids.
 typedef struct { uint8_t *rgb; int w, h, nx, ny, at; } rimg;
-typedef struct { const tokenizer *t; sb text, pend; int special; int32_t *tok; int n, cap, sys_end, *bnd, nb; rimg *im; int nim; } rnd;
+typedef struct { const tokenizer *t; sb text, pend; int special; int32_t *tok; int n, cap, sys_end, share, *bnd, nb; rimg *im; int nim; } rnd;
 
 static void flush(rnd *r) {
     if (!r->pend.n) return;
@@ -110,6 +112,19 @@ static void sys_text(const jv *sys, sb *s) {
         if (s->n) sb_puts(s, "\n\n");
         sb_puts(s, x);
     }
+}
+
+// where the first line that names the user's home folder starts, 0 without one
+static size_t home_line(const char *s, const char *home) {
+    const char *h = home && home[0] == '/' && home[1] ? strstr(s, home) : NULL;
+    while (h && h > s && h[-1] != '\n') h--;
+    return h ? h - s : 0;
+}
+// the system text of a template that has the tools before it: Claude Code's differs between projects from its memory folder on
+static void sys_dat(rnd *r, const sb *s) {
+    size_t k = home_line(s->p, getenv("HOME"));   // a line's start: the tokens stay the same
+    dat(r, s->p, k); flush(r); r->share = r->n;
+    dat(r, s->p + k, s->n - k);
 }
 
 // The calls written here, with their input as the model put it: Claude Code sends an Edit back with its members in another
@@ -296,7 +311,7 @@ static void render(rnd *r, const jv *req, const char *effort) {
     ctl(r, "<|im_end|>\n");
     sb s = {0};
     sys_text(sys, &s);
-    if (s.n) { ctl(r, "<|im_start|>system\n"); dat(r, s.p, s.n); ctl(r, "<|im_end|>\n"); }
+    if (s.n) { ctl(r, "<|im_start|>system\n"); sys_dat(r, &s); ctl(r, "<|im_end|>\n"); }
     free(s.p);
     flush(r); r->sys_end = r->n;
 
@@ -427,7 +442,7 @@ static void render_ink(rnd *r, const jv *req, const char *effort) {
     free(js.p);
     sb s = {0};
     sys_text(sys, &s);
-    if (s.n) ink_part(r, "<|message_system|>", NULL, "<|content_text|>", s.p, s.n);
+    if (s.n) { ctl(r, "<|message_system|><|content_text|>"); sys_dat(r, &s); ctl(r, "<|end_message|>"); }
     free(s.p);
     flush(r); r->sys_end = r->n;
 
@@ -1381,17 +1396,21 @@ static void stash_push(void) {
     t_snap += now() - t;
     if (k) stash_front(slot_new(k, hist, nh));
 }
-// the current conversation, as of its last checkpoint, goes to the stash if long enough, in place of its earlier states there (not
-// keep: about to be restored); the checkpoints go
+// the earlier states of the history leave the stash, system prompts or conversations (not keep: about to be restored)
+static void stash_drop(int sys, const snap_t *keep) {
+    for (int i = 0, k = 0; i < NSTASH; i++) {
+        slot s = stash[i];
+        memset(&stash[i], 0, sizeof s);
+        if (s.s && s.s != keep && s.sys == sys && s.n <= nh && prefix(hist, nh, s.t, s.n) == s.n) slot_free(&s);
+        else stash[k++] = s;
+    }
+}
+// the current conversation, as of its last checkpoint, goes to the stash if long enough, in place of its earlier states there;
+// the checkpoints go
 static void stash_current(const snap_t *keep) {
     if (nck && ck[nck - 1].n >= STASH_MIN && !e_restore(ck[nck - 1].s)) {
         nh = ck[nck - 1].n;
-        for (int i = 0, k = 0; i < NSTASH; i++) {
-            slot s = stash[i];
-            memset(&stash[i], 0, sizeof s);
-            if (s.s && s.s != keep && !s.sys && s.n <= nh && prefix(hist, nh, s.t, s.n) == s.n) slot_free(&s);
-            else stash[k++] = s;
-        }
+        stash_drop(0, keep);
         stash_push();
     }
     ck_drop_from(0);
@@ -1515,7 +1534,7 @@ static void as_cached(rnd *r) {
         #define MOVED(p) ((p) <= bj ? to[p] : (p) + d)
         for (int k = 0; k < r->nb; k++) r->bnd[k] = MOVED(r->bnd[k]);
         for (int k = 0; k < r->nim; k++) r->im[k].at = MOVED(r->im[k].at);
-        r->sys_end = MOVED(r->sys_end);
+        r->sys_end = MOVED(r->sys_end); r->share = MOVED(r->share);
         #undef MOVED
     }
     free(at); free(to);
@@ -1666,18 +1685,23 @@ static void messages(int fd, const jv *req) {
         event(&o, "message_start", &d); d.n = 0;
     }
     // prefill up to the last prompt token with checkpoints at message boundaries and there (a retry or a reply given back
-    // changed rewinds to it), then the last; the system prompt and tools go to the stash (and disk) at their end
+    // changed rewinds to it), then the last; the system prompt and tools go to the stash (and disk) at their end, the part
+    // of them that other projects have too only to disk
     float *lg = NULL;
-    int sys = r.sys_end >= STASH_MIN && r.sys_end > reuse && r.sys_end < n - 1 ? r.sys_end : 0, nb = 0;
+    int sys = r.sys_end >= SYS_MIN && r.sys_end > reuse && r.sys_end < n - 1 ? r.sys_end : 0, nb = 0;
+    int share = g_snapdir && r.share >= SYS_MIN && r.share > reuse && r.share < r.sys_end && r.sys_end < n - 1 ? r.share : 0;
+    int whole = g_snapdir && (r.share < SYS_MIN || r.sys_end - r.share >= 512);   // else the shared file is enough (metalmoe_agent's prompt: 60-74 tokens more)
     for (int i = 0; sys && i < NSTASH; i++) if (stash[i].n == sys && prefix(r.tok, sys, stash[i].t, sys) == sys) sys = 0;
     for (int p = reuse; p < n - 1 && !o.err; ) {
         while (nb < r.nb && r.bnd[nb] <= p) nb++;
         int end = nb < r.nb && r.bnd[nb] < n - 1 ? r.bnd[nb] : n - 1;
         if (sys > p && sys < end) end = sys;
+        if (share > p && share < end) end = share;
         int k = end - p < PREFILL_CHUNK ? end - p : PREFILL_CHUNK;
         if (!e_eval(et + p, k)) goto fail;
         hist_push(r.tok + p, k); p += k;
-        if (p == sys) { stash_push(); if (stash[0].n == sys) { stash[0].sys = 1; if (g_snapdir) disk_save(&stash[0]); } }
+        if (p == share) { snap_t *k = e_snap(1); if (k) { slot s = slot_new(k, hist, nh); disk_save(&s); slot_free(&s); } }
+        if (p == sys) { stash_drop(1, NULL); stash_push(); if (stash[0].n == sys) { stash[0].sys = 1; if (whole) disk_save(&stash[0]); } }
         if (p == n - 1 || (p == end && p - (nck ? ck[nck - 1].n : 0) >= CK_GAP)) ck_add();
         alive(&o);
     }
@@ -2155,7 +2179,8 @@ static int selftest(void) {
             free(t.p); jfree(&q);
         }
         free(w.p); jfree(&wrote[0].in); wrote[0].id[0] = 0; nwrote = 0;
-        printf("calls given back: %s\n", ok ? "ok" : "WRONG");
+        ok &= home_line("a\n - in /Users/me/.claude\nb", "/Users/me") == 2 && !home_line("/Users/me", "/Users/me") && !home_line("a\nb", "/Users/me") && !home_line("a\n/b", "/");
+        printf("calls given back, a project's part of the prompt: %s\n", ok ? "ok" : "WRONG");
         bad |= !ok;
     }
     // streaming: the text before <tool_call>, nothing of the tag, then the call

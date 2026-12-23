@@ -127,7 +127,7 @@ Recommended settings, on a 36 GB machine:
 | `-t temp` | 0.6 | sampling temperature when the request gives none (0: greedy); with top-k 20 and top-p 0.95 (Qwen's settings for thinking, the request's `top_k` / `top_p` replace them) and min-p 0.05. Mistral 5: 1, with min-p 0.005 and no top-k or top-p cut, as its model card recommends |
 | `-e effort` | high | `off`, `low`, `high` or `xhigh`: the model reasons first, streamed as thinking blocks, when the request asks for thinking, or says nothing and offers tools with a model name other than a haiku (Claude Code's agent turns, not its titles and summaries); `off` never |
 | `-w url` | none | SearXNG instance for the web search server tool (Claude Code's WebSearch); without it the tool is not offered |
-| `-s dir` | none | keeps the system-prompt prefixes on disk (about 0.54 GB each, the 4 most recently used), so a new session after a restart starts after them |
+| `-s dir` | none | keeps the system-prompt prefixes on disk (0.12-0.54 GB each, the 6 most recently used), so a new session after a restart starts after them, and one in another project after the part that both have |
 | `-k key` | `$METALMOE_KEY` | requests must carry it in `x-api-key` or `Authorization: Bearer` (else 401), on the workers' ports too. Without a key or with one, requests from web pages (an `Origin` header, or a `Host` other than `127.0.0.1` / `localhost` / `[::1]`) get 403. Prefer the environment variable: `ps` shows a key given with `-k` to every user of the machine |
 | `-v mmproj` | none | the model's image encoder, a GGUF file: `image` blocks with a base64 source, in user messages and tool results (Claude Code's Read of a picture), go to the model; without it they become a placeholder |
 | `-n workers` | 1 | up to 8 engine processes on ports `port + 1 ..`, so subagents and side requests run beside the main conversation; each conversation (system prompt and first message) goes back to the worker holding its prompt cache. Weights are shared (one mmap); each worker adds its own K/V, scratch and cache (lower `-c`). A worker that has exited is started again by the next request sent to it |
@@ -169,6 +169,11 @@ Recommended settings, on a 36 GB machine:
   tokens) keep the system prompt with the tools (a new session starts after its 16k tokens) and conversations left for
   another one (side requests), the last state of each; with `-s` the system-prompt ones also go to disk and load in about
   a second instead of a 20-45 s prefill.
+- **Other projects**: with `-s` the state just before the first line of the system prompt that names a folder of the user
+  is saved too. Claude Code's prompt is the same in every project up to there: 8,768 of 9,593 tokens on Qwen4, 10,075 of
+  10,936 on Inkling 2 (Claude Code 2.1.354). With `metalmoe_agent`, whose prompt is shorter, a first question in a second
+  project starts after 1,882 of 2,301 tokens on Qwen4 and 2,320 of 2,746 on Inkling 2. Muse Glimmer's and Mistral 5's
+  templates put the tools after that text, so only some 800 tokens are common and nothing is shared.
 - **Web search**: Claude Code's WebSearch sends a side request with the `web_search_20250305` server tool. The model
   sees it as a `web_search(query)` function; each call runs on SearXNG (`/search?format=json`, top 8 results after
   `allowed_domains` / `blocked_domains`), the results go back to the model as a tool turn and to the client as
