@@ -234,15 +234,17 @@ int proc_run(char *const argv[], const char *cwd, const char *stdin_data, int ti
 // ---------------------------------------------------------------- sandbox
 // The Bash tool runs under sandbox-exec: writes only in the working directory and $TMPDIR (and /dev/null, the
 // terminal), no reads of keys and credentials; everything else (reading the system, the network) as usual. Not in a .metalmoe
-// folder, in any case of its letters: hooks and MCP servers written there would run outside the sandbox at the next start.
+// folder, in any case of its letters: hooks and MCP servers written there would run outside the sandbox at the next start. Nor in the
+// project's .git/hooks, which run when the user calls git.
+// shortcut: .git/config can name programs too, but git itself writes it (push -u, checkout -b); close it if a model ever does that
 static void sbpl_str(sb *o, const char *s) {
     sb_puts(o, "\"");
     for (; *s; s++) { if (*s == '"' || *s == '\\') sb_puts(o, "\\"); sb_put(o, s, 1); }
     sb_puts(o, "\"");
 }
-char *sandbox_profile(void) {
+char *sandbox_profile(void) {   // valid until the next call
     static char *prof;
-    if (prof) return prof;
+    free(prof);
     sb o = {0}; char tmp[4096];
     const char *t = getenv("TMPDIR");
     sb_puts(&o, "(version 1)(allow default)(deny file-write*)(allow file-write* (subpath ");
@@ -250,6 +252,11 @@ char *sandbox_profile(void) {
     if (t && realpath(t, tmp)) { sb_puts(&o, " (subpath "); sbpl_str(&o, tmp); sb_puts(&o, ")"); }
     sb_puts(&o, " (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/dtracehelper\") (regex #\"^/dev/(tty|fd/|ttys)\"))"
                 "(deny file-write* (regex #\"/\\.[mM][eE][tT][aA][lL][mM][oO][eE](/|$)\"))");
+    char *git = xasprintf("%s/.git", C.cwd), *hooks = xasprintf("%s/hooks", git);
+    if (!access(git, F_OK)) {   // not before: git init fills hooks/ with samples. .git itself too, or it could be moved away and back
+        sb_puts(&o, "(deny file-write* (literal "); sbpl_str(&o, git); sb_puts(&o, ") (subpath "); sbpl_str(&o, hooks); sb_puts(&o, "))");
+    }
+    free(git); free(hooks);
     static const char *secret[] = { ".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure", ".netrc", ".git-credentials", ".npmrc",
         ".pypirc", ".config/gh", ".config/gcloud", ".config/metalmoe", ".metalmoe", "Library/Keychains", "Library/Cookies", NULL };
     sb_puts(&o, "(deny file-read*");
@@ -660,9 +667,11 @@ int perm_check(const char *tool, const jv *in, char *why, size_t nwhy) {
     if (p) {   // files: only inside the working directory, in every mode
         char *a = abs_path(p); int inside = path_inside_workdirs(a) || (!strcmp(tool, "Read") && path_shown(a));
         if (!inside) snprintf(why, nwhy, "%s is outside the working directory %s: the agent works only inside it", a, C.cwd);
-        else if (is_edit_tool(tool)) {   // see sandbox_profile; its commands, agents and AGENTS.md are only text
+        else if (is_edit_tool(tool)) {   // see sandbox_profile; the commands, agents and AGENTS.md in .metalmoe are only text
             char *r = resolve(a); size_t n = strlen(r);
-            if (strcasestr(r, "/.metalmoe/") && strcasecmp(r + n - 3, ".md")) { inside = 0; snprintf(why, nwhy, "%s belongs to this agent's own settings, which only the user changes", a); }
+            if ((strcasestr(r, "/.metalmoe/") && strcasecmp(r + n - 3, ".md")) || strcasestr(r, "/.git/hooks/")) {
+                inside = 0; snprintf(why, nwhy, "%s can run programs outside the sandbox: only the user changes it", a);
+            }
             free(r);
         }
         free(a);

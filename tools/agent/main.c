@@ -869,6 +869,13 @@ static int selftest(void) {
     CHECK(perm_key("Write", "file_path", ".metalmoe/settings.json") == PERM_DENY && perm_key("Write", "file_path", ".METALMOE/hooks/a.sh") == PERM_DENY &&
           perm_key("Edit", "file_path", "m/settings.json") == PERM_DENY && perm_key("Write", "file_path", ".metalmoe/commands/a.md") == PERM_ALLOW, "Write and the settings");
     free(own); free(own2); free(set);
+    // git's hooks: a repository can be made here, then its hooks are the user's; one inside it can be made too
+    jset(&b, "command", jstrv("git init -q . && ls .git/hooks | wc -l")); r = tool_run(&cv, "Bash", &b, 0); CHECK(!r.is_error, "git init"); free(r.text);
+    jset(&b, "command", jstrv("echo x > .git/hooks/pre-commit; echo x > .GIT/hooks/pre-push; mv .git/hooks k; mv .git k; git init -q n && git config a.b c && git add f.txt && echo done"));
+    r = tool_run(&cv, "Bash", &b, 0); CHECK(!r.is_error && strstr(r.text, "done"), "git still works"); free(r.text);
+    char *gw[] = { ".git/hooks/pre-commit", ".git/hooks/pre-push", "k" };
+    for (int i = 0; i < 3; i++) { char *q = xasprintf("%s/%s", real, gw[i]); CHECK(access(q, F_OK), gw[i]); free(q); }
+    CHECK(perm_key("Write", "file_path", ".git/hooks/pre-commit") == PERM_DENY && perm_key("Write", "file_path", "n/.Git/hooks/pre-commit") == PERM_DENY, "Write and git's hooks");
     // a symlink that leads out
     char *ln = xasprintf("%s/escape", real); if (symlink(getenv("HOME"), ln)) {}
     jv sw = jobj(); jset(&sw, "file_path", jstrv("escape/.mmagent-selftest")); jset(&sw, "content", jstrv("x"));

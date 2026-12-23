@@ -293,8 +293,11 @@ metalmoe_agent -c                             # continue the last session here; 
   cannot read keys and credentials (`~/.ssh`, `~/.aws`, `~/.gnupg`, keychains, `~/.config/gh`…), and the directory a
   command `cd`s to outside is reset. The sandbox failing to start stops the command. A `.metalmoe` folder can be written
   only by the user (Write and Edit: only its `.md` files), because the hooks and MCP servers set there run outside the
-  sandbox at the next start: a git checkout that changes one must be run by hand. Not protected: `.git/hooks`, and the
-  scripts in the project that your own hooks and MCP servers run.
+  sandbox at the next start: a git checkout that changes one must be run by hand. Nor can the project's `.git/hooks`,
+  which run when you use git: what installs one (`pre-commit install`, lefthook) must be run by hand too. Not
+  protected: `.git/config` (git itself writes it, and it can name programs to run), the hooks of other repositories
+  inside the project, and the scripts in the project that your own hooks (git's too: husky keeps them in `.husky/`) and
+  MCP servers run.
 - **Harmful commands** are refused before any rule: sudo, su, doas; rm of `/`, `~`, `.`, `..` or `*`; piping into a
   shell (`curl … | sh`, `bash <(…)`); git push --force/--delete, reset --hard, clean -f; kill -1, killall, pkill;
   launchctl, crontab, osascript, security, defaults, diskutil, mkfs, dd to a device, shutdown and the like; a fork
