@@ -233,10 +233,10 @@ metalmoe_agent -c                             # continue the last session here; 
 
 - **Model**: `-m`, else `$METALMOE_AGENT_MODEL`, else qwen (with the MTP file, the image encoder's and
   `METALMOE_EXPERT_CACHE_GB=auto`); the context is `CLAUDE_CODE_MAX_CONTEXT_TOKENS` (131072), the output limit
-  `CLAUDE_CODE_MAX_OUTPUT_TOKENS` (32000; compaction starts at window − limit − 13k, about 86k), snapshots in
-  `~/.cache/metalmoe` (`-inkling`, `-glimmer`, `-mistral` for those models), web search with `METALMOE_SEARXNG=url`. It
-  refuses to start while a `metalmoe_server` runs (two models do not fit in 36 GB). The engine's log lines go to
-  `~/.metalmoe/logs/engine.log`. `--url http://127.0.0.1:8090` uses a running server instead.
+  `CLAUDE_CODE_MAX_OUTPUT_TOKENS` (32000; compaction starts at window − limit − 13k, about 86k, or at half of a small
+  window), snapshots in `~/.cache/metalmoe` (`-inkling`, `-glimmer`, `-mistral` for those models), web search with
+  `METALMOE_SEARXNG=url`. It refuses to start while a `metalmoe_server` runs (two models do not fit in 36 GB). The
+  engine's log lines go to `~/.metalmoe/logs/engine.log`. `--url http://127.0.0.1:8090` uses a running server instead.
 - **Screen**: the alternate screen with a scrollable transcript (PgUp/PgDn, mouse wheel), streamed markdown (headings,
   nested and task lists, quotes, links, tables drawn with borders, fenced code highlighted for C-like languages, Python,
   shell, JSON and diffs), Edit and Write shown as diffs with line numbers on green and red, long tool results folded

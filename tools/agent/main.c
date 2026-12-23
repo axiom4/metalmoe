@@ -244,10 +244,12 @@ static void todo_nag(jv *results) {
     jappend(results, text_block(o.p)); free(o.p);
 }
 
+// the conversation is compacted above this many tokens: never under half the window, also when it is smaller than the reserve
+static int compact_at(void) { int left = C.ctx - C.max_out - 13000; return left > C.ctx / 2 ? left : C.ctx / 2; }
 int conv_run(conv *cv) {
     int stop_hook_active = 0, cut = 0, shrunk = 0;
     for (;;) {
-        if (!cv->depth && cv->ctx_used > C.ctx - C.max_out - 13000) {
+        if (!cv->depth && cv->ctx_used > compact_at()) {
             tui_notice("The context is nearly full: compacting.");
             if (compact(cv, NULL, 1)) return -1;
         }
@@ -505,7 +507,7 @@ static int slash(const char *line) {   // 1: handled; 0: not a command; -1: exit
     } else if (!strcmp(name, "context")) {
         sb_printf(&o, "Context: %d of %d tokens (%d%%) after the last reply · system prompt %zu characters · %d messages · %d tools\n"
                       "Compacts automatically above %d tokens.", MAIN.ctx_used, C.ctx, C.ctx ? 100 * MAIN.ctx_used / C.ctx : 0,
-                  strlen(MAIN.system), MAIN.msgs.n, MAIN.tools.n, C.ctx - C.max_out - 13000);
+                  strlen(MAIN.system), MAIN.msgs.n, MAIN.tools.n, compact_at());
     } else if (!strcmp(name, "todos")) {
         for (int i = 0; i < g_todos.n; i++) sb_printf(&o, "[%s] %s\n", jgets(&g_todos.a[i], "status") ? jgets(&g_todos.a[i], "status") : "?", jgets(&g_todos.a[i], "content") ? jgets(&g_todos.a[i], "content") : "");
         if (!o.n) sb_puts(&o, "No todos.");
