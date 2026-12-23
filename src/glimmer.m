@@ -4,15 +4,13 @@
 // shortcut: sliding-window layers keep a full-length K/V cache (1 KB per position and layer at 2 kv heads);
 // a ring of n_swa + GL_T cells would save memory at long context.
 #include "glimmer.h"
-#include "metal_gpu.h"
-#include "quant.h"
+#include "metal_pass.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define GL_T 512
 #define GL_MAXL 128
-#define NONE (~0u)
 
 typedef struct { uint32_t attn_norm, post_attn, ffn_norm, post_ffn, qn, kn; } gl_so;
 typedef struct { W wq, wk, wv, wg, wo, gate, up, down; int swa; } gl_layer;
@@ -64,74 +62,8 @@ static const float *getf(glim *m, int il, const char *suf, int64_t n) {
     return w.d;
 }
 
-// ---------------------------------------------------------------- encoding helpers (as in inkling2_metal.m)
-typedef struct { glim *m; gpu *g; id<MTLCommandBuffer> cb; id<MTLComputeCommandEncoder> e; int T, pos0, par, first; uint32_t packed; } pass;
-static void bind(pass *b, int i, id<MTLBuffer> buf) { [b->e setBuffer:buf offset:0 atIndex:i]; }
-#define ARGS(b, i, p) [(b)->e setBytes:&(p) length:sizeof(p) atIndex:(i)]
-static void run3(pass *b, kpipe p, NSUInteger gx, NSUInteger gy, NSUInteger gz, NSUInteger threads) {
-    if (!b->par || b->first) [b->e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    b->first = 0;
-    [b->e setComputePipelineState:p];
-    [b->e dispatchThreadgroups:MTLSizeMake(gx, gy, gz) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
-}
-static void run(pass *b, kpipe p, NSUInteger groups, NSUInteger threads) { run3(b, p, groups, 1, 1, threads); }
-static void grid(pass *b, kpipe p, NSUInteger n) { run(b, p, (n + 255) / 256, 256); }
-// matmuls between par_begin and par_end are independent and read the same x: it is packed into xh once
-static void par_begin(pass *b) { b->par = 1; b->first = 1; b->packed = NONE; }
-static void par_end(pass *b) { b->par = 0; }
-
-static double prof_t[8]; static const char *prof_n[8]; static int prof_on = -1;
-static void stage(pass *b, int id, const char *name) {
-    if (prof_on < 0) prof_on = getenv("METALMOE_PROF") != NULL;
-    if (!prof_on) return;
-    [b->e endEncoding]; [b->cb commit]; [b->cb waitUntilCompleted];
-    prof_n[id] = name; prof_t[id] += b->cb.GPUEndTime - b->cb.GPUStartTime;
-    b->cb = [b->g->cq commandBuffer]; b->e = [b->cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-}
-void glim_prof_dump(void) {
-    for (int i = 0; i < 8; i++) if (prof_n[i]) fprintf(stderr, "  %-10s %8.1f ms\n", prof_n[i], prof_t[i] * 1e3);
-    memset(prof_t, 0, sizeof prof_t);
-}
-
-// Y[T][ne1] = X[T][ne0] W^T
-static void matmul(pass *b, const W *w, uint32_t x, uint32_t y) {
-    gpu *g = b->g; int T = b->T;
-    wchunk *c = chunk_of(g, w);
-    int wt = wtype(w->type);
-    uint32_t n_in = (uint32_t)w->ne0, no = (uint32_t)w->ne1;
-    uint64_t off = (uint64_t)((const uint8_t *)w->d - c->base);
-    bool q4 = w->type == 12, tensor = T > (q4 ? 1 : MV_MAX_T) && g->tensor_mm;   // mq32 beats the matvec from 2-3 tokens
-    if (tensor && !(b->par && b->packed == x)) {
-        PK p = { .n_in = n_in, .rows = (uint32_t)T, .x_off = x, .x_stride = n_in, .prow_off = g->i_prow, .x_div = 1 };
-        bind(b, 0, g->act); bind(b, 1, g->I); ARGS(b, 2, p); bind(b, 3, g->xh);
-        grid(b, g->pack_half, (NSUInteger)T * n_in / 4);
-        b->packed = x; b->first = 1;   // the matmuls wait for it
-    }
-    bind(b, 0, c->buf); bind(b, 1, g->act); bind(b, 2, g->I);
-    if (T <= MV_MAX_T && !tensor) {
-        MV p = { .n_in = n_in, .n_out = no, .w_off = off, .x_off = x, .x_stride = n_in, .y_off = y, .y_stride = no,
-                 .lanes = mv_lanes(n_in), .n_tok = T, .x_div = 1 };
-        ARGS(b, 3, p);
-        if (T == 1 && q4) run3(b, g->mv1_q4_K, (no + 31) / 32, 1, 1, 256);
-        else run3(b, T <= 4 ? g->mv[wt] : g->mv8[wt], (no + 256 / p.lanes - 1) / (256 / p.lanes), 1, 1, 256);
-        return;
-    }
-    MM p = { .n_in = n_in, .n_out = no, .w_off = off, .row_bytes = row_bytes(w->type, n_in), .x_off = x, .x_stride = n_in,
-             .y_off = y, .y_stride = no, .T = T, .x_div = 1 };
-    ARGS(b, 3, p);
-    if (tensor) {
-        int nc = T <= 32 && q4 ? 32 : T <= 64 ? 64 : 128;
-        kpipe k = q4 ? (nc == 32 ? g->mq32_q4_K : nc == 64 ? g->mq64_q4_K : g->mq128_q4_K) : nc == 64 ? g->mh64[wt] : g->mh128[wt];
-        bind(b, 4, g->xh); run3(b, k, (no + 63) / 64, (T + nc - 1) / nc, 1, 128);
-    }
-    else run3(b, g->mm[wt], (no + 63) / 64, (T + 31) / 32, 1, 128);
-}
-// y = rms(x) * w (w NONE: no weight), T rows of E
-static void rmsn(pass *b, uint32_t x, uint32_t y, uint32_t w, float eps, int T) {
-    IRMS p = { .n = b->m->E, .x_off = x, .xs = b->m->E, .y_off = y, .ys = b->m->E, .g_off = w, .eps = eps };
-    bind(b, 0, b->g->act); bind(b, 1, b->g->S); ARGS(b, 2, p);
-    run(b, b->g->ink_rms, T, 256);
-}
+// ---------------------------------------------------------------- encoding (helpers: metal_pass.h)
+void glim_prof_dump(void) { prof_dump(); }
 // cur += rms(o) * w (the post norm, eps 1e-8 in llama.cpp, and the residual add), then x = rms(cur) * next
 static void post_add(pass *b, uint32_t w, uint32_t next) {
     glim *m = b->m;
@@ -145,7 +77,7 @@ static void post_add(pass *b, uint32_t w, uint32_t next) {
 static void layer_enc(pass *b, int il) {
     glim *m = b->m; gpu *g = b->g; const gl_layer *l = &m->L[il]; const gl_so *so = &m->so[il]; int T = b->T;
     par_begin(b);
-    matmul(b, &l->wq, m->x, m->qf); matmul(b, &l->wk, m->x, m->k); matmul(b, &l->wv, m->x, m->v); matmul(b, &l->wg, m->x, m->gt);
+    matmul(b, &l->wq, m->x, m->qf, 0, 0); matmul(b, &l->wk, m->x, m->k, 0, 0); matmul(b, &l->wv, m->x, m->v, 0, 0); matmul(b, &l->wg, m->x, m->gt, 0, 0);
     par_end(b);
     stage(b, 0, "qkv_gate");
     // rope only on the sliding-window layers (llama.cpp: rope_pattern = is_swa)
@@ -173,7 +105,7 @@ static void layer_enc(pass *b, int il) {
     if (p.n_split > 1) run(b, g->attn_merge, T * m->H, m->D);
 attended:
     stage(b, 1, "attn");
-    matmul(b, &l->wo, m->att, m->o);
+    matmul(b, &l->wo, m->att, m->o, 0, 0);
     post_add(b, so->post_attn, so->ffn_norm);
     stage(b, 2, "attn_out");
     wchunk *cg = chunk_of(g, &l->gate);
@@ -187,12 +119,12 @@ attended:
         if (T == 1 && l->gate.type == 12) run(b, g->mvg1_q4_K, (no + 31) / 32, 256);
         else run(b, g->mvg[wtype(l->gate.type)], (no + 256 / q.lanes - 1) / (256 / q.lanes), 256);
     } else {
-        par_begin(b); matmul(b, &l->gate, m->x, m->fa); matmul(b, &l->up, m->x, m->fb); par_end(b);
+        par_begin(b); matmul(b, &l->gate, m->x, m->fa, 0, 0); matmul(b, &l->up, m->x, m->fb, 0, 0); par_end(b);
         MOE q = { .a_off = m->fa, .b_off = m->fb, .n_ab = (uint32_t)(T * m->FF) };
         bind(b, 0, g->act); ARGS(b, 1, q);
         grid(b, g->swiglu, (NSUInteger)T * m->FF);
     }
-    matmul(b, &l->down, m->fa, m->o);
+    matmul(b, &l->down, m->fa, m->o, 0, 0);
     post_add(b, so->post_ffn, il + 1 < m->n_layer ? m->so[il + 1].attn_norm : m->s_out);
     stage(b, 3, "ffn");
 }
@@ -202,16 +134,15 @@ static int eval_once(glim *m, const int32_t *tok, int T, int rows) {
     size_t erb = row_bytes(m->tok_embd.type, m->E);
     for (int t = 0; t < T; t++) dequant_row(m->tok_embd.type, (const uint8_t *)m->tok_embd.d + (size_t)tok[t] * erb, Ah + m->cur + (size_t)t * m->E, m->E);
     int cells = vit_take(m->vit, tok, T, Ah + m->cur, m->E);
-    pass b = { .m = m, .g = g, .T = T, .pos0 = m->n_past };
-    b.cb = [g->cq commandBuffer]; b.e = [b.cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-    rmsn(&b, m->cur, m->cur, NONE, m->eps, T);   // the embedding's own RMS norm, no weight
-    rmsn(&b, m->cur, m->x, m->so[0].attn_norm, m->eps, T);
+    pass b = { .m = m, .g = g, .T = T, .pos0 = m->n_past, .tile = 1 };   // tile: faster than the matvecs from 2-3 tokens on
+    b.cb = [g->cq commandBuffer]; open_enc(&b);
+    rmsn(&b, m->E, m->cur, m->cur, m->E, NONE, m->eps);   // the embedding's own RMS norm, no weight
+    rmsn(&b, m->E, m->cur, m->x, m->E, m->so[0].attn_norm, m->eps);
     for (int il = 0; il < m->n_layer; il++) layer_enc(&b, il);
     b.T = rows;
-    matmul(&b, &m->output, m->x + (uint32_t)(T - rows) * m->E, m->lg);
+    matmul(&b, &m->output, m->x + (uint32_t)(T - rows) * m->E, m->lg, 0, 0);
     stage(&b, 4, "head");
-    [b.e endEncoding]; [b.cb commit]; [b.cb waitUntilCompleted];
-    if (b.cb.status == MTLCommandBufferStatusError) { fprintf(stderr, "muse-glimmer GPU: %s\n", b.cb.error.localizedDescription.UTF8String); vit_untake(m->vit, cells); return -1; }
+    if (cb_run(&b, "muse-glimmer")) { vit_untake(m->vit, cells); return -1; }
     prof_n[7] = "gpu"; prof_t[7] += b.cb.GPUEndTime - b.cb.GPUStartTime;   // under METALMOE_PROF: the last stage only
     m->n_past += T;
     return 0;
@@ -270,7 +201,6 @@ int glim_spec_next(glim *m, const int32_t *h, int n, float temp, float min_p, in
 }
 
 // ---------------------------------------------------------------- setup
-static uint32_t region(size_t *top, size_t n) { uint32_t o = (uint32_t)*top; *top += (n + 63) & ~(size_t)63; return o; }
 
 glim *glim_load(const char *path, const char *mmproj, int n_ctx) {
     glim *m = calloc(1, sizeof *m);

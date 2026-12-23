@@ -2,17 +2,15 @@
 // the matmuls (matmul.metal) and expert lists (moe.metal) are shared with Qwen4. Same order of operations as ink2_step
 // in inkling2.c, over blocks of up to INK_T tokens, one command buffer per block.
 // K/V cache in half: SWA slots keep a ring of n_swa + INK_T cells, full-attention slots one cell per position.
-#include "metal_gpu.h"
+#include "metal_pass.h"
 #include "vit.h"
 #include "inkling2_internal.h"
-#include "quant.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
 #define INK_T 512
-#define NONE (~0u)
 #define DS_SPLITS 256  // drafter attention: splits over the keys at most
 
 typedef struct {   // a layer's small f32 weights: offsets in S
@@ -40,76 +38,20 @@ struct ink2_gpu {
     } ds;
 };
 
-// A: the activations the matmuls read and write (g->act, or the drafter's)
-typedef struct { ink2 *m; struct ink2_gpu *ig; gpu *g; id<MTLCommandBuffer> cb; id<MTLComputeCommandEncoder> e; id<MTLBuffer> A; int T, pos0, par, first, verify; } pass;
-
-static void bind(pass *b, int i, id<MTLBuffer> buf) { [b->e setBuffer:buf offset:0 atIndex:i]; }
-#define ARGS(b, i, p) [(b)->e setBytes:&(p) length:sizeof(p) atIndex:(i)]
-static void run3(pass *b, kpipe p, NSUInteger gx, NSUInteger gy, NSUInteger gz, NSUInteger threads) {
-    if (!b->par || b->first) [b->e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    b->first = 0;
-    [b->e setComputePipelineState:p];
-    [b->e dispatchThreadgroups:MTLSizeMake(gx, gy, gz) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
-}
-static void run(pass *b, kpipe p, NSUInteger groups, NSUInteger threads) { run3(b, p, groups, 1, 1, threads); }
-static void grid(pass *b, kpipe p, NSUInteger n) { run(b, p, (n + 255) / 256, 256); }
-// The dispatches between par_begin and par_end are independent: one barrier, before the first. Decode only: prefill
-// matmuls pack their input into the one xh buffer.
-static void par_begin(pass *b) { b->par = b->T <= MV_MAX_T; b->first = 1; }
-static void par_end(pass *b) { b->par = 0; }
-
-// METALMOE_PROF=1: split the command buffer at each stage boundary and sum GPU time per label (ink2_prof_dump)
-static double prof_t[16]; static const char *prof_n[16]; static int prof_on = -1;
-static void stage(pass *b, int id, const char *name) {
-    if (prof_on < 0) prof_on = getenv("METALMOE_PROF") != NULL;
-    if (!prof_on) return;
-    [b->e endEncoding]; [b->cb commit]; [b->cb waitUntilCompleted];
-    prof_n[id] = name; prof_t[id] += b->cb.GPUEndTime - b->cb.GPUStartTime;
-    b->cb = [b->g->cq commandBuffer]; b->e = [b->cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-}
-void ink2_prof_dump(void) {
-    for (int i = 0; i < 16; i++) if (prof_n[i]) fprintf(stderr, "  %-10s %8.1f ms\n", prof_n[i], prof_t[i] * 1e3);
-    memset(prof_t, 0, sizeof prof_t);
-}
-// ---------------------------------------------------------------- matmuls (as in metalmoe_metal.m)
-static void pack(pass *b, uint32_t n_in, uint32_t rows, uint32_t x, uint32_t xs, int list, uint32_t x_div) {
-    gpu *g = b->g;
-    PK p = { .n_in = n_in, .rows = rows, .x_off = x, .x_stride = xs, .use_list = list, .prow_off = g->i_prow, .x_div = x_div };
-    bind(b, 0, g->act); bind(b, 1, g->I); ARGS(b, 2, p); bind(b, 3, g->xh);
-    grid(b, g->pack_half, (NSUInteger)rows * n_in / 4);
-}
-// Y[T][ne1] = X[T][ne0] W^T, rows of X xs floats apart (0: ne0). f32: no half activations (router picks)
-static void matmul(pass *b, const W *w, uint32_t x, uint32_t y, int T, uint32_t xs, int f32) {
-    gpu *g = b->g;
-    wchunk *c = chunk_of(g, w);
-    int wt = wtype(w->type);
-    uint32_t n_in = (uint32_t)w->ne0, no = (uint32_t)w->ne1;
-    uint64_t off = (uint64_t)((const uint8_t *)w->d - c->base);
-    if (!xs) xs = n_in;
-    bool tensor = T > MV_MAX_T && g->tensor_mm && !f32 && b->A == g->act;   // pack reads g->act
-    if (tensor) pack(b, n_in, T, x, xs, 0, 1);
-    bind(b, 0, c->buf); bind(b, 1, b->A); bind(b, 2, g->I);
-    if (T <= MV_MAX_T) {
-        MV p = { .n_in = n_in, .n_out = no, .w_off = off, .x_off = x, .x_stride = xs, .y_off = y, .y_stride = no,
-                 .lanes = mv_lanes(n_in), .n_tok = T, .x_div = 1 };
-        ARGS(b, 3, p);
-        run3(b, T <= 4 ? g->mv[wt] : g->mv8[wt], (no + 256 / p.lanes - 1) / (256 / p.lanes), 1, 1, 256);
-        return;
-    }
-    MM p = { .n_in = n_in, .n_out = no, .w_off = off, .row_bytes = row_bytes(w->type, n_in), .x_off = x, .x_stride = xs,
-             .y_off = y, .y_stride = no, .T = T, .x_div = 1 };
-    ARGS(b, 3, p);
-    if (tensor) { bind(b, 4, g->xh); run3(b, g->mh128[wt], (no + 63) / 64, (T + 127) / 128, 1, 128); }
-    else run3(b, g->mm[wt], (no + 63) / 64, (T + 31) / 32, 1, 128);
-}
+// ---------------------------------------------------------------- encoding (helpers: metal_pass.h)
+void ink2_prof_dump(void) { prof_dump(); }
 // expert matmul over the T*K routed entries: entry v = token * K + k reads x row v / x_div, writes y row v
 static void matmul_exp(pass *b, const W *w, uint32_t x, uint32_t y, uint32_t xs, uint32_t x_div) {
-    gpu *g = b->g; int T = b->T, K = b->m->n_used;
+    ink2 *m = b->m; gpu *g = b->g; int T = b->T, K = m->n_used;
     wchunk *c = chunk_of(g, w);
     int wt = wtype(w->type);
     uint32_t n_in = (uint32_t)w->ne0, no = (uint32_t)w->ne1;
     uint64_t rb = row_bytes(w->type, n_in), es = rb * no, off = (uint64_t)((const uint8_t *)w->d - c->base);
-    if (T > MV_MAX_T && g->tensor_mm) pack(b, n_in, (uint32_t)T * K, x, xs, 1, x_div);
+    if (T > MV_MAX_T && g->tensor_mm) {
+        PK p = { .n_in = n_in, .rows = (uint32_t)T * K, .x_off = x, .x_stride = xs, .use_list = 1, .prow_off = g->i_prow, .x_div = x_div };
+        bind(b, 0, g->act); bind(b, 1, g->I); ARGS(b, 2, p); bind(b, 3, g->xh);
+        grid(b, g->pack_half, (NSUInteger)p.rows * n_in / 4);
+    }
     bind(b, 0, c->buf); bind(b, 1, g->act); bind(b, 2, g->I);
     if (T <= MV_MAX_T) {
         MV p = { .n_in = n_in, .n_out = no, .w_off = off, .e_stride = es, .x_off = x, .x_stride = xs, .y_off = y,
@@ -122,47 +64,42 @@ static void matmul_exp(pass *b, const W *w, uint32_t x, uint32_t y, uint32_t xs,
              .y_off = y, .y_stride = no, .T = T, .use_list = 1, .list_off = g->i_list, .cnt_off = g->i_cnt,
              .list_stride = INK_T, .x_div = x_div, .offs_off = g->i_offs };
     ARGS(b, 3, p);
-    if (g->tensor_mm) { bind(b, 4, g->xh); run3(b, g->mh64[wt], (no + 63) / 64, (T + 63) / 64, b->m->n_expert, 128); }
-    else run3(b, g->mm[wt], (no + 63) / 64, (T + 31) / 32, b->m->n_expert, 128);
+    if (g->tensor_mm) { bind(b, 4, g->xh); run3(b, g->mh64[wt], (no + 63) / 64, (T + 63) / 64, m->n_expert, 128); }
+    else run3(b, g->mm[wt], (no + 63) / 64, (T + 31) / 32, m->n_expert, 128);
 }
 
 // ---------------------------------------------------------------- layer parts
-static void rmsn(pass *b, uint32_t x, uint32_t xs, uint32_t y, uint32_t ys, uint32_t g_off, float eps, int T) {
-    IRMS p = { .n = b->m->E, .x_off = x, .xs = xs, .y_off = y, .ys = ys, .g_off = g_off, .eps = eps };
-    bind(b, 0, b->g->act); bind(b, 1, b->g->S); ARGS(b, 2, p);
-    run(b, b->g->ink_rms, T, 256);
-}
 // nout outputs of mix(blocks, cur) with query rows q_off [nq][E] (output j >= nq: row nq - 1), output j at out + j*INK_T*E
 static void mix(pass *b, const uint32_t *blk, int nb, uint32_t cur, uint32_t q_off, int nq, int nout, uint32_t out, int T) {
-    IMIX p = { .T = T, .E = b->m->E, .nb = nb, .nq = nq, .cur_off = cur, .q_off = q_off, .out_off = out,
-               .out_js = INK_T * b->m->E };
+    uint32_t E = ((ink2 *)b->m)->E;
+    IMIX p = { .T = T, .E = E, .nb = nb, .nq = nq, .cur_off = cur, .q_off = q_off, .out_off = out, .out_js = INK_T * E };
     memcpy(p.blk, blk, sizeof(uint32_t) * nb);
     bind(b, 0, b->g->act); bind(b, 1, b->g->S); ARGS(b, 2, p);
     run3(b, b->g->ink_mix, T, nout, 1, 256);
 }
 static void copy(pass *b, uint32_t dst, uint32_t src) {
-    IRES p = { .T = b->T, .E = b->m->E, .cur_off = dst, .a_off = src };
+    IRES p = { .T = b->T, .E = ((ink2 *)b->m)->E, .cur_off = dst, .a_off = src };
     bind(b, 0, b->g->act); ARGS(b, 1, p);
-    grid(b, b->g->ink_copy, (NSUInteger)b->T * b->m->E);
+    grid(b, b->g->ink_copy, (NSUInteger)b->T * p.E);
 }
-// stream at column X of slot s's history (k, v, attention output, FFN output: 0, KD, 2 KD, 2 KD + E); verify logs it
+// stream at column X of slot s's history (k, v, attention output, FFN output: 0, KD, 2 KD, 2 KD + E); ckpt logs it
 static void conv(pass *b, uint32_t x, uint32_t C, uint32_t heads, uint32_t dyn, uint32_t w_off, int s, uint32_t X) {
-    struct ink2_gpu *ig = b->ig; uint32_t K = b->m->conv_k;
+    ink2 *m = b->m; struct ink2_gpu *ig = m->gpu; uint32_t K = m->conv_k;
     ICONV p = { .T = b->T, .C = C, .K = K, .heads = heads, .x_off = x, .dyn_off = dyn, .w_off = w_off, .st_off = s * ig->cst_slot + (K - 1) * X,
-                .log_off = b->verify ? s * ig->log_slot + (K - 1 + DS_BLK) * X : NONE };
+                .log_off = b->ckpt ? s * ig->log_slot + (K - 1 + DS_BLK) * X : NONE };
     bind(b, 0, b->g->act); bind(b, 1, b->g->S); bind(b, 2, ig->cst); ARGS(b, 3, p); bind(b, 4, ig->clog);
     grid(b, b->g->ink_conv, C);
 }
 // x = x - tanh(forget) x + tanh(gain) msg, gated on [norm(x); norm(msg)]: controls c0 .. c0 + n - 1 (n <= 3) of
 // x[i], msg[i], independent of each other, step by step (each its own scratch)
 static void controls(pass *b, const ink2_layer *l, int c0, int n, const uint32_t *x, const uint32_t *msg) {
-    struct ink2_gpu *ig = b->ig; uint32_t E = b->m->E; int T = b->T;
+    ink2 *m = b->m; struct ink2_gpu *ig = m->gpu; uint32_t E = m->E; int T = b->T;
     par_begin(b);
-    for (int i = 0; i < n; i++) { rmsn(b, x[i], E, ig->G[i], 2 * E, NONE, 1e-6f, T); rmsn(b, msg[i], E, ig->G[i] + E, 2 * E, NONE, 1e-6f, T); }
+    for (int i = 0; i < n; i++) { rmsn(b, E, x[i], ig->G[i], 2 * E, NONE, 1e-6f); rmsn(b, E, msg[i], ig->G[i] + E, 2 * E, NONE, 1e-6f); }
     par_begin(b);
-    for (int i = 0; i < n; i++) matmul(b, &l->ctrl_down[c0 + i], ig->G[i], ig->Z[i], T, 0, 0);
+    for (int i = 0; i < n; i++) matmul(b, &l->ctrl_down[c0 + i], ig->G[i], ig->Z[i], 0, 0);
     par_begin(b);
-    for (int i = 0; i < n; i++) { matmul(b, &l->ctrl_gain[c0 + i], ig->Z[i], ig->GA[i], T, 0, 0); matmul(b, &l->ctrl_forget[c0 + i], ig->Z[i], ig->FG[i], T, 0, 0); }
+    for (int i = 0; i < n; i++) { matmul(b, &l->ctrl_gain[c0 + i], ig->Z[i], ig->GA[i], 0, 0); matmul(b, &l->ctrl_forget[c0 + i], ig->Z[i], ig->FG[i], 0, 0); }
     par_begin(b);
     for (int i = 0; i < n; i++) {
         ICTL p = { .T = T, .E = E, .x_off = x[i], .m_off = msg[i], .gain_off = ig->GA[i], .fg_off = ig->FG[i] };
@@ -174,7 +111,7 @@ static void controls(pass *b, const ink2_layer *l, int c0, int n, const uint32_t
 
 // one layer visit, as layer_fwd in inkling2.c: physical layer il at depth ip, cache slot s; msgs: loop pass > 0
 static void layer_enc(pass *b, int il, int ip, int s, uint32_t *blocks, int *nb, int *nstore, int msgs) {
-    ink2 *m = b->m; struct ink2_gpu *ig = b->ig; gpu *g = b->g; const ink2_layer *l = &m->L[il]; const lso *so = &ig->so[il];
+    ink2 *m = b->m; struct ink2_gpu *ig = m->gpu; gpu *g = b->g; const ink2_layer *l = &m->L[il]; const lso *so = &ig->so[il];
     int T = b->T;
     uint32_t E = m->E, TE = INK_T * E, KD = m->n_kv * m->D, H = m->n_head, KV = m->n_kv;
     int nx = l->swa && !msgs ? 1 : 3;   // SWA without messages: one input serves q, k and v
@@ -185,18 +122,18 @@ static void layer_enc(pass *b, int il, int ip, int s, uint32_t *blocks, int *nb,
     uint32_t mj[3] = { ig->msgs, ig->msgs + TE, ig->msgs + 2 * TE };
     if (msgs) controls(b, l, 0, 3, xj, mj);
     par_begin(b);
-    for (int j = 0; j < nx; j++) rmsn(b, mixed ? xj[j] : ig->cur, E, xj[j], E, l->swa ? so->attn_norm : so->qkv_norm[j], m->eps, T);
-
+    for (int j = 0; j < nx; j++) rmsn(b, E, mixed ? xj[j] : ig->cur, xj[j], E, l->swa ? so->attn_norm : so->qkv_norm[j], m->eps);
     par_end(b);
     stage(b, 1, "in mix/ctl");
     par_begin(b);
-    matmul(b, &l->wq, xj[0], ig->q, T, 0, 0);
-    matmul(b, &l->wk, xj[1], ig->k, T, 0, 0);
-    matmul(b, &l->wv, xj[2], ig->v, T, 0, 0);
-    matmul(b, &l->rel, xj[0], ig->r, T, 0, 0);
-    matmul(b, &l->sink, xj[0], ig->sink, T, 0, 0);
-    matmul(b, &l->gate, xj[0], ig->gt, T, 0, 0);
-    if (!l->swa) { matmul(b, &l->k_conv_proj, xj[1], ig->dk, T, 0, 0); matmul(b, &l->v_conv_proj, xj[2], ig->dv, T, 0, 0); }
+    matmul(b, &l->wq, xj[0], ig->q, 0, 0);   // by input: the ones that share it pack it once
+    matmul(b, &l->rel, xj[0], ig->r, 0, 0);
+    matmul(b, &l->sink, xj[0], ig->sink, 0, 0);
+    matmul(b, &l->gate, xj[0], ig->gt, 0, 0);
+    matmul(b, &l->wk, xj[1], ig->k, 0, 0);
+    if (!l->swa) matmul(b, &l->k_conv_proj, xj[1], ig->dk, 0, 0);
+    matmul(b, &l->wv, xj[2], ig->v, 0, 0);
+    if (!l->swa) matmul(b, &l->v_conv_proj, xj[2], ig->dv, 0, 0);
     par_end(b);
     stage(b, 2, "proj");
     par_begin(b);
@@ -227,7 +164,7 @@ static void layer_enc(pass *b, int il, int ip, int s, uint32_t *blocks, int *nb,
     } else
     run3(b, g->ink_attn, H, (T + 3) / 4, 1, T <= MV_MAX_T ? 1024 : 256);   // 4 tokens per group (IQB); decode: 32 simdgroups
     stage(b, 4, "attn");
-    matmul(b, &l->wo, ig->att, ig->a, T, 0, 0);
+    matmul(b, &l->wo, ig->att, ig->a, 0, 0);
     if (m->abl[il]) {   // METALMOE_ABLATE: a -= s B (Bᵀ a), the Qwen4 kernel
         HC hp = { .E = E, .T = T, .blk_off = ig->a, .abl_off = so->abl, .abl_k = m->abl_k, .abl_s = m->abl_s[il] };
         bind(b, 0, g->act); bind(b, 1, g->S); ARGS(b, 2, hp);
@@ -243,9 +180,9 @@ static void layer_enc(pass *b, int il, int ip, int s, uint32_t *blocks, int *nb,
     mix(b, blocks, *nb, ig->cur, so->ffn_q, 1, 1, ig->F, T);
     uint32_t fx = ig->F, fm = ig->msgs + 3 * TE;
     if (msgs) controls(b, l, 3, 1, &fx, &fm);
-    rmsn(b, ig->F, E, ig->F, E, so->ffn_norm, m->eps, T);
+    rmsn(b, E, ig->F, ig->F, E, so->ffn_norm, m->eps);
     stage(b, 6, "ffn mix");
-    matmul(b, &l->gate_inp, ig->F, ig->lg, T, 0, 1);
+    matmul(b, &l->gate_inp, ig->F, ig->lg, 0, 1);
     IMOE mp = { .T = T, .NE = m->n_expert, .K = m->n_used, .E = E, .FF = m->n_ff, .lg_off = ig->lg, .ids_off = g->i_ids,
                 .w_off = ig->w, .b_off = so->probs_b, .gus_off = so->gus, .ds_off = so->ds, .gu_off = ig->gu, .h_off = ig->h,
                 .eo_off = ig->eo, .y_off = ig->y, .w_scale = m->w_scale, .beta = m->situ_b, .lbeta = m->situ_lb };
@@ -275,7 +212,7 @@ static void layer_enc(pass *b, int il, int ip, int s, uint32_t *blocks, int *nb,
 
 // the drafter's context of the block's positions, from the taps (pass b runs the target block)
 static void ds_ctx(pass *b) {
-    struct ink2_gpu *ig = b->ig; gpu *g = b->g; struct ink2_dspark *d = ig->dsd; int T = b->T;
+    struct ink2_gpu *ig = ((ink2 *)b->m)->gpu; gpu *g = b->g; struct ink2_dspark *d = ig->dsd; int T = b->T;
     uint32_t E = d->E, TE = INK_T * E, KD = d->KV * d->D;
     DSMIX mp = { .T = T, .E = E, .pos0 = b->pos0, .tap_off = { ig->taps, ig->taps + TE, ig->taps + 2 * TE, ig->o },
                  .fr_off = ig->ds.fr, .fr_cells = INK_T, .g_off = { ig->ds.dflare[0], ig->ds.dflare[1], ig->ds.dflare[2], ig->ds.mk_norm } };
@@ -285,10 +222,10 @@ static void ds_ctx(pass *b) {
     run3(b, g->ds_mix, T, 4, 1, 256);
     b->A = ig->ds.A;
     for (int l = 0; l < 3; l++) {
-        matmul(b, &d->kc[l], ig->ds.cx + l * TE, ig->ds.ck + l * INK_T * KD, T, 0, 0);
-        matmul(b, &d->vc[l], ig->ds.cx + l * TE, ig->ds.cv + l * INK_T * KD, T, 0, 0);
+        matmul(b, &d->kc[l], ig->ds.cx + l * TE, ig->ds.ck + l * INK_T * KD, 0, 0);
+        matmul(b, &d->vc[l], ig->ds.cx + l * TE, ig->ds.cv + l * INK_T * KD, 0, 0);
     }
-    b->A = g->act;
+    b->A = nil;
     DSKV kp = { .T = T, .D = d->D, .KV = d->KV, .pos0 = b->pos0 };
     for (int l = 0; l < 3; l++) {
         kp.k_off[l] = ig->ds.ck + l * INK_T * KD; kp.v_off[l] = ig->ds.cv + l * INK_T * KD; kp.kn_off[l] = ig->ds.kcn[l];
@@ -305,14 +242,15 @@ static int eval_block(ink2 *m, const int32_t *tok, int T, int verify) {
     float *A = g->act.contents;
     size_t erb = row_bytes(m->tok_embd.type, E);
     for (int t = 0; t < T; t++) dequant_row(m->tok_embd.type, (const uint8_t *)m->tok_embd.d + (size_t)tok[t] * erb, A + ig->cur + t * E, E);
-    pass b = { .m = m, .ig = ig, .g = g, .A = g->act, .T = T, .pos0 = m->n_past, .verify = verify };
-    b.cb = [g->cq commandBuffer]; b.e = [b.cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    pass b = { .m = m, .g = g, .T = T, .pos0 = m->n_past, .ckpt = verify };
+    b.cb = [g->cq commandBuffer]; open_enc(&b);
     // the embedding norm is of the tokens alone: over the runs of rows between the image cells
     int cells = vit_take(ig->vit, tok, T, A + ig->cur, E), pad = cells ? tok_find(m->tok, "<|unused_200054|>") : -1;
     for (int t = 0, u; t < T; t = u + 1) {
         for (u = t; u < T && !(tok[u] == pad && cells-- > 0); ) u++;
-        if (u > t) rmsn(&b, ig->cur + t * E, E, ig->cur + t * E, E, ig->tok_norm, m->eps, u - t);
+        if ((b.T = u - t)) rmsn(&b, E, ig->cur + t * E, ig->cur + t * E, E, ig->tok_norm, m->eps);
     }
+    b.T = T;
     uint32_t blocks[INK_MAXB], bank[INK_MAXB];
     int nb = 0, nstore = 0, nbank = 0, S0 = m->loop_start, S1 = m->loop_end, visit = 0;
 #define TAP() do { for (int k = 0; ig->dsd && k < 3; k++) if (m->tap_ids[k] == visit) copy(&b, ig->taps + k * INK_T * E, ig->cur); visit++; } while (0)
@@ -342,15 +280,12 @@ static int eval_block(ink2 *m, const int32_t *tok, int T, int verify) {
     uint32_t r0 = all ? 0 : (T - 1) * E, lb[INK_MAXB];
     for (int i = 0; i < nb; i++) lb[i] = blocks[i] + r0;
     mix(&b, lb, nb, ig->cur + r0, ig->out_q, 1, 1, ig->o, n_o);
-    rmsn(&b, ig->o, E, ig->o, E, ig->out_norm, m->eps, n_o);
-    matmul(&b, &m->output, verify ? ig->o : ig->o + (n_o - 1) * E, ig->logits, verify ? T : 1, 0, 0);
+    b.T = n_o; rmsn(&b, E, ig->o, ig->o, E, ig->out_norm, m->eps);
+    b.T = verify ? T : 1; matmul(&b, &m->output, verify ? ig->o : ig->o + (n_o - 1) * E, ig->logits, 0, 0);
+    b.T = T;
     stage(&b, 10, "head");
     if (ig->dsd) ds_ctx(&b);
-    [b.e endEncoding]; [b.cb commit]; [b.cb waitUntilCompleted];
-    if (b.cb.status == MTLCommandBufferStatusError) {
-        fprintf(stderr, "inkling2 GPU: %s\n", b.cb.error.localizedDescription.UTF8String);
-        return -1;
-    }
+    if (cb_run(&b, "inkling2")) return -1;
     m->n_past += T;
     return 0;
 }
@@ -368,11 +303,6 @@ float *ink2_eval_gpu(ink2 *m, const int32_t *tok, int n) {
 }
 
 // ---------------------------------------------------------------- setup
-static uint32_t region(size_t *top, size_t n) {
-    uint32_t o = (uint32_t)*top;
-    *top += (n + 63) & ~(size_t)63;
-    return o;
-}
 static size_t nel(const W *w) { return (size_t)w->ne0 * w->ne1 * w->ne2; }
 
 static void load_small(struct ink2_gpu *ig, ink2 *m) {
@@ -620,13 +550,14 @@ int ink2_dspark_gpu_init(struct ink2_dspark *d) {
 
 // y rows = norm(x rows) * S[g_off] on the drafter's buffers
 static void ds_rms(pass *b, uint32_t x, uint32_t y, uint32_t g_off, int T) {
-    IRMS p = { .n = b->m->E, .x_off = x, .xs = b->m->E, .y_off = y, .ys = b->m->E, .g_off = g_off, .eps = 1e-6f };
-    bind(b, 0, b->ig->ds.A); bind(b, 1, b->ig->ds.S); ARGS(b, 2, p);
+    ink2 *m = b->m; uint32_t E = m->E;
+    IRMS p = { .n = E, .x_off = x, .xs = E, .y_off = y, .ys = E, .g_off = g_off, .eps = 1e-6f };
+    bind(b, 0, b->A); bind(b, 1, m->gpu->ds.S); ARGS(b, 2, p);
     run(b, b->g->ink_rms, T, 256);
 }
 static void ds_add(pass *b, uint32_t x, uint32_t a, int T) {
-    IRES p = { .T = T, .E = b->m->E, .cur_off = x, .a_off = a };
-    bind(b, 0, b->ig->ds.A); ARGS(b, 1, p);
+    IRES p = { .T = T, .E = ((ink2 *)b->m)->E, .cur_off = x, .a_off = a };
+    bind(b, 0, b->A); ARGS(b, 1, p);
     run(b, b->g->ink_resid, T, 256);
 }
 
@@ -644,13 +575,13 @@ int ink2_dspark_gpu_draft(struct ink2_dspark *d, int32_t anchor, int pos, int n,
     for (int r = 1; r < R; r++) memcpy(A + ig->ds.X + r * E, d->mask, sizeof(float) * E);
     memset(A + ig->ds.st, 0, sizeof(float) * DS_RANK);
     I[0] = anchor;
-    pass b = { .m = m, .ig = ig, .g = g, .A = ig->ds.A, .T = R, .pos0 = pos };
-    b.cb = [g->cq commandBuffer]; b.e = [b.cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    pass b = { .m = m, .g = g, .A = ig->ds.A, .T = R, .pos0 = pos };
+    b.cb = [g->cq commandBuffer]; open_enc(&b);
     for (int l = 0; l < 3; l++) {
         ds_rms(&b, ig->ds.X, ig->ds.xn, ig->ds.in_norm[l], R);
-        matmul(&b, &d->q[l], ig->ds.xn, ig->ds.q, R, 0, 0);
-        matmul(&b, &d->k[l], ig->ds.xn, ig->ds.k, R, 0, 0);
-        matmul(&b, &d->v[l], ig->ds.xn, ig->ds.v, R, 0, 0);
+        matmul(&b, &d->q[l], ig->ds.xn, ig->ds.q, 0, 0);
+        matmul(&b, &d->k[l], ig->ds.xn, ig->ds.k, 0, 0);
+        matmul(&b, &d->v[l], ig->ds.xn, ig->ds.v, 0, 0);
         DSQK qp = { .H = H, .KV = KV, .D = D, .pos0 = pos, .q_off = ig->ds.q, .k_off = ig->ds.k, .qn_off = ig->ds.qn[l], .kn_off = ig->ds.kn[l] };
         bind(&b, 0, ig->ds.A); bind(&b, 1, ig->ds.S); ARGS(&b, 2, qp);
         run3(&b, g->ds_qk, H + KV, R, 1, D);
@@ -664,19 +595,20 @@ int ink2_dspark_gpu_draft(struct ink2_dspark *d, int32_t anchor, int pos, int n,
         run3(&b, g->ds_attn, KV, ap.nsplit, 1, 32);
         bind(&b, 0, ig->ds.A); ARGS(&b, 1, ap);
         run3(&b, g->ds_comb, H, R, 1, D);
-        matmul(&b, &d->o[l], ig->ds.att, ig->ds.a, R, 0, 0);
+        matmul(&b, &d->o[l], ig->ds.att, ig->ds.a, 0, 0);
         ds_add(&b, ig->ds.X, ig->ds.a, R);
         ds_rms(&b, ig->ds.X, ig->ds.xn, ig->ds.post_norm[l], R);
-        matmul(&b, &d->gate[l], ig->ds.xn, ig->ds.g, R, 0, 0);
-        matmul(&b, &d->up[l], ig->ds.xn, ig->ds.u, R, 0, 0);
+        matmul(&b, &d->gate[l], ig->ds.xn, ig->ds.g, 0, 0);
+        matmul(&b, &d->up[l], ig->ds.xn, ig->ds.u, 0, 0);
         IRES sp = { .T = R, .E = d->FF, .cur_off = ig->ds.g, .a_off = ig->ds.u };
         bind(&b, 0, ig->ds.A); ARGS(&b, 1, sp);
         grid(&b, g->ds_silu, (NSUInteger)R * d->FF);
-        matmul(&b, &d->down[l], ig->ds.g, ig->ds.a, R, 0, 0);
+        matmul(&b, &d->down[l], ig->ds.g, ig->ds.a, 0, 0);
         ds_add(&b, ig->ds.X, ig->ds.a, R);
     }
     ds_rms(&b, ig->ds.X, ig->ds.hx, ig->ds.norm, R);
     // the Markov head, row by row: each step's argmax is the next step's previous token
+    b.T = 1;
     wchunk *wc = chunk_of(g, &d->w1);
     for (int r = 1; r <= n; r++) {
         DSMK kp = { .E = E, .R = DS_RANK, .r = r, .st_off = ig->ds.st, .joint_off = ig->ds.joint, .hx_off = ig->ds.hx,
@@ -685,19 +617,18 @@ int ink2_dspark_gpu_draft(struct ink2_dspark *d, int32_t anchor, int pos, int n,
                     .w1_off = (uint64_t)((const uint8_t *)d->w1.d - wc->base) / 2 };
         bind(&b, 0, ig->ds.A); bind(&b, 1, ig->ds.I); bind(&b, 2, wc->buf); ARGS(&b, 3, kp);
         run(&b, g->ds_joint, 1, 256);
-        matmul(&b, &d->rnn, ig->ds.joint, ig->ds.c, 1, 0, 0);
+        matmul(&b, &d->rnn, ig->ds.joint, ig->ds.c, 0, 0);
         bind(&b, 0, ig->ds.A); bind(&b, 1, ig->ds.S); ARGS(&b, 2, kp);
         run(&b, g->ds_gru, 1, 256);
-        matmul(&b, &d->ho, ig->ds.mk, ig->ds.hb, 1, 0, 0);
+        matmul(&b, &d->ho, ig->ds.mk, ig->ds.hb, 0, 0);
         bind(&b, 0, ig->ds.A); bind(&b, 1, ig->ds.S); ARGS(&b, 2, kp);
         grid(&b, g->ds_z, E);
-        matmul(&b, &m->output, ig->ds.z, ig->ds.logits, 1, 0, 0);
+        matmul(&b, &m->output, ig->ds.z, ig->ds.logits, 0, 0);
         AMX xp = { .x_off = ig->ds.logits, .n = m->n_vocab, .out_off = r };
         bind(&b, 0, ig->ds.A); bind(&b, 1, ig->ds.I); ARGS(&b, 2, xp);
         run(&b, g->argmax_row, 1, 1024);
     }
-    [b.e endEncoding]; [b.cb commit]; [b.cb waitUntilCompleted];
-    if (b.cb.status == MTLCommandBufferStatusError) { fprintf(stderr, "dspark GPU: %s\n", b.cb.error.localizedDescription.UTF8String); return 0; }
+    if (cb_run(&b, "dspark")) return 0;
     memcpy(out, I + 1, sizeof(int32_t) * n);
     return n;
 }

@@ -98,19 +98,7 @@ static uint32_t small(mi5 *m, W w) {
 static void few(W w, float *out) { dequant_row(w.type, w.d, out, w.ne0 * w.ne1); }
 
 // ---------------------------------------------------------------- encoding (helpers: metal_pass.h)
-static double prof_t[8]; static const char *prof_n[8]; static int prof_on = -1;
-static void stage(pass *b, int id, const char *name) {
-    if (prof_on < 0) prof_on = getenv("METALMOE_PROF") != NULL;
-    if (!prof_on) return;
-    double t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;   // for a buffer that starts with a wait: it reports no start time
-    [b->e endEncoding]; [b->cb commit]; [b->cb waitUntilCompleted];
-    prof_n[id] = name; prof_t[id] += b->cb.GPUEndTime - (b->cb.GPUStartTime > t ? b->cb.GPUStartTime : t);
-    b->cb = [b->g->cq commandBuffer]; open_enc(b);
-}
-void mi5_prof_dump(void) {
-    for (int i = 0; i < 8; i++) if (prof_n[i]) fprintf(stderr, "  %-10s %8.1f ms\n", prof_n[i], prof_t[i] * 1e3);
-    memset(prof_t, 0, sizeof prof_t);
-}
+void mi5_prof_dump(void) { prof_dump(); }
 
 // expert matmul over the T * K routed entries from the cache's slots: matrix mat (0 up, 1 down) of MoE layer moe,
 // entry v reads x row v / x_div and writes y row v
