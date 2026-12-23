@@ -1432,7 +1432,7 @@ static int disk_load(const int32_t *R, int n, int than) {
     FILE *f = fopen(best, "rb");
     snap_t *s = f && !fseek(f, sizeof(dhead) + bn * sizeof(int32_t), SEEK_SET) ? e_snap_read(f) : NULL;
     if (f) fclose(f);
-    if (!s || e_snap_n(s) != bn) { if (s) e_snap_free(s); free(bt); return 0; }
+    if (!s || e_snap_n(s) != bn) { if (s) e_snap_free(s); unlink(best); free(bt); return 0; }   // damaged: this prompt saves it again
     utimes(best, NULL);   // recently used: pruned last
     stash_front(slot_new(s, bt, bn)); stash[0].sys = 1;   // only those are saved
     free(bt);
