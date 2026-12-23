@@ -1123,6 +1123,10 @@ static int glim_calls(const char *s, size_t n, const jv *tools, call *calls, int
         if (!e || e - s >= 256 || !(close = memmem(e, end - e, "</atem:invoke>", 14))) break;
         call *c = &calls[nc];
         snprintf(c->name, sizeof c->name, "%.*s", (int)(e - s), s); glim_unattr(c->name);
+        for (int i = 0; tools && tools->t == J_ARR && i < tools->n; i++) {   // "Bash.Bash": the template's examples put a namespace first
+            const char *tn = jgets(&tools->a[i], "name"), *dot = strrchr(c->name, '.');
+            if (tn && dot && !strcmp(dot + 1, tn)) { memmove(c->name, dot + 1, strlen(dot)); break; }
+        }
         memset(&c->input, 0, sizeof c->input);
         sb_puts(&c->input, "{");
         int np = 0;
@@ -2101,12 +2105,13 @@ static int selftest(void) {
         const char *gp[] = { " to=self<|message|>Let me", " think.<|eo", "m|><|start|>assistant to=commentary<|message|>Sure.<|eom|>"
                              "<|start|>assistant to=Bash<|message|><atem:function_calls>\n<atem:invoke name=\"Bash\">\n"
                              "<atem:parameter name=\"command\">ls &amp; pwd</atem:parameter>\n<atem:parameter name=\"timeout\">5</atem:parameter>\n"
-                             "</atem:invoke>\n</atem:function_calls>" };
+                             "</atem:invoke>\n<atem:invoke name=\"Bash.Bash\">\n<atem:parameter name=\"timeout\">7</atem:parameter>\n</atem:invoke>\n</atem:function_calls>" };
         for (int i = 0; i < 3; i++) { sb_puts(&gg.all, gp[i]); advance(&gg, &og, i == 2); }
         blk_close(&og);
         ok = og.body.p && !strcmp(og.body.p, "{\"type\": \"thinking\", \"thinking\": \"Let me think.\", \"signature\": \"\"}, "
                                              "{\"type\": \"text\", \"text\": \"Sure.\"}") &&
-             gg.nic == 1 && !strcmp(gg.ic[0].name, "Bash") && !strcmp(gg.ic[0].input.p, "{\"command\": \"ls &amp; pwd\", \"timeout\": 5}");
+             gg.nic == 2 && !strcmp(gg.ic[0].name, "Bash") && !strcmp(gg.ic[0].input.p, "{\"command\": \"ls &amp; pwd\", \"timeout\": 5}") &&
+             !strcmp(gg.ic[1].name, "Bash") && !strcmp(gg.ic[1].input.p, "{\"timeout\": 7}");
         printf("glimmer output: %s\n", ok ? "ok" : "WRONG");
         if (!ok) printf("  %s | %d %s\n", og.body.p ? og.body.p : "(none)", gg.nic, gg.nic ? gg.ic[0].input.p : "");
         bad |= !ok;
