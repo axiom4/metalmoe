@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 #define VMAX_LAYERS 64
 typedef struct { const gtensor *w, *b; } lin;
@@ -89,7 +90,11 @@ vision *vision_load(const char *path) {
 uint8_t *vision_decode(const void *data, size_t len, int *w, int *h) {
     CFDataRef d = CFDataCreate(NULL, data, (CFIndex)len);
     CGImageSourceRef src = d ? CGImageSourceCreateWithData(d, NULL) : NULL;
-    CGImageRef img = src ? CGImageSourceCreateImageAtIndex(src, 0, NULL) : NULL;
+    // a "thumbnail" of the full size: the picture with its EXIF orientation applied, as a viewer shows a photo
+    const void *k[] = { kCGImageSourceCreateThumbnailFromImageAlways, kCGImageSourceCreateThumbnailWithTransform };
+    const void *yes[] = { kCFBooleanTrue, kCFBooleanTrue };
+    CFDictionaryRef opt = CFDictionaryCreate(NULL, k, yes, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CGImageRef img = src ? CGImageSourceCreateThumbnailAtIndex(src, 0, opt) : NULL;
     uint8_t *rgb = NULL;
     if (img) {
         size_t W = CGImageGetWidth(img), H = CGImageGetHeight(img);
@@ -108,6 +113,7 @@ uint8_t *vision_decode(const void *data, size_t len, int *w, int *h) {
         }
         CGColorSpaceRelease(cs); free(rgba); CGImageRelease(img);
     }
+    CFRelease(opt);
     if (src) CFRelease(src);
     if (d) CFRelease(d);
     return rgb;
@@ -199,6 +205,9 @@ static float *f32_of(const gtensor *t) {   // a weight as f32 rows (bf16 convert
     dispatch_apply((size_t)n1, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t r) {
         dequant_row(t->type, t->data + r * rb, o + r * n0, n0);
     });
+    // read once per picture: its file pages may go first, before the memory of the other apps goes to swap
+    uintptr_t a = (uintptr_t)t->data & ~(uintptr_t)16383;
+    madvise((void *)a, (uintptr_t)t->data + rb * n1 - a, MADV_DONTNEED);
     return o;
 }
 // y[N][out] = x[N][in] W^T + b

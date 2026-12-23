@@ -76,7 +76,7 @@ $(B)/metalmoe_server: tools/metalmoe_server.c $(INK2_GPU) $(HEADERS)
 AGENT := $(wildcard tools/agent/*.c)
 # the engine is linked in: metalmoe_server's request path without its listening socket (METALMOE_EMBED)
 $(B)/metalmoe_agent: $(AGENT) tools/agent/agent.h tools/metalmoe_server.c $(INK2_GPU) $(HEADERS)
-	cc $(CFLAGS) -DMETALMOE_EMBED -Wno-unused-function $(INK2_GPU) tools/metalmoe_server.c $(AGENT) $(METAL) -o $@ -lcurl
+	cc $(CFLAGS) -DMETALMOE_EMBED -Wno-unused-function $(INK2_GPU) tools/metalmoe_server.c $(AGENT) $(METAL) -o $@ -lcurl -lresolv
 
 # image input vs llama.cpp mtmd: embeddings and logits
 $(B)/vision_test: tests/vision_test.c $(ENGINE) $(HEADERS)

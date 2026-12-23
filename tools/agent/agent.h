@@ -47,6 +47,7 @@ typedef struct {
     int ctx, max_out, timeout_ms, mode, print_mode, local;   // local: the engine runs in this process
     jv settings;          // merged: permissions {allow, deny, ask}, hooks, env, mcpServers
     char *memory;         // CLAUDE.md files, joined with their paths
+    const char *no_images;   // why the model cannot see pictures; NULL: it can (or, with --url, the server says)
     char session_id[40];
 } config;
 extern config C;
@@ -127,13 +128,16 @@ extern int tui_rewind;         // Esc Esc on an empty input: tui_input returned 
 
 // ---------- tools ----------
 typedef struct conv conv;
-typedef struct { char *text; int is_error; int stop; } tool_result;   // stop: the user rejected, end the turn
+// stop: the user rejected, end the turn; images: image blocks for the model, after the text
+typedef struct { char *text; int is_error; int stop; jv images; } tool_result;
 void tools_init(void);
 jv tools_schema(int subagent, const char *only);   // only: comma list of names (agent definitions), or NULL
 tool_result tool_run(conv *cv, const char *name, const jv *input, int depth);
 void tool_display(const char *name, const jv *input, sb *out);   // "Bash(ls -la)"
 void tools_cleanup(void);   // kill background shells
-char *read_for_prompt(const char *path);   // @file: Read's output, NULL if not a text file inside the working directory
+// a file the user names in a prompt, as Read gives it: any picture, or a text file inside the working directory; disp: for the transcript
+tool_result read_for_prompt(const char *path, sb *disp);
+jv image_block(const char *media_type, const char *b64);
 int project_files(char ***out);            // files under the working directory (rg --files), sorted
 extern jv g_todos;
 
@@ -141,7 +145,7 @@ extern jv g_todos;
 void mcp_start(void);
 void mcp_stop(void);
 void mcp_tools(jv *tools);   // appends mcp__server__tool schemas
-int mcp_call(const char *name, const jv *args, sb *out);   // name: mcp__server__tool; 0 ok, 1 tool error, -1 failed
+int mcp_call(const char *name, const jv *args, sb *out, jv *images);   // name: mcp__server__tool; 0 ok, 1 tool error, -1 failed
 void mcp_status(sb *out);
 
 // ---------- conversation ----------

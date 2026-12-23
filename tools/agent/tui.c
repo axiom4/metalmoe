@@ -669,8 +669,10 @@ static void comp_update(void) {
     if (comp_sel >= comp_n) comp_sel = 0;
 }
 static void comp_accept(void) {
-    char *c = xasprintf("%s ", comp_item[comp_sel]);
-    in_delete(comp_s, comp_e); cur = comp_s; in_insert(c, strlen(c)); free(c);
+    sb c = {0};
+    for (const char *s = comp_item[comp_sel]; *s; s++) { if (comp_at && strchr(" \t,;)\"'`\\", *s)) sb_puts(&c, "\\"); sb_put(&c, s, 1); }   // see attach_files
+    sb_puts(&c, " ");
+    in_delete(comp_s, comp_e); cur = comp_s; in_insert(c.p, c.n); free(c.p);
     comp_sel = 0;
 }
 

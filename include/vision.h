@@ -6,7 +6,7 @@
 typedef struct vision vision;
 
 vision *vision_load(const char *mmproj_path);   // NULL on failure (message on stderr)
-// Any format ImageIO reads (PNG, JPEG, GIF, WebP, HEIC ...) -> RGB8 rows [h][w][3], malloc'd. NULL on failure.
+// Any format ImageIO reads (PNG, JPEG, GIF, WebP, HEIC ...) -> RGB8 rows [h][w][3], upright, malloc'd. NULL on failure.
 uint8_t *vision_decode(const void *data, size_t len, int *w, int *h);
 // Size the encoder takes the image at: sides multiples of 32, aspect kept, between METALMOE_IMG_MIN_TOKENS (8) and
 // METALMOE_IMG_MAX_TOKENS (1024) tokens of 32x32 pixels.

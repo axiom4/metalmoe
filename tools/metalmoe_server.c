@@ -2192,8 +2192,8 @@ static int engine_init(const char *path, const char *mtp) {
 #ifdef METALMOE_EMBED
 // The engine inside another program (metalmoe_agent): no listening socket. A request's reply (HTTP status line,
 // headers, then SSE events or a JSON body) is written to fd, one request at a time; closing the other end stops it.
-int metalmoe_engine_load(const char *path, const char *mtp, int n_ctx, const char *snapdir, const char *searx) {
-    g_ctx = n_ctx; g_snapdir = snapdir; g_searx = searx; g_mtp = mtp != NULL;
+int metalmoe_engine_load(const char *path, const char *mtp, const char *mmproj, int n_ctx, const char *snapdir, const char *searx) {
+    g_ctx = n_ctx; g_snapdir = snapdir; g_searx = searx; g_mtp = mtp != NULL; g_mmproj = mmproj;
     return engine_init(path, mtp);
 }
 void metalmoe_engine_request(int fd, const char *body, size_t n) {

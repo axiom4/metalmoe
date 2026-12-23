@@ -1,9 +1,11 @@
 // Built-in tools, their schemas, and the path of every tool call: PreToolUse hooks, permission rules and dialog,
 // the run, PostToolUse hooks, the transcript.
 #include "agent.h"
+#include "vision.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <resolv.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -60,7 +62,12 @@ jv tools_schema(int subagent, const char *only) {
     for (int i = 0; i < builtin.n; i++) {
         const char *n = jgets(&builtin.a[i], "name");
         if (subagent && (!strcmp(n, "Task") || !strcmp(n, "ExitPlanMode") || !strcmp(n, "AskUserQuestion"))) continue;
-        if (in_list(only, n)) jappend(&t, jcopy(&builtin.a[i]));
+        if (!in_list(only, n)) continue;
+        jappend(&t, jcopy(&builtin.a[i]));
+        if (!strcmp(n, "Read") && !C.no_images) {
+            char *d = xasprintf("%s An image file (PNG, JPEG, GIF, WebP, HEIC...) is shown to you as a picture.", jgets(&builtin.a[i], "description"));
+            jset(&t.a[t.n - 1], "description", jstrv(d)); free(d);
+        }
     }
     jv m = jarr(); mcp_tools(&m);
     for (int i = 0; i < m.n; i++) if (in_list(only, jgets(&m.a[i], "name"))) jappend(&t, jcopy(&m.a[i]));
@@ -126,6 +133,30 @@ static tool_result fail(const char *f, ...) {
     tool_result r = { s, 1, 0 }; return r;
 }
 
+// ---------------------------------------------------------------- pictures
+jv image_block(const char *media_type, const char *b64) {
+    jv s = jobj(), b = jobj();
+    jset(&s, "type", jstrv("base64")); jset(&s, "media_type", jstrv(media_type)); jset(&s, "data", jstrv(b64));
+    jset(&b, "type", jstrv("image")); jset(&b, "source", s);
+    return b;
+}
+// the bytes of a file that is not text: a picture (whatever ImageIO decodes) goes to the model as it is, the engine scales it
+// shortcut: every request carries the pictures of the whole conversation (0.2 s each for a 9 MB one, 10 ms for a screenshot of a
+// user interface); shrink them here if long sessions with many photos get slow
+static tool_result read_image(const char *name, const char *t, size_t n, sb *disp) {
+    int w, h, big = n > 50000000; uint8_t *rgb = big ? NULL : vision_decode(t, n, &w, &h);
+    if (!rgb) return fail("%s is a binary file%s", name, big ? ", too large to be shown as a picture" : "");
+    free(rgb);
+    if (C.no_images) { tool_result r = fail("%s is a picture, and the model cannot see it: %s", name, C.no_images); sb_puts(disp, r.text); return r; }
+    size_t cap = (n + 2) / 3 * 4 + 1; char *b = malloc(cap);
+    if (!b || b64_ntop((const u_char *)t, n, b, cap) < 0) abort();
+    const char *mt = *t == '\x89' ? "image/png" : *t == '\xff' ? "image/jpeg" : *t == 'G' ? "image/gif" : *t == 'R' ? "image/webp" : "application/octet-stream";
+    tool_result r = ok(xasprintf("Picture, %d x %d pixels:", w, h));
+    r.images = jarr(); jappend(&r.images, image_block(mt, b)); free(b);
+    sb_printf(disp, "Read picture (%d x %d)", w, h);
+    return r;
+}
+
 // ---------------------------------------------------------------- Read, Write, Edit
 static tool_result t_read(const jv *in, sb *disp) {
     const char *fp = jgets(in, "file_path");
@@ -136,7 +167,7 @@ static tool_result t_read(const jv *in, sb *disp) {
     if (S_ISDIR(st.st_mode)) { tool_result r = fail("%s is a directory; use Bash ls or Glob to list it", p); free(p); return r; }
     size_t n; char *t = read_file(p, &n);
     if (!t) { tool_result r = fail("Cannot read %s", p); free(p); return r; }
-    if (memchr(t, 0, n < 8192 ? n : 8192)) { free(t); tool_result r = fail("%s is a binary file", p); free(p); return r; }
+    if (memchr(t, 0, n < 8192 ? n : 8192)) { tool_result r = read_image(p, t, n, disp); free(t); free(p); return r; }
     int off = jgeti(in, "offset", 1), lim = jgeti(in, "limit", 2000);
     if (off < 1) off = 1;
     if (lim < 1) lim = 2000;
@@ -230,15 +261,14 @@ static tool_result t_edit(const jv *in, sb *disp) {
     return ok(r.p);
 }
 
-// @file in a prompt: the file as Read gives it (Edit then needs no Read); NULL if not a readable text file here
-char *read_for_prompt(const char *path) {
+// (Edit then needs no Read.) The working directory confines the model, not the user, who may show a screenshot from the desktop;
+// text from outside stays out, as for Read
+tool_result read_for_prompt(const char *path, sb *disp) {
     char *p = abs_path(path);
-    int inside = path_inside_workdirs(p); free(p);
-    if (!inside) return NULL;
-    jv in = jobj(); jset(&in, "file_path", jstrv(path)); sb d = {0};
-    tool_result r = t_read(&in, &d); jfree(&in); free(d.p);
-    if (r.is_error) { free(r.text); return NULL; }
-    return r.text;
+    jv in = jobj(); jset(&in, "file_path", jstrv(p));
+    tool_result r = t_read(&in, disp); jfree(&in);
+    if (!r.is_error && !r.images.n && !path_inside_workdirs(p)) { free(r.text); disp->n = 0; r = fail("%s is outside the working directory", p); }
+    free(p); return r;
 }
 // the files under the working directory (rg: .gitignore applies), sorted; for @ completion
 static int cmp_str(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
@@ -440,6 +470,7 @@ static tool_result t_webfetch(const jv *in, sb *disp) {
     tui_busy("Fetching");
     int rc = http_get(url, &body, ct, sizeof ct, err, sizeof err);
     if (rc) { free(body.p); tool_result r = fail("Fetching %s failed: %s", url, err); free(url); return r; }
+    if (!strncmp(ct, "image/", 6) && !strstr(ct, "svg")) { tool_result r = read_image(url, body.p, body.n, disp); free(body.p); free(url); return r; }
     sb text = {0};
     if (strstr(ct, "html")) html_text(body.p, &text); else sb_put(&text, body.p, body.n);
     sb_printf(disp, "Received %.1f KB (%s)\n", body.n / 1024.0, ct);
@@ -604,10 +635,11 @@ tool_result tool_run(conv *cv, const char *name, const jv *input, int depth) {
                 sb_puts(&disp, t);
             }
         } else if (!strncmp(name, "mcp__", 5)) {
-            sb o = {0}; int rc = mcp_call(name, input, &o);
+            sb o = {0}; r.images = jarr(); int rc = mcp_call(name, input, &o, &r.images);
             truncate_middle(&o, MAX_RESULT);
             r.text = o.p ? o.p : xstrdup(""); r.is_error = rc != 0;
             sb_puts(&disp, r.text);
+            if (r.images.n) sb_printf(&disp, "%s[%d picture%s]", disp.n ? "\n" : "", r.images.n, r.images.n > 1 ? "s" : "");
         } else r = fail("No such tool: %s", name);
         if (g_interrupt && !r.stop) r.stop = 1;
     }

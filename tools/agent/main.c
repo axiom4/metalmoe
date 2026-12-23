@@ -10,6 +10,7 @@
 #include "agent.h"
 #include <curl/curl.h>
 #include <fcntl.h>
+#include <resolv.h>
 #include <signal.h>
 #include <sys/utsname.h>
 #include <time.h>
@@ -84,6 +85,16 @@ static void add_user(conv *cv, jv content_block) {
     jv m = jobj(), c = jarr(); jappend(&c, content_block);
     jset(&m, "role", jstrv("user")); jset(&m, "content", c);
     jappend(&cv->msgs, m);
+}
+static jv result_content(tool_result *t) {   // a tool result's content: its text, or with pictures a list of blocks; empties t
+    jv c = jstrv(t->text);
+    if (t->images.n) {
+        jfree(&c); c = jarr();
+        if (*t->text) jappend(&c, text_block(t->text));
+        for (int i = 0; i < t->images.n; i++) jappend(&c, jcopy(&t->images.a[i]));
+    }
+    jfree(&t->images); free(t->text); t->text = NULL;
+    return c;
 }
 static char *last_text(const conv *cv) {
     for (int i = cv->msgs.n - 1; i >= 0; i--) {
@@ -249,10 +260,9 @@ int conv_run(conv *cv) {
             if (!cv->depth && jgets(b, "name") && !strcmp(jgets(b, "name"), "TodoWrite")) todo_age = -1;   // this round: 0
             tool_result t = tool_run(cv, jgets(b, "name") ? jgets(b, "name") : "", in, cv->depth);
             jfree(&empty);
-            jset(&res, "content", jstrv(t.text));
+            jset(&res, "content", result_content(&t));
             if (t.is_error) jset(&res, "is_error", jboolv(1));
             jappend(&results, res);
-            free(t.text);
             if (t.stop) stopped = 1;
         }
         api_resp_free(&r);
@@ -338,6 +348,7 @@ static void replay(const jv *msgs) {
             else if (!strcmp(ty, "tool_use")) { sb t = {0}; tool_display(jgets(b, "name"), jget(b, "input"), &t); tui_add(E_TOOL, 0, t.p); free(t.p); }
             else if (!strcmp(ty, "tool_result")) {
                 jv *rc = jget(b, "content"); const char *s = rc && rc->t == J_STR ? rc->s : "";
+                if (rc && rc->t == J_ARR && rc->n) s = jgets(&rc->a[0], "text") ? jgets(&rc->a[0], "text") : "[picture]";   // see result_content
                 tui_add(jgetb(b, "is_error", 0) ? E_ERROR : E_RESULT, 0, s);
             }
         }
@@ -377,6 +388,9 @@ static void new_session(const char *source) {
     free(pending_ctx); pending_ctx = h.context ? xstrdup(h.context) : NULL;
     hook_out_free(&h);
 }
+static int is_command(const char *line) {   // /name, not the /path/of/a dropped file
+    return line[0] == '/' && line[1] && !memchr(line + 1, '/', strcspn(line + 1, " \n"));
+}
 static int slash(const char *line) {   // 1: handled; 0: not a command; -1: exit
     char name[64] = {0}; const char *args = "";
     size_t n = strcspn(line + 1, " \n"); if (n >= sizeof name) return 0;
@@ -389,7 +403,8 @@ static int slash(const char *line) {   // 1: handled; 0: not a command; -1: exit
         sb_puts(&o, "\nKeys: Enter send · Alt+Enter, Ctrl+J or \\ at the end: new line · Esc: interrupt · Shift+Tab: permission mode\n"
                     "Ctrl+O: expand tool results · Ctrl+T: reasoning sidebar (wheel over it scrolls) · PgUp/PgDn, wheel: scroll · Up/Down: history · Ctrl+C twice or Ctrl+D: quit\n"
                     "Ctrl+R: search the prompt history · Ctrl+F: find in the transcript · drag with the mouse: copy (pbcopy)\n"
-                    "@ then a path: attach a file (Tab or Enter picks) · Tab: complete a command · Esc Esc on an empty input: rewind\n"
+                    "@ then a path: attach a file (Tab or Enter picks) · drop a picture on the terminal, or @ its path: show it to the model\n"
+                    "Tab: complete a command · Esc Esc on an empty input: rewind\n"
                     "Typing while the model works queues the message (Up takes the last one back to edit).");
     } else if (!strcmp(name, "clear")) { new_session("clear"); tui_clear(); sb_puts(&o, "New conversation."); }
     else if (!strcmp(name, "compact")) { compact(&MAIN, args, 0); session_save(&MAIN.msgs, &g_todos); }
@@ -490,16 +505,34 @@ static char *git_branch(void) {
     proc_res_free(&r);
     return b;
 }
-// @path tokens: the files' contents go with the prompt, as if read with Read
-static void attach_files(const char *text, sb *o) {
-    for (const char *s = text; (s = strchr(s, '@')); s++) {
-        if (s > text && !strchr(" \t\n(", s[-1])) continue;
-        size_t n = strcspn(s + 1, " \t\n,;)\"'`");
-        while (n && strchr(".:?!", s[n])) n--;   // sentence punctuation after the path
-        if (!n) continue;
-        char *p = strndup(s + 1, n), *t = read_for_prompt(p);
-        if (t) { sb_printf(o, "Called the Read tool with the following input: {\"file_path\":\"%s\"}\nResult of calling the Read tool:\n%s\n", p, t); char *m = xasprintf("Read %s (attached)", p); tui_add(E_RESULT, 0, m); free(m); }
-        free(p); free(t);
+static int picture_name(const char *p) {
+    static const char *ext[] = { ".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".heif", ".tif", ".tiff", ".bmp", NULL };
+    const char *d = strrchr(p, '.');
+    for (int i = 0; d && ext[i]; i++) if (!strcasecmp(d, ext[i])) return 1;
+    return 0;
+}
+// the files a prompt names go with it, as if read with Read: @path, or a picture's absolute path without @ (dropped on the
+// terminal, which writes \ before a blank in the name, or quotes the path)
+static void attach_files(const char *text) {
+    for (const char *s = text, *e; *s; s = e) {
+        int at = *s == '@'; const char *a = s + at; char q = *a == '"' || *a == '\'' ? *a++ : 0;
+        e = s + 1;
+        if ((s > text && !strchr(" \t\n(", s[-1])) || (!at && *a != '/' && strncmp(a, "~/", 2))) continue;
+        sb p = {0};
+        for (e = a; *e && (q ? *e != q : !strchr(" \t\n,;)\"'`", *e)); e++) { if (*e == '\\' && e[1] && q != '\'') e++; sb_put(&p, e, 1); }
+        while (!q && p.n && strchr(".:?!", p.p[p.n - 1])) p.p[--p.n] = 0;   // sentence punctuation after the path
+        if (p.n && (at || picture_name(p.p))) {
+            sb d = {0}; tool_result r = read_for_prompt(p.p, &d);
+            if (!r.is_error || d.n) {   // an error to show: a picture the model cannot see; after the others, no file was meant
+                char *m = xasprintf("<system-reminder>\nCalled the Read tool with the following input: {\"file_path\":\"%s\"}\n"
+                                    "Result of calling the Read tool:\n%s\n</system-reminder>", p.p, r.text);
+                add_user(&MAIN, text_block(m)); free(m);
+                for (int i = 0; i < r.images.n; i++) add_user(&MAIN, jcopy(&r.images.a[i]));
+                m = xasprintf("Read %s (attached)", p.p); tui_add(r.is_error ? E_ERROR : E_RESULT, 0, r.is_error ? d.p : m); free(m);
+            }
+            jfree(&r.images); free(r.text); free(d.p);
+        }
+        free(p.p);
     }
 }
 // shown: the transcript's text for the prompt ("": none); returns conv_run's result, -1 when a hook blocks the prompt
@@ -512,12 +545,12 @@ static int run_prompt(const char *text, const char *shown) {
     add_user(&MAIN, text_block(text));
     sb rem = {0};
     if (pending_ctx) { sb_printf(&rem, "%s\n", pending_ctx); free(pending_ctx); pending_ctx = NULL; }
-    if (!shown) attach_files(text, &rem);
     if (h.context) sb_printf(&rem, "%s\n", h.context);
     if (C.mode == MODE_PLAN) sb_puts(&rem, "Plan mode is active: do not change files or run commands that change anything. Research with "
                                             "read-only tools, then present the plan with ExitPlanMode and wait for approval.\n");
     if (rem.n) { char *t = xasprintf("<system-reminder>\n%s</system-reminder>", rem.p); add_user(&MAIN, text_block(t)); free(t); }
     free(rem.p);
+    if (!shown || *shown) attach_files(shown ? shown : text);   // from what the user typed, also after a /command
     hook_out_free(&h);
     g_interrupt = 0;
     int rc = conv_run(&MAIN);
@@ -546,11 +579,11 @@ static void run_loop(const char *goal, const char *shown) {
                            "without asking the user anything; decide reasonable details yourself. Verify the result (build, tests, "
                            "running it). When the goal is complete and verified, end your last message with the line GOAL COMPLETE. "
                            "If it cannot be done, end with GOAL BLOCKED: and the reason.\n</system-reminder>", goal);
-    int idle = 0;
+    int idle = 0; char *user = xstrdup(shown);   // what the user typed for this turn
     for (int it = 1; it <= LOOP_MAX; it++) {
         int start = MAIN.msgs.n;
-        int rc = run_prompt(text, it == 1 ? shown : "");
-        free(text); text = NULL;
+        int rc = run_prompt(text, user ? user : "");
+        free(text); free(user); text = user = NULL;
         if (rc) { tui_notice("Loop stopped after %d turn%s%s.", it, it > 1 ? "s" : "", rc == -2 ? " (interrupted)" : ""); return; }
         char *last = last_text(&MAIN);
         int done = last && strstr(last, "GOAL COMPLETE"), blocked = last && strstr(last, "GOAL BLOCKED");
@@ -558,14 +591,13 @@ static void run_loop(const char *goal, const char *shown) {
         if (done || blocked) { tui_notice("Loop: goal %s after %d turn%s.", done ? "complete" : "blocked", it, it > 1 ? "s" : ""); return; }
         idle = tool_calls_since(start) ? 0 : idle + 1;
         if (idle >= 2) { tui_notice("Loop stopped: two turns without any tool call and no GOAL COMPLETE."); return; }
-        char *user = tui_take_queued();   // messages typed meanwhile go with the next turn
+        if (it == LOOP_MAX) break;
+        user = tui_take_queued();   // messages typed meanwhile go with the next turn
         tui_notice("Loop: turn %d of at most %d · Esc stops", it + 1, LOOP_MAX);
         text = xasprintf("%s%s<system-reminder>\nAutonomous mode, turn %d: the goal is not marked complete. Goal: %s\n"
                          "Check what is left, do it, and verify it. End with GOAL COMPLETE when done, or GOAL BLOCKED: and the "
                          "reason.\n</system-reminder>", user ? user : "", user ? "\n\n" : "", it + 1, goal);
-        if (user) { tui_add(E_USER, 0, user); free(user); }
     }
-    free(text);
     tui_notice("Loop stopped after %d turns (the limit).", LOOP_MAX);
 }
 
@@ -715,6 +747,38 @@ static int selftest(void) {
     r = tool_run(&cv, "Glob", &g, 0); CHECK(!r.is_error && strstr(r.text, "f.txt"), "glob"); free(r.text);
     jv gr = jobj(); jset(&gr, "pattern", jstrv("x")); jset(&gr, "output_mode", jstrv("content"));
     r = tool_run(&cv, "Grep", &gr, 0); CHECK(!r.is_error && strstr(r.text, ":1:x"), "grep"); free(r.text);
+    // pictures: from Read, in a prompt, from an MCP server. 2 x 1 pixels, to be turned upright (EXIF): 1 x 2
+    static const char PNG[] = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAGmVYSWZJSSoACAAAAAEAEgEDAAEAAAAGAAAAAAAAALdIESkAAAANSURBVHjaY/jPAAT/AQcAAf89fYxJAAAAAElFTkSuQmCC";
+    u_char png[128]; int np = b64_pton(PNG, png, sizeof png);
+    char out[] = "/tmp/mmagent-XXXXXX"; if (!mkdtemp(out)) return 1;   // outside the working directory
+    char *pic = xasprintf("%s/my shot.png", real), *pic2 = xasprintf("%s/out side.png", out), *txt = xasprintf("%s/t.txt", out);
+    write_file(pic, (char *)png, np); write_file(pic2, (char *)png, np); write_file(txt, "secret\n", 7);
+    jv ps = jobj(); jset(&ps, "file_path", jstrv("my shot.png"));
+    r = tool_run(&cv, "Read", &ps, 0);
+    CHECK(!r.is_error && r.images.n == 1 && !strcmp(jgets(jget(&r.images.a[0], "source"), "data"), PNG), "read a picture");
+    jv rc = result_content(&r); CHECK(rc.t == J_ARR && rc.n == 2 && strstr(jgets(&rc.a[0], "text"), "1 x 2"), "a picture's result, upright"); jfree(&rc);
+    C.no_images = "no encoder"; r = tool_run(&cv, "Read", &ps, 0); CHECK(r.is_error && strstr(r.text, "no encoder"), "no encoder"); free(r.text);
+    MAIN.msgs = jarr(); attach_files("@my\\ shot.png @nothing.png");   // the model is told, too
+    jv *mc = jget(&MAIN.msgs.a[0], "content"); CHECK(mc->n == 1 && strstr(jgets(&mc->a[0], "text"), "no encoder"), "attached without an encoder");
+    C.no_images = NULL; jfree(&MAIN.msgs); MAIN.msgs = jarr();
+    char *pt = xasprintf("%s/out\\ side.png '%s/out side.png' (@my\\ shot.png), @f.txt. @%s/t.txt %s/t.txt a@f.txt", out, out, out, out);
+    attach_files(pt); free(pt);
+    mc = jget(&MAIN.msgs.a[0], "content"); sb kinds = {0};   // three times a label and its picture, then f.txt
+    for (int i = 0; i < mc->n; i++) sb_put(&kinds, jgets(&mc->a[i], "type"), 1);
+    char *all = jdump(mc);
+    CHECK(!strcmp(kinds.p, "tititit") && strstr(jgets(&mc->a[6], "text"), "     1\tx"), "attachments");
+    CHECK(!strstr(all, "secret"), "text outside is not attached"); free(all); free(kinds.p);
+    jfree(&MAIN.msgs); MAIN.msgs = jarr();
+    CHECK(is_command("/help") && is_command("/compact keep a/b") && !is_command("/Users/me/a.png what is it?"), "a dropped path is no command");
+    char *sh = xasprintf("read a; echo '{\"id\": 1, \"result\": {}}'; read b; read c; echo '{\"id\": 2, \"result\": {\"tools\": [{\"name\": \"shot\"}]}}'; "
+                         "read d; echo '{\"id\": 3, \"result\": {\"content\": [{\"type\": \"image\", \"mimeType\": \"image/png\", \"data\": \"%s\"}, "
+                         "{\"type\": \"text\", \"text\": \"done\"}]}}'", PNG);
+    jv ms = jobj(), m1 = jobj(), ma = jarr(), none = jobj();
+    jappend(&ma, jstrv("-c")); jappend(&ma, jstrv(sh)); jset(&m1, "command", jstrv("/bin/sh")); jset(&m1, "args", ma); jset(&ms, "t", m1);
+    jset(&C.settings, "mcpServers", ms); mcp_start();
+    r = tool_run(&cv, "mcp__t__shot", &none, 0); CHECK(!r.is_error && !strcmp(r.text, "done") && r.images.n == 1, "a picture from MCP");
+    jfree(&r.images); free(r.text); free(sh); mcp_stop();
+    unlink(pic2); unlink(txt); rmdir(out); free(pic); free(pic2); free(txt); jfree(&ps);
     // a PreToolUse hook that blocks
     jv hk = jobj(), hl = jarr(), grp = jobj(), hs = jarr(), one = jobj();
     jset(&one, "type", jstrv("command")); jset(&one, "command", jstrv("echo no edits here >&2; exit 2"));
@@ -787,6 +851,7 @@ int main(int argc, char **argv) {
         MAIN.system = build_system(NULL);
         MAIN.tools = tools_schema(0, NULL);
         add_user(&MAIN, text_block(prompt.p));
+        attach_files(prompt.p);
         int rc = conv_run(&MAIN);
         char *t = last_text(&MAIN);   // the final answer only
         if (t) printf("%s\n", t);
@@ -820,7 +885,7 @@ int main(int argc, char **argv) {
         char *line = tui_input();
         if (!line) break;
         if (tui_rewind) { tui_rewind = 0; free(line); rewind_dialog(); continue; }
-        if (line[0] == '/' && line[1] && line[1] != '/') {
+        if (is_command(line)) {
             int r = slash(line);
             if (r < 0) { free(line); break; }
             if (r) { free(line); continue; }

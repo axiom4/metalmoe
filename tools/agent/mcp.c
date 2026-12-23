@@ -274,7 +274,7 @@ void mcp_start(void) {
 void mcp_tools(jv *tools) {
     for (int i = 0; i < NSV; i++) if (SV[i].ok) for (int k = 0; k < SV[i].schemas.n; k++) jappend(tools, jcopy(&SV[i].schemas.a[k]));
 }
-int mcp_call(const char *name, const jv *args, sb *out) {
+int mcp_call(const char *name, const jv *args, sb *out, jv *images) {
     for (int i = 0; i < NSV; i++) for (int k = 0; k < SV[i].nt; k++) if (!strcmp(SV[i].t[k].name, name)) {
         srv *s = &SV[i];
         if (!s->ok) { sb_printf(out, "MCP server %s is not connected: %s", s->name, s->err); return -1; }
@@ -283,8 +283,9 @@ int mcp_call(const char *name, const jv *args, sb *out) {
         if (!r) { sb_printf(out, "MCP call failed: %s", g_interrupt ? "interrupted by the user" : s->err); return -1; }
         jv *res = jget(r, "result"), *c = jget(res, "content");
         for (int j = 0; c && c->t == J_ARR && j < c->n; j++) {
-            const char *ty = jgets(&c->a[j], "type");
-            if (j) sb_puts(out, "\n");
+            const char *ty = jgets(&c->a[j], "type"), *data = jgets(&c->a[j], "data"), *mt = jgets(&c->a[j], "mimeType");
+            if (ty && !strcmp(ty, "image") && data && !C.no_images) { jappend(images, image_block(mt ? mt : "image/png", data)); continue; }
+            if (out->n) sb_puts(out, "\n");
             if (ty && !strcmp(ty, "text")) sb_puts(out, jgets(&c->a[j], "text") ? jgets(&c->a[j], "text") : "");
             else if (ty && !strcmp(ty, "resource")) { const char *tx = jgets(jget(&c->a[j], "resource"), "text"); sb_puts(out, tx ? tx : "[resource]"); }
             else sb_printf(out, "[%s content not shown]", ty ? ty : "unknown");

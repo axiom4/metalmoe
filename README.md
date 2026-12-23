@@ -130,12 +130,13 @@ Recommended settings, on a 36 GB machine:
   control tokens, so a file that contains `<|im_end|>` stays text. Images (with `-v`) become
   `<|vision_start|>`, one `<|image_pad|>` per 32x32-pixel cell, `<|vision_end|>`, as the template writes them;
   documents and images without `-v` become a placeholder.
-- **Images**: decoded with ImageIO (any format it reads, over white when transparent), resized as Qwen-VL does
-  (sides multiples of 32, aspect kept, 8 to 1024 cells: `METALMOE_IMG_MIN_TOKENS`, `METALMOE_IMG_MAX_TOKENS`) and encoded
-  on the CPU ([src/vision.c](src/vision.c), about 2.5 s for 300 cells) only when the prompt cache does not already
-  hold them. Their rows replace the token embeddings of the cells, which take M-RoPE positions (t, t + row,
-  t + column); the text after the image continues at t + max(columns, rows). The prompt cache keys each cell by the
-  image's content, so a different picture at the same place is evaluated again.
+- **Images**: decoded with ImageIO (any format it reads, over white when transparent, a photo turned upright as its EXIF
+  orientation says), resized as Qwen-VL does (sides multiples of 32, aspect kept, 8 to 1024 cells:
+  `METALMOE_IMG_MIN_TOKENS`, `METALMOE_IMG_MAX_TOKENS`) and encoded on the CPU ([src/vision.c](src/vision.c), about 2.5
+  s for 300 cells) only when the prompt cache does not already hold them. Their rows replace the token embeddings of the
+  cells, which take M-RoPE positions (t, t + row, t + column); the text after the image continues at t + max(columns,
+  rows). The prompt cache keys each cell by the image's content, so a different picture at the same place is evaluated
+  again.
 - **Compaction**: a request carrying Claude Code's summary instructions gets no thinking (its `<analysis>` block is
   the reasoning) and a note at the end of the prompt asking for a short summary without code, so it ends well inside
   `max_tokens` (a summary cut there is discarded by Claude Code). The cached conversation still matches.
@@ -214,12 +215,12 @@ metalmoe_agent -p "what does main.c do?"      # one answer on stdout
 metalmoe_agent -c                             # continue the last session here;  -r [id]: resume one
 ```
 
-- **Model**: `-m`, else `$METALMOE_AGENT_MODEL`, else qwen (with the MTP file and `METALMOE_EXPERT_CACHE_GB=auto`); the
-  context is `CLAUDE_CODE_MAX_CONTEXT_TOKENS` (131072), the output limit `CLAUDE_CODE_MAX_OUTPUT_TOKENS` (32000;
-  compaction starts at window − limit − 13k, about 86k), snapshots in `~/.cache/metalmoe` (`-inkling`, `-glimmer`,
-  `-mistral` for those models), web search with `METALMOE_SEARXNG=url`. It refuses to start while a `metalmoe_server`
-  runs (two models do not fit in 36 GB). The engine's log lines go to `~/.metalmoe/logs/engine.log`.
-  `--url http://127.0.0.1:8090` uses a running server instead.
+- **Model**: `-m`, else `$METALMOE_AGENT_MODEL`, else qwen (with the MTP file, the image encoder's and
+  `METALMOE_EXPERT_CACHE_GB=auto`); the context is `CLAUDE_CODE_MAX_CONTEXT_TOKENS` (131072), the output limit
+  `CLAUDE_CODE_MAX_OUTPUT_TOKENS` (32000; compaction starts at window − limit − 13k, about 86k), snapshots in
+  `~/.cache/metalmoe` (`-inkling`, `-glimmer`, `-mistral` for those models), web search with `METALMOE_SEARXNG=url`. It
+  refuses to start while a `metalmoe_server` runs (two models do not fit in 36 GB). The engine's log lines go to
+  `~/.metalmoe/logs/engine.log`. `--url http://127.0.0.1:8090` uses a running server instead.
 - **Screen**: the alternate screen with a scrollable transcript (PgUp/PgDn, mouse wheel), streamed markdown
   (headings, nested and task lists, quotes, links, tables drawn with borders, fenced code highlighted for C-like
   languages, Python, shell, JSON and diffs), Edit and Write shown as diffs with line numbers on green and red, long tool
@@ -243,6 +244,13 @@ metalmoe_agent -c                             # continue the last session here; 
   `run_in_background` with BashOutput and KillShell), Glob and Grep (ripgrep), WebFetch (the page as text, then a
   short question to the model), the server's web search, TodoWrite, Task (subagents, `general-purpose` or
   custom), AskUserQuestion, ExitPlanMode, and MCP tools.
+- **Pictures** (qwen, with its `mmproj` file in `models/`): Read shows an image file to the model (PNG, JPEG, GIF, WebP,
+  HEIC, whatever ImageIO decodes; the first frame of an animation), as WebFetch does with an image's URL and MCP tools
+  with the images they return. In a prompt, also after `/loop` or a custom command, `@picture.png` attaches it, and so
+  does a picture dropped on the terminal, which writes its absolute path (names with blanks escaped or quoted). A
+  picture named by the user can be anywhere, e.g. a screenshot on the desktop; the model's own Read stays inside the
+  working directory. Sessions keep the pictures, so a resumed one still sees them. With another model, or without the
+  file, Read and the prompt say that the model cannot see it; with `--url` it is the server that needs `-v`.
 - **Autonomous**: tool calls run without asking (mode bypassPermissions, "auto"); `permissions.deny` rules stop them,
   e.g. `"deny": ["Bash(npm publish:*)", "WebFetch"]`. Shift+Tab cycles auto, plan (read-only until the plan is
   approved), ask before each change, accept edits; `defaultMode` in the settings changes the start. Rules:
@@ -272,7 +280,7 @@ metalmoe_agent -c                             # continue the last session here; 
   /init /loop /status /exit`.
 - **Sessions**: saved after each turn in `~/.metalmoe/sessions/<directory>/<id>.json`. Near the window's end
   (window − output limit − 13k) the conversation is summarized with the request the server recognizes as a compaction.
-- Not done: images and PDFs in Read, notebooks, restoring files on rewind, OAuth for MCP servers.
+- Not done: PDFs in Read, pasting a picture from the clipboard, notebooks, restoring files on rewind, OAuth for MCP servers.
 
 ## Source map
 
@@ -783,7 +791,7 @@ Most tests take the first model shard; the ones marked llama.cpp need it install
 | `sample_test` | `metalmoe_sample`: frequencies follow softmax(logits / t) (chi-square), determinism, min-p, top-k and top-p cuts, no model |
 | `snap_test model [mtp]` | snapshot restore without and with K/V rows and through a file: bit-identical logits; a truncated file is refused |
 | `metalmoe_server --selftest` | chat template rendering vs Jinja, tool-call, thinking and stop-sequence stream parsing, domain filter, no model |
-| `metalmoe_agent --selftest` | SSE parsing, permission rules, file tools, Bash directory, Glob, Grep, a blocking hook, no server |
+| `metalmoe_agent --selftest` | SSE parsing, permission rules, file tools, Bash directory, Glob, Grep, pictures (Read, attached to a prompt, from an MCP server), a blocking hook, no server |
 | `gpu_bench model [n]` | decode speed and GPU time per token |
 | `split_bench model file` | decode attention split-K settings at long context |
 | `tok_test model [files]` | tokenizer vs llama.cpp (llama.cpp) |
@@ -846,12 +854,14 @@ Environment variables:
   forward pass: each worker costs its own K/V and scratch, and at this machine's swap (36 of 38 GB used) two workers
   paged so hard that the GPU reset command buffers (`kIOGPUCommandBufferCallbackErrorInnocentVictim`) and a request
   failed. Top-p looks at the 1024 most likely tokens at most.
-- **Images**: the encoder runs on the CPU (f32, Accelerate): seconds per picture, and its attention memory grows with
-  the square of the cells (64 MB per head at 1024 cells, 4096 patches), hence the 1024-cell default. Only the GPU
+- **Images**: `url` sources are not fetched. Every request decodes all the conversation's pictures again, also those in
+  the prompt cache (10 ms for a screenshot of a user interface, 0.2 s for a 9 MB PNG). Qwen4's encoder runs on the CPU
+  (f32, Accelerate): 5 s for a picture of 620 cells, 6 to 8 s for one of 1008, and its attention memory grows with the
+  square of the cells (64 MB per head at 1024 cells, 4096 patches), hence the 1024-cell default. Only the GPU
   path takes images; the CPU reference has plain rope. The MTP layer drafts after an image cell from the image_pad
   embedding, not the image row (fewer accepted drafts there, never different tokens). A GPU-failure replay after a
   snapshot restored from another conversation (or from disk) no longer has that conversation's pictures and replays
-  their cells as text. `url` image sources are not fetched.
+  their cells as text.
 - **Web search**: results are SearXNG's title, URL and snippet (the pages are not read); the settings enable bing,
   brave, duckduckgo, mojeek, startpage and wikipedia, of which bing, brave and duckduckgo answered here (qwant,
   yahoo and Google CSE failed TLS checks from the container). Queries leave the machine through those engines.
