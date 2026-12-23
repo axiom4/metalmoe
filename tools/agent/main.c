@@ -13,6 +13,8 @@
 #include <fcntl.h>
 #include <resolv.h>
 #include <signal.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
@@ -765,6 +767,22 @@ static int selftest(void) {
     r = tool_run(&cv, "Edit", &e, 0); CHECK(!r.is_error, "replace_all"); free(r.text);
     char *fp = xasprintf("%s/f.txt", real), *body = read_file(fp, NULL);
     CHECK(body && !strcmp(body, "one\n2\n2\n"), "edit result"); free(body);
+    // files are replaced whole or not at all; their mode and a symlink stay
+    struct stat fs; struct rlimit lim, small; char *lp = xasprintf("%s/link", real), *big = calloc(1, 70000); memset(big, 'x', 69999);
+    chmod(fp, 0750); if (symlink("f.txt", lp)) {}
+    CHECK(!write_file(lp, "new\n", 4) && !lstat(lp, &fs) && S_ISLNK(fs.st_mode) && !stat(fp, &fs) && (fs.st_mode & 0777) == 0750, "write through a symlink");
+    signal(SIGXFSZ, SIG_IGN); getrlimit(RLIMIT_FSIZE, &lim); small = lim; small.rlim_cur = 4096; setrlimit(RLIMIT_FSIZE, &small);
+    CHECK(write_file(fp, big, 69999), "a write that fails"); setrlimit(RLIMIT_FSIZE, &lim);
+    body = read_file(fp, NULL); CHECK(body && !strcmp(body, "new\n"), "the old content after it"); free(body);
+    chmod(fp, 0400); CHECK(write_file(fp, "x", 1), "a read-only file"); chmod(fp, 0644);
+    unlink(lp); if (symlink("/tmp/mmagent-selftest-nothing", lp)) {}
+    CHECK(!write_file(lp, "x", 1) && access("/tmp/mmagent-selftest-nothing", F_OK), "a symlink to nothing is not followed"); unlink(lp); free(lp);
+    // Edit leaves a file with zero bytes alone
+    big[60000] = 0; big[20000] = '\n'; char *bp = xasprintf("%s/big", real); write_file(bp, big, 69999);
+    jv br = jobj(); jset(&br, "file_path", jstrv("big")); r = tool_run(&cv, "Read", &br, 0); free(r.text);
+    jset(&br, "old_string", jstrv("\n")); jset(&br, "new_string", jstrv("\n\n"));
+    r = tool_run(&cv, "Edit", &br, 0); CHECK(r.is_error && !stat(bp, &fs) && fs.st_size == 69999, "Edit leaves it alone"); free(r.text);
+    jfree(&br); unlink(bp); free(bp); free(big);
     sleep(1); write_file(fp, "changed\n", 8);
     jset(&e, "old_string", jstrv("changed")); jset(&e, "new_string", jstrv("x"));
     r = tool_run(&cv, "Edit", &e, 0); CHECK(r.is_error && strstr(r.text, "modified since"), "stale file"); free(r.text);

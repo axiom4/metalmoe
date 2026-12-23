@@ -236,7 +236,7 @@ static tool_result t_write(const jv *in, sb *disp) {
     const char *why = stale(p);
     if (why) { free(p); return fail("%s", why); }
     struct stat st; int existed = !stat(p, &st);
-    if (write_file(p, c, strlen(c))) { tool_result r = fail("Cannot write %s: %s", p, strerror(errno)); free(p); return r; }
+    if (write_file(p, c, jget(in, "content")->len)) { tool_result r = fail("Cannot write %s: %s", p, strerror(errno)); free(p); return r; }
     seen_set(p);
     int lines = 0; for (const char *s = c; *s; s++) lines += *s == '\n';
     if (*c && c[strlen(c) - 1] != '\n') lines++;
@@ -265,6 +265,7 @@ static tool_result t_edit(const jv *in, sb *disp) {
     if (why) { free(p); return fail("%s", why); }
     size_t n; char *t = read_file(p, &n);
     if (!t) { tool_result r = fail("File does not exist: %s", p); free(p); return r; }
+    if (memchr(t, 0, n)) { tool_result r = fail("%s has zero bytes in it: it is not a text file, and Edit would lose what follows them", p); free(t); free(p); return r; }
     size_t occ = count_occ(t, os);
     if (!occ) { free(t); free(p); return fail("String to replace not found in file. It must match exactly, including whitespace and indentation."); }
     int all = jgetb(in, "replace_all", 0);

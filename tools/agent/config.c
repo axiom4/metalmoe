@@ -84,14 +84,25 @@ int mkdirs(const char *dir) {
     int r = mkdir(d, 0755) && errno != EEXIST ? -1 : 0;
     free(d); return r;
 }
+// through a file beside it: a full disk or a kill leaves the old content. A symlink to a file stays; one to nothing is replaced,
+// not followed
 int write_file(const char *path, const char *s, size_t n) {
-    char *d = xstrdup(path), *sl = strrchr(d, '/');
+    char *d = xstrdup(path), *sl = strrchr(d, '/'), real[4096]; struct stat st;
     if (sl && sl != d) { *sl = 0; mkdirs(d); }
     free(d);
-    FILE *f = fopen(path, "wb");
-    if (!f) return -1;
-    int ok = fwrite(s, 1, n, f) == n;
-    return fclose(f) == 0 && ok ? 0 : -1;
+    const char *to = realpath(path, real) ? real : path;
+    int old = !stat(to, &st);
+    if (old && access(to, W_OK)) return -1;
+    char *tmp = xasprintf("%s.%d.tmp", to, (int)getpid()); unlink(tmp);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0666);
+    if (fd >= 0 && old) fchmod(fd, st.st_mode & 07777);
+    FILE *f = fd < 0 ? NULL : fdopen(fd, "wb");
+    int ok = f && fwrite(s, 1, n, f) == n;
+    if (f && fclose(f)) ok = 0;
+    if (ok && rename(tmp, to)) ok = 0;
+    if (!ok) { int e = errno; unlink(tmp); errno = e; }
+    free(tmp);
+    return ok ? 0 : -1;
 }
 // keeps the head and the tail: errors usually sit at the end of a long output
 void truncate_middle(sb *s, size_t max) {

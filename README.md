@@ -259,7 +259,8 @@ metalmoe_agent -c                             # continue the last session here; 
 - **Tools**: Read, Write, Edit (a Read first, and refused when the file changed since), Bash (the directory persists;
   `run_in_background` with BashOutput and KillShell), Glob and Grep (ripgrep), WebFetch (the page as text, then a
   short question to the model), the server's web search, TodoWrite, Task (subagents, `general-purpose` or
-  custom), AskUserQuestion, ExitPlanMode, and MCP tools.
+  custom), AskUserQuestion, ExitPlanMode, and MCP tools. Edit refuses files with zero bytes. Write and Edit replace the
+  file in one step, so a full disk leaves the old one.
 - **Pictures** (every model, with its `mmproj` file in `models/`): Read shows an image file to the model (PNG, JPEG,
   GIF, WebP, HEIC, whatever ImageIO decodes; the first frame of an animation), as WebFetch does with an image's URL and
   MCP tools with the images they return. In a prompt, also after `/loop` or a custom command, `@picture.png` attaches

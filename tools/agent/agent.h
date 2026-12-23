@@ -24,7 +24,7 @@ jv *jparse_str(const char *s);                // NULL if invalid; free with jfre
 void jfree_p(jv *v);
 char *jdump(const jv *v);                     // malloc'd
 char *read_file(const char *path, size_t *n); // malloc'd, NUL-terminated; NULL on error
-int write_file(const char *path, const char *s, size_t n);   // creates parent directories
+int write_file(const char *path, const char *s, size_t n);   // creates parent directories; all or nothing
 int mkdirs(const char *dir);
 char *xstrdup(const char *s);
 char *xasprintf(const char *f, ...);
