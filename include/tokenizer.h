@@ -12,4 +12,5 @@ int tok_encode(const tokenizer *t, const char *text, int len, int32_t *out, int 
 int tok_piece(const tokenizer *t, int32_t id, char *buf, int cap);
 int tok_n_vocab(const tokenizer *t);
 int tok_is_eog(const tokenizer *t, int32_t id);
+int tok_is_control(const tokenizer *t, int32_t id);   // like <|im_start|>: recognised only with parse_special
 int32_t tok_find(const tokenizer *t, const char *s);  // exact token string lookup (mapped form), -1 if absent

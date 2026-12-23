@@ -6,11 +6,12 @@
 // queue. The prompt follows the GGUF's chat template; tool calls use its XML format and come back as tool_use blocks.
 // The web search server tool (Claude Code's WebSearch) runs here, on a SearXNG instance (-w): the model calls it,
 // the results go back to it as a tool turn and to the client as web_search_tool_result blocks, and it goes on.
-// Prompt cache: the engine keeps the last conversation, and a request that extends it evaluates only the new tokens.
-// Checkpoints at message boundaries (the last at the end of the prompt) rewind a reply whose re-rendering tokenizes
-// differently, or a history changed after them. The last NSTASH long prefixes are kept with their K/V rows:
-// conversations left for another one (Claude Code's short side requests do not cost the main one its prefill) and
-// the system prompt with the tools, also on disk with -s (a new session, even after a restart, starts after it).
+// Prompt cache: the engine keeps the last conversation, and a request that extends it evaluates only the new tokens. The
+// prompt is compared as text: the reply keeps the tokens the model wrote, also when rendering it again splits it in others.
+// Checkpoints at message boundaries (the last at the end of the prompt) rewind a history changed after them. The last
+// NSTASH long prefixes are kept with their K/V rows: conversations left for another one (Claude Code's short side requests
+// do not cost the main one its prefill) and the system prompt with the tools, also on disk with -s (a new session, even
+// after a restart, starts after it).
 // The model is Qwen4 (metalmoe), Muse Glimmer, Mistral 5 or Inkling 2 (inkling2_loop), told apart by the GGUF's
 // architecture; each has its own template and output format. For speculative decoding Inkling takes its DSpark drafter
 // (Inkling-2-Mini's mtp.safetensors) in place of the MTP GGUF; Glimmer takes no file (n-gram drafts).
@@ -109,6 +110,37 @@ static void sys_text(const jv *sys, sb *s) {
         if (s->n) sb_puts(s, "\n\n");
         sb_puts(s, x);
     }
+}
+
+// The calls written here, with their input as the model put it: Claude Code sends an Edit back with its members in another
+// order and "replace_all": false added, and other text would be evaluated again
+enum { NWROTE = 4096 };   // more than a conversation holds: a call that leaves the table costs what follows it
+static struct { char id[32]; jv in; } wrote[NWROTE];
+static int nwrote;
+static void wrote_add(const char *id, const sb *in) {
+    int k = nwrote++ % NWROTE;
+    jfree(&wrote[k].in);
+    snprintf(wrote[k].id, sizeof wrote[k].id, "%s", jparse_all(in->p, in->n, &wrote[k].in) ? "" : id);
+}
+static int same_json(const jv *a, const jv *b) {
+    sb x = {0}, y = {0};
+    jw(&x, a); jw(&y, b);
+    int r = x.n == y.n && !memcmp(x.p, y.p, x.n);
+    free(x.p); free(y.p);
+    return r;
+}
+// the input of a tool_use block: the model's own when the client's has the same members, and besides them only false or null
+static const jv *past_input(const jv *blk) {
+    static int next;   // a conversation's calls follow one another in the table
+    const jv *in = jget(blk, "input"), *w = NULL; const char *id = jgets(blk, "id");
+    for (int i = 0; id && *id && i < NWROTE && !w; i++) {
+        int k = (next + i) % NWROTE;
+        if (!strcmp(wrote[k].id, id)) w = &wrote[k].in, next = k + 1;
+    }
+    if (!w || w->t != J_OBJ || !in || in->t != J_OBJ) return in;
+    for (int i = 0; i < w->n; i++) { const jv *v = jget(in, w->k[i]); if (!v || !same_json(v, &w->a[i])) return in; }
+    for (int i = 0; i < in->n; i++) if (in->a[i].t != J_FALSE && in->a[i].t != J_NULL && !jget(w, in->k[i])) return in;
+    return w;
 }
 
 static void user_turn(rnd *r, sb *u, int *open) {
@@ -311,7 +343,7 @@ static void render(rnd *r, const jv *req, const char *effort) {
             ctl(r, "<|im_start|>assistant\n<think>"); dat_trim(r, think.p, think.n); ctl(r, "</think>");
             dat_trim(r, text.p, text.n);
             for (int b = 0; c && c->t == J_ARR && b < c->n; b++) {
-                const jv *blk = &c->a[b], *in = jget(blk, "input");
+                const jv *blk = &c->a[b], *in = past_input(blk);
                 const char *ty = jgets(blk, "type"), *name = jgets(blk, "name");
                 if (!ty || strcmp(ty, "tool_use") || !name) continue;
                 ctl(r, "<tool_call>\n<function="); dat(r, name, strlen(name)); ctl(r, ">\n");
@@ -437,7 +469,7 @@ static void render_ink(rnd *r, const jv *req, const char *effort) {
                 if (ty && !strcmp(ty, "text")) { jv one = { .t = J_ARR, .n = 1, .a = &c->a[b] }; ink_parts(r, "<|message_model|>", NULL, &one); }
             }
             for (int b = 0; c && c->t == J_ARR && b < c->n; b++) {
-                const jv *blk = &c->a[b], *in = jget(blk, "input");
+                const jv *blk = &c->a[b], *in = past_input(blk);
                 const char *ty = jgets(blk, "type"), *name = jgets(blk, "name");
                 if (!ty || strcmp(ty, "tool_use") || !name) continue;
                 sb a = {0};
@@ -612,7 +644,7 @@ static void render_glim(rnd *r, const jv *req, const char *effort) {
             if (ncall) {
                 if (body.n) glim_msg(r, "assistant to=commentary", body.p, body.n, "<|eom|>");
                 for (int b = 0, k = 0; b < c->n; b++) {
-                    const jv *blk = &c->a[b], *args = jget(blk, "input");
+                    const jv *blk = &c->a[b], *args = past_input(blk);
                     const char *ty = jgets(blk, "type"), *name = jgets(blk, "name");
                     if (!ty || strcmp(ty, "tool_use") || !name) continue;
                     sb h = {0}, a = {0};
@@ -784,7 +816,7 @@ static void render_mi5(rnd *r, const jv *req, const char *effort) {
             if (s.n) { if (sep) dat(r, "\n\n", 2); dat(r, s.p, s.n); sep = 1; }
             free(think.p);
             for (int j = a0; i == a1 && j <= a1; j++) for (int b = 0; (c = jget(&msgs->a[j], "content")) && c->t == J_ARR && b < c->n; b++) {   // the run's calls, at its end
-                const jv *in = jget(&c->a[b], "input");
+                const jv *in = past_input(&c->a[b]);
                 const char *name = mi5_id(&c->a[b], "tool_use", "name");
                 if (!name) continue;
                 ctl(r, "[TOOL_CALLS]"); dat(r, name, strlen(name)); ctl(r, "[ARGS]");
@@ -1442,6 +1474,53 @@ static int disk_load(const int32_t *R, int n, int than) {
     return 1;
 }
 
+// How far the texts of R[0..n) and C[0..nc) agree, up to the last place where a token ends in both: that many tokens of R, *bi of C.
+// Control tokens and image cells are equal only to themselves: the text of a control token inside data is not one.
+// at[j]: the tokens of C at R's token j (inside a stretch split in another way: those before it)
+static int same_text(const tokenizer *t, const int32_t *R, int n, const int32_t *C, int nc, int *bi, int *at) {
+    int i = 0, j = 0, x = 0, y = 0, bj = 0;   // x, y: bytes compared already of C[i] and of R[j]
+    for (;;) {
+        if (!x && !y) *bi = i, bj = j;
+        at[j] = *bi;
+        if (i == nc || j == n) return bj;
+        if (!x && !y && C[i] == R[j]) { i++; j++; continue; }
+        if (C[i] < 0 || R[j] < 0 || tok_is_control(t, C[i]) || tok_is_control(t, R[j])) return bj;
+        char a[1024], b[1024];
+        int na = tok_piece(t, C[i], a, sizeof a), nb = tok_piece(t, R[j], b, sizeof b), k = na - x < nb - y ? na - x : nb - y;
+        if (k <= 0 || na == sizeof a || nb == sizeof b || memcmp(a + x, b + y, k)) return bj;   // sizeof: maybe cut
+        if ((x += k) == na) i++, x = 0;
+        if ((y += k) == nb) j++, y = 0;
+    }
+}
+// The prompt's start in the tokens of the cached state that gives most of it back: the model does not always write the tokens
+// that its text is split into here (a call's "=Bash" is "=B", "ash" there and "=", "B", "ash" here)
+static void as_cached(rnd *r) {
+    int *at = malloc((r->n + 1) * sizeof *at), *to = malloc((r->n + 1) * sizeof *to), best = 0, bi = 0, bj = 0;
+    const int32_t *C = NULL;
+    if (!at || !to) abort();
+    for (int s = -1; s < NSTASH; s++) {   // -1: the history, usable whole or from a checkpoint; a stashed state only whole
+        const int32_t *c = s < 0 ? hist : stash[s].t;
+        int nc = s < 0 ? nh : stash[s].n, i, j = same_text(r->t, r->tok, r->n, c, nc, &i, at), use = i == nc ? nc : 0;
+        for (int k = 0; s < 0 && i < nc && k < nck; k++) if (ck[k].n <= i) use = ck[k].n;
+        if (use <= best) continue;
+        best = use; bi = i; bj = j; C = c;
+        int *x = at; at = to; to = x;
+    }
+    if (C && (bi != bj || memcmp(C, r->tok, bi * sizeof *C))) {
+        int d = bi - bj;
+        if (r->n + d > r->cap && !(r->tok = realloc(r->tok, (r->cap = r->n + d) * sizeof *r->tok))) abort();
+        memmove(r->tok + bi, r->tok + bj, (r->n - bj) * sizeof *C);
+        memcpy(r->tok, C, bi * sizeof *C);
+        r->n += d;
+        #define MOVED(p) ((p) <= bj ? to[p] : (p) + d)
+        for (int k = 0; k < r->nb; k++) r->bnd[k] = MOVED(r->bnd[k]);
+        for (int k = 0; k < r->nim; k++) r->im[k].at = MOVED(r->im[k].at);
+        r->sys_end = MOVED(r->sys_end);
+        #undef MOVED
+    }
+    free(at); free(to);
+}
+
 // Bring the engine to the longest cached prefix of prompt R; returns the positions kept.
 static int plan(const int32_t *R, int n) {
     int ext = nh < n && prefix(R, n, hist, nh) == nh ? nh : -1;   // the prompt extends the history
@@ -1547,6 +1626,7 @@ static void messages(int fd, const jv *req) {
     g.tools = tools;
     compaction_note(req);
     render(&r, req, effort);
+    as_cached(&r);
     int n = r.n;
     if (n + 2 > g_ctx) {
         char msg[128]; snprintf(msg, sizeof msg, "prompt is too long: %d tokens > %d maximum", n, g_ctx - 2);
@@ -1585,8 +1665,8 @@ static void messages(int fd, const jv *req) {
                       "\"cache_read_input_tokens\": %d, \"cache_creation_input_tokens\": 0, \"output_tokens\": 0}}}", n - reuse, reuse);
         event(&o, "message_start", &d); d.n = 0;
     }
-    // prefill up to the last prompt token with checkpoints at message boundaries and there (a retry or a re-tokenized
-    // reply rewinds to it), then the last; the system prompt and tools go to the stash (and disk) at their end
+    // prefill up to the last prompt token with checkpoints at message boundaries and there (a retry or a reply given back
+    // changed rewinds to it), then the last; the system prompt and tools go to the stash (and disk) at their end
     float *lg = NULL;
     int sys = r.sys_end >= STASH_MIN && r.sys_end > reuse && r.sys_end < n - 1 ? r.sys_end : 0, nb = 0;
     for (int i = 0; sys && i < NSTASH; i++) if (stash[i].n == sys && prefix(r.tok, sys, stash[i].t, sys) == sys) sys = 0;
@@ -1671,6 +1751,7 @@ static void messages(int fd, const jv *req) {
             char id[32];
             int srv = ws && !strcmp(calls[i].name, jgets(ws, "name"));
             blk_tool(&o, &calls[i], srv, id);
+            if (!srv) wrote_add(id, &calls[i].input);
             if (srv) {
                 sb text = {0}, res = {0}, blk = {0};
                 jv in = {0};
@@ -1958,6 +2039,18 @@ static int splits_cover(void) {
             }
     return 1;
 }
+// a tokenizer of n tokens and no merges; those that start with "<|" are control tokens
+static tokenizer *small_tok(const char *const *v, int n) {
+    static sb s; static int32_t type[32];   // its strings stay here
+    s.n = 0;
+    for (int i = 0; i < n; i++) { uint64_t l = strlen(v[i]); sb_put(&s, (char *)&l, 8); sb_puts(&s, v[i]); type[i] = strncmp(v[i], "<|", 2) ? 1 : 3; }
+    gkv kv[3] = { { .key = { 21, "tokenizer.ggml.tokens" }, .type = GT_ARR, .v.a = { GT_STR, n, (uint8_t *)s.p } },
+                  { .key = { 21, "tokenizer.ggml.merges" }, .type = GT_ARR, .v.a = { GT_STR, 0, (uint8_t *)s.p } },
+                  { .key = { 25, "tokenizer.ggml.token_type" }, .type = GT_ARR, .v.a = { GT_I32, n, (uint8_t *)type } } };
+    gguf g = { .n_kv = 3, .kv = kv };
+    return tok_load(&g);
+}
+
 static int selftest(void) {
     static const char req[] =
         "{\"model\": \"x\", \"max_tokens\": 100, \"system\": [{\"type\": \"text\", \"text\": \"x-anthropic-billing-header: cc=1\"},"
@@ -2021,6 +2114,50 @@ static int selftest(void) {
     printf("tool calls: %s\n", ok ? "parsed" : "WRONG");
     for (int i = 0; i < nc; i++) { if (!ok) printf("  %s %s\n", c[i].name, c[i].input.p); free(c[i].input.p); }
     bad |= !ok;
+    {   // a reply split into other tokens than the model wrote keeps the model's, and the positions after it move
+        static const char *const v[] = { "f", "=", "B", "ash", "=B", "<|end|>", "<", "|end|>", "!", "as", "h" };
+        static const int32_t H[] = { 5, 0, 4, 3, 5, -7, 8 }, P[] = { 5, 0, 1, 2, 9, 10, 5, -7, 2 }, W[] = { 5, 0, 4, 3, 5, -7, 2 };
+        rnd a = { .t = small_tok(v, 11), .tok = malloc(sizeof P), .n = 9, .cap = 9, .sys_end = 1, .bnd = malloc(2 * sizeof(int)), .nb = 2, .im = calloc(1, sizeof(rimg)), .nim = 1 };
+        memcpy(a.tok, P, sizeof P); a.bnd[0] = 1; a.bnd[1] = 7; a.im[0].at = 7;
+        as_cached(&a); ok = a.n == 9;   // nothing cached
+        hist_push(H, 7);
+        as_cached(&a); ok &= a.n == 9;   // the history goes on differently and has no checkpoint
+        ck[nck++] = slot_new(NULL, H, 6);
+        as_cached(&a);
+        ok &= a.n == 7 && !memcmp(a.tok, W, sizeof W) && a.bnd[0] == 1 && a.bnd[1] == 5 && a.im[0].at == 5 && a.sys_end == 1;
+        memcpy(a.tok, P, sizeof P); a.n = 9;
+        stash[1] = slot_new(NULL, P, 8);   // gives more back than the checkpoint
+        as_cached(&a); ok &= a.n == 9 && !memcmp(a.tok, P, sizeof P);
+        slot_free(&stash[1]); ck_drop_from(0); nh = 0;
+        static const int32_t Q[] = { 0, 6, 7, 0 }, D[] = { 0, 5, 0 }, E[] = { 0, 4, 9, 8 }, F[] = { 0, 1, 2, 3 };
+        int at[5], bi;
+        ok &= same_text(a.t, Q, 4, D, 3, &bi, at) == 1 && bi == 1;   // a control token is not its text
+        ok &= same_text(a.t, F, 4, E, 4, &bi, at) == 3 && bi == 2;   // the last end in common is before "as" and "ash"
+        rnd_free(&a);
+        printf("prompt in the cached tokens: %s\n", ok ? "ok" : "WRONG");
+        bad |= !ok;
+    }
+    {   // calls given back: an Edit as Claude Code sends it (order, a false added) is the model's; one really changed is the client's
+        static const char wr[] = "{\"file_path\": \"a\", \"old_string\": \"x\", \"new_string\": \"y\"}";
+        static const char *const back[] = {
+            "{\"id\": \"toolu_7\", \"input\": {\"replace_all\": false, \"file_path\": \"a\", \"new_string\": \"y\", \"old_string\": \"x\"}}",
+            "{\"id\": \"toolu_7\", \"input\": {\"replace_all\": true, \"file_path\": \"a\", \"new_string\": \"y\", \"old_string\": \"x\"}}",
+            "{\"id\": \"toolu_7\", \"input\": {\"file_path\": \"a\", \"new_string\": \"z\", \"old_string\": \"x\"}}",
+            "{\"id\": \"toolu_7\", \"input\": {\"file_path\": \"a\", \"new_string\": \"y\"}}",
+            "{\"id\": \"toolu_8\", \"input\": {\"file_path\": \"a\", \"new_string\": \"y\", \"old_string\": \"x\"}}" };
+        sb w = {0}; sb_puts(&w, wr);
+        wrote_add("toolu_7", &w);
+        ok = 1;
+        for (int i = 0; i < 5; i++) {
+            jv q; if (jparse_all(back[i], strlen(back[i]), &q)) return 1;
+            const jv *in = past_input(&q); sb t = {0}; jw(&t, in);
+            ok &= i ? in == jget(&q, "input") : !strcmp(t.p, wr);
+            free(t.p); jfree(&q);
+        }
+        free(w.p); jfree(&wrote[0].in); wrote[0].id[0] = 0; nwrote = 0;
+        printf("calls given back: %s\n", ok ? "ok" : "WRONG");
+        bad |= !ok;
+    }
     // streaming: the text before <tool_call>, nothing of the tag, then the call
     out_t o = { .fd = -1 };
     gen_t g = { .phase = 1 };

@@ -128,6 +128,7 @@ tokenizer *tok_load(const gguf *g) {
 int32_t tok_find(const tokenizer *t, const char *s) { return ht_get(&t->vocab, s, (int)strlen(s)); }
 int tok_n_vocab(const tokenizer *t) { return t->n_vocab; }
 int tok_is_eog(const tokenizer *t, int32_t id) { return id == t->eos || id == t->im_end || id == t->endoftext; }
+int tok_is_control(const tokenizer *t, int32_t id) { return id >= 0 && id < t->n_vocab && t->type[id] == 3; }
 
 // ---------- BPE on one pre-token ----------
 static int bpe_word(const tokenizer *t, const unsigned char *w, int wn, int32_t *out, int cap, int n) {

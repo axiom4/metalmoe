@@ -159,12 +159,16 @@ Recommended settings, on a 36 GB machine:
   blocks (up to 64), each parameter typed by the tool's schema; a call that does not parse is sent as text. A value may
   hold the tags of the format itself (a file about tool calls).
   `stop_sequences` end the text before them (`stop_reason: stop_sequence`).
-- **Prompt cache**: a request that extends the last conversation evaluates only the new tokens. Checkpoints without
-  K/V (60 MB each, up to 6) at message boundaries 2048+ tokens apart and at the end of each prompt rewind a reply
-  whose re-rendering tokenizes differently, a retry, or a history changed later on (an edited or trimmed tool
-  result). Three snapshots with K/V rows (about 0.54 GB each at 16k tokens) keep the system prompt with the tools (a
-  new session starts after its 16k tokens) and conversations left for another one (side requests), the last state of
-  each; with `-s` the system-prompt ones also go to disk and load in about a second instead of a 20-45 s prefill.
+- **Prompt cache**: a request that extends the last conversation evaluates only the new tokens. The prompt is compared
+  with the history as text, not as tokens: the model writes `=Bash` as `=B`, `ash` where the template's text gives `=`,
+  `B`, `ash`, and the reply would be evaluated again at every tool call. Control tokens are equal only to themselves. A
+  tool call that comes back with its members in another order, or with a `false` more (Claude Code does both to an Edit),
+  is put in the prompt as the model wrote it; one with other values is taken from the client. Checkpoints without
+  K/V (60 MB each, up to 6) at message boundaries 2048+ tokens apart and at the end of each prompt rewind a retry or a
+  history changed later on (an edited or trimmed tool result). Three snapshots with K/V rows (about 0.54 GB each at 16k
+  tokens) keep the system prompt with the tools (a new session starts after its 16k tokens) and conversations left for
+  another one (side requests), the last state of each; with `-s` the system-prompt ones also go to disk and load in about
+  a second instead of a 20-45 s prefill.
 - **Web search**: Claude Code's WebSearch sends a side request with the `web_search_20250305` server tool. The model
   sees it as a `web_search(query)` function; each call runs on SearXNG (`/search?format=json`, top 8 results after
   `allowed_domains` / `blocked_domains`), the results go back to the model as a tool turn and to the client as
