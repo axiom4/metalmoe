@@ -23,6 +23,7 @@ The tests that compare against llama.cpp also need `brew install llama.cpp`.
 ```sh
 make                      # everything into build/
 make build/gpu_bench      # one target only (no llama.cpp needed)
+make check                # the tests that need no model, 5 s (one of them compares with the ggml of llama.cpp)
 ```
 
 Models go in `models/` (ignored by git):
@@ -842,7 +843,8 @@ same order. K/V, indexer and token arrays are written by position, so a rejectio
 
 ## Tests
 
-Most tests take the first model shard; the ones marked llama.cpp need it installed.
+Most tests take the first model shard; the ones marked llama.cpp need it installed. `make check` runs those that need no
+model.
 
 | test | checks |
 |---|---|

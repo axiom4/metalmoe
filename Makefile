@@ -96,7 +96,16 @@ unicode:
 clean:
 	rm -rf $(B)
 
-.PHONY: all unicode clean
+# the tests that need no model, in a few seconds; the agent's with a home of its own
+check: $(addprefix $(B)/,metalmoe_server metalmoe_agent gguf_test quant_test sample_test attn_kernel_test)
+	$(B)/metalmoe_server --selftest
+	mkdir -p $(B)/home && HOME=$(CURDIR)/$(B)/home $(B)/metalmoe_agent --selftest
+	$(B)/gguf_test
+	$(B)/quant_test
+	$(B)/sample_test
+	$(B)/attn_kernel_test
+
+.PHONY: all check unicode clean
 
 # DSpark drafter against the target's greedy decoding: CPU reference, or (gpu) speculative decoding on the GPU
 $(B)/ink2_dspark_test: tests/ink2_dspark_test.c $(INK2_GPU) $(HEADERS)
