@@ -245,7 +245,7 @@ kernel void fa_t(device float *A [[buffer(0)]], device const uchar *kc [[buffer(
     auto tQ = tensor<device half, dextents<int32_t, 2>, tensor_inline>((device half *)qh + ((ulong)kh * p.T + t0) * G * D,
                                                                         dextents<int32_t, 2>(D, rows));
     auto tS = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(ss, dextents<int32_t, 2>(FA_BK, FA_BQ));
-    constexpr auto dS = matmul2d_descriptor(FA_BQ, FA_BK, D, false, true, false);
+    constexpr auto dS = matmul2d_descriptor(FA_BQ, FA_BK, D % 16 ? static_cast<int>(dynamic_extent) : D, false, true, false);   // a fixed one: a multiple of 16
     constexpr auto dO = matmul2d_descriptor(FA_BQ, D, FA_BK, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<dS, execution_simdgroups<4>> opS;
     matmul2d<dO, execution_simdgroups<4>> opO;
@@ -339,4 +339,4 @@ kernel void fa_t(device float *A [[buffer(0)]], device const uchar *kc [[buffer(
 #define FA(SP, Q8, D, NAME) template [[host_name(NAME)]] kernel void fa_t<SP, Q8, D>(device float *, device const uchar *, \
     device const uchar *, constant ATT &, device const half *, device const uint *, uint, uint);
 FA(false, false, 256, "fa") FA(true, false, 256, "fa_sparse") FA(false, true, 256, "fa_q8") FA(true, true, 256, "fa_sparse_q8")
-FA(false, false, 128, "fa_d128") FA(false, false, 64, "fa_d64") FA(false, false, 96, "fa_d96")   // the last two: image encoders
+FA(false, false, 128, "fa_d128") FA(false, false, 64, "fa_d64") FA(false, false, 72, "fa_d72") FA(false, false, 96, "fa_d96")   // the last three: image encoders

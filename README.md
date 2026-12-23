@@ -141,11 +141,11 @@ Recommended settings, on a 36 GB machine:
 - **Images** (Qwen4; the other models': [Inkling 2](#inkling-2), [Muse Glimmer](#muse-glimmer-15), [Mistral
   5](#mistral-5)): decoded with ImageIO (any format it reads, over white when transparent, a photo turned upright as its
   EXIF orientation says), resized as Qwen-VL does (sides multiples of 32, aspect kept, 8 to 1024 cells:
-  `METALMOE_IMG_MIN_TOKENS`, `METALMOE_IMG_MAX_TOKENS`) and encoded on the CPU ([src/vision.c](src/vision.c), about 2.5
-  s for 300 cells) only when the prompt cache does not already hold them. Their rows replace the token embeddings of the
-  cells, which take M-RoPE positions (t, t + row, t + column); the text after the image continues at t + max(columns,
-  rows). The prompt cache keys each cell by the image's content, so a different picture at the same place is evaluated
-  again.
+  `METALMOE_IMG_MIN_TOKENS`, `METALMOE_IMG_MAX_TOKENS`) and encoded on the GPU ([src/vit.m](src/vit.m): 0.1-0.2 s for 256
+  cells, about 1 s for a full screen of 975) only when the prompt cache does not already hold them. Their rows replace the
+  token embeddings of the cells, which take M-RoPE positions (t, t + row, t + column); the text after the image continues
+  at t + max(columns, rows). The prompt cache keys each cell by the image's content, so a different picture at the same
+  place is evaluated again.
 - **Compaction**: a request carrying Claude Code's summary instructions gets no thinking (its `<analysis>` block is
   the reasoning) and a note at the end of the prompt asking for a short summary without code, so it ends well inside
   `max_tokens` (a summary cut there is discarded by Claude Code). The cached conversation still matches.
@@ -192,8 +192,8 @@ API_TIMEOUT_MS=1800000 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 claude
 What differs from Qwen4:
 
 - Speculative decoding takes the DSpark drafter (`mtp.safetensors`, see [Inkling 2](#inkling-2)) where Qwen4 takes its
-  MTP GGUF, and `-v` its own encoder (`mmproj-Inkling-2-Mini-BF16.gguf`), which runs on the GPU. `METALMOE_EXPERT_CACHE_GB`
-  does not apply: the 16.6 GB file is mapped whole, so keep other models' servers stopped on a 36 GB machine.
+  MTP GGUF, and `-v` its own encoder (`mmproj-Inkling-2-Mini-BF16.gguf`). `METALMOE_EXPERT_CACHE_GB` does not apply: the
+  16.6 GB file is mapped whole, so keep other models' servers stopped on a 36 GB machine.
 - Memory: the K/V cache is int8 (a half scale per 32 values), about 17 KB per position on the 8 full-attention layer
   visits (2.3 GB at 131072), plus 0.13 GB of sliding-window rings. A checkpoint is about 0.09 GB, a stashed system
   prompt about 0.4 GB at 16k tokens (also the size of each `-s` file; files from the earlier half cache are refused).
@@ -335,8 +335,8 @@ flowchart LR
 | [src/metal_setup.m](src/metal_setup.m) | compiles the kernels at runtime, wraps weights, allocates scratch and state |
 | [src/metalmoe_metal.m](src/metalmoe_metal.m) | encodes a block of tokens as one command buffer; prefill, decode, MTP, speculative step |
 | [include/gpu_params.h](include/gpu_params.h) | parameter structs shared by host and kernels; route hash and Gumbel noise, same on both |
-| [src/vision.c](src/vision.c) | pictures: decode, bicubic and Lanczos resize as Pillow; Qwen4's image encoder (mmproj GGUF), ViT and merger on the CPU with Accelerate |
-| [src/vit.m](src/vit.m), [src/kernels/vit.metal](src/kernels/vit.metal) | the image encoder of Mistral 5, Inkling 2 and Muse Glimmer on the GPU, and the queue of image rows their engines take |
+| [src/vision.c](src/vision.c) | pictures: decode, bicubic and Lanczos resize as Pillow |
+| [src/vit.m](src/vit.m), [src/kernels/vit.metal](src/kernels/vit.metal) | the image encoders of the four models on the GPU, and the queue of image rows that Mistral 5, Inkling 2 and Muse Glimmer take from them |
 | [src/expert_cache.m](src/expert_cache.m) | optional expert cache: slot pool, per-layer handshake, loader thread, shadow experts |
 | [tools/gguf_dump.c](tools/gguf_dump.c) | prints a GGUF's keys and tensors |
 | [tools/expert_stats.c](tools/expert_stats.c) | expert usage over a text: concentration per layer, resident expert bytes |
@@ -856,7 +856,7 @@ model.
 | `decode_long model file` | decode at long context vs one blocked prefill |
 | `sparse_cmp model file [n_ctx]` | sparse flash attention vs the masked dense walk |
 | `attn_kernel_test` | attention kernels (half and q8_0 K/V) vs a double-precision CPU reference, synthetic data, no model |
-| `quant_test` | q3_K, q4_K, q5_K, q6_K, q8_0 rows quantized by ggml: dequantization bit-identical to ggml's, Metal matvec / matmuls vs a double reference, no model |
+| `quant_test` | rows of every quantized type and of bf16 made by ggml: dequantization bit-identical to ggml's, Metal matvec / matmuls vs a double reference, no model |
 | `mtp_test model mtp [n] [prompt]` | MTP draft acceptance against greedy |
 | `spec_test model mtp [n] [prompt]` | speculative vs plain decoding: identical tokens, speed (exit 2 if they differ) |
 | `qsa_test model` | CPU QSA indexer vs GPU, with top_k lowered so pool selection runs from position 11 |
@@ -879,7 +879,7 @@ model.
 | `ink2_dspark_test model mtp [gpu] [n] [prompt]` | Inkling 2 DSpark drafter: CPU, drafts against greedy decoding (accepted per depth); `gpu`: speculative vs plain decoding, the same tokens, tokens per step, speed |
 | `logits_test model [prompt]` | CPU path vs llama.cpp per position; `METALMOE_GPU=1`: Metal path (llama.cpp) |
 | `ref_prefill_test model file` | blocked prefill vs llama.cpp batched, last-token logits (llama.cpp) |
-| `vision_test model mmproj image [prompt]` | image embeddings vs mtmd on the same pixels, then the logits after a prompt with the image (llama.cpp); a prompt without `<__media__>` gives the text-only baseline. Measured on a 640x488 photo: embeddings corr 0.9994, logits corr 0.961 and the same top token, as the 405-token text-only baseline (0.961) |
+| `vision_test model mmproj image [prompt]` | image embeddings vs mtmd on the same pixels, then the logits after a prompt with the image (llama.cpp); a prompt without `<__media__>` gives the text-only baseline. Embeddings corr 0.99999 (worst cell 0.9989). The logits after a picture are chaotic: noise of 1e-4 of its rows moves their correlation between 0.80 and 0.98 |
 
 Environment variables:
 
@@ -894,7 +894,7 @@ Environment variables:
 | `INK2_DRAFT=n` | DSpark drafts at every speculative step (1-7) instead of the number that pays (0-3) |
 | `REF_CPU=1` | `logits_test` runs llama.cpp on the CPU; `vision_test` and `vit_test` its image encoder (rounded activations there: further from ours than its Metal one) |
 | `REF_EMB=1` | `vision_test` feeds llama.cpp's image rows to our language model, to separate the encoder from the M-RoPE path |
-| `METALMOE_IMG_MAX_TOKENS=n` | cells per image at most. Qwen4: 1024 (llama.cpp allows 4096, but the CPU encoder's attention grows as the square). Inkling 2 and Muse Glimmer: 2048 (Glimmer was trained up to 4096). Mistral 5: fixed by its picture size |
+| `METALMOE_IMG_MAX_TOKENS=n` | cells per image at most. Qwen4: 1024 (llama.cpp allows 4096; at 1024 the model copied 12 rows out of 12 from a full screen). Inkling 2 and Muse Glimmer: 2048 (Glimmer was trained up to 4096). Mistral 5: fixed by its picture size |
 | `SPEC_DIFF=1` | `spec_test` prints the per-row logit difference between verify rows and plain decode |
 | `SPEC_TEMP=t` | `spec_test` samples at temperature t (seed 1, min-p 0.05) on both paths; `SPEC_TOPK` (20) and `SPEC_TOPP` (0.95) set top-k and top-p |
 | `METALMOE_EXPERT_CACHE_GB=n` | keep the routed experts in an n GB cache instead of wiring all 18.1 GB (see Expert cache); `auto`: sized at load to the memory left (GPU working set and reclaimable pages, less 6 GB); needs gate, up and down of the same size (not Q5_K_M's q6_K down). Mistral 5 always uses the cache, `auto` when not set |
@@ -936,10 +936,8 @@ Environment variables:
   few pages are read. There is no OCR: the model reads a scan from its picture. Claude Code itself reads chosen pages of
   a PDF (`pages`) with `pdftoppm`, which it needs installed (`brew install poppler`).
 - **Images**: `url` sources are not fetched. Every request decodes all the conversation's pictures again, also those in
-  the prompt cache (10 ms for a screenshot of a user interface, 0.2 s for a 9 MB PNG). Qwen4's encoder runs on the CPU
-  (f32, Accelerate): 5 s for a picture of 620 cells, 6 to 8 s for one of 1008, and its attention memory grows with the
-  square of the cells (64 MB per head at 1024 cells, 4096 patches), hence the 1024-cell default. Only the GPU
-  path takes images; the CPU reference has plain rope. The MTP layer drafts after an image cell from the image_pad
+  the prompt cache (10 ms for a screenshot of a user interface, 0.2 s for a 9 MB PNG). Only the GPU path takes images;
+  the CPU reference has plain rope. The MTP layer drafts after an image cell from the image_pad
   embedding, not the image row (fewer accepted drafts there, never different tokens). A GPU-failure replay after a
   snapshot restored from another conversation (or from disk) no longer has that conversation's pictures and replays
   their cells as text.

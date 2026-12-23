@@ -27,7 +27,9 @@ float *metalmoe_step_gpu(metalmoe *m, int32_t token);
 float *metalmoe_eval_gpu(metalmoe *m, const int32_t *toks, int n);
 void metalmoe_gpu_prof_dump(void);   // per-stage GPU time when METALMOE_PROF=1
 void metalmoe_gpu_reset(metalmoe *m);
-// Image embeddings [nx * ny][n_embd] (vision_encode), owned by the engine from here (freed with free()): on the GPU
+// The image encoder (vit.h) in the mmproj GGUF, after metalmoe_gpu_init; NULL if it cannot be opened, exits if it is another's
+struct vit *metalmoe_vit(metalmoe *m, const char *mmproj);
+// Image embeddings [nx * ny][n_embd] (vit_encode), owned by the engine from here (freed with free()): on the GPU
 // path the next run of nx * ny <|image_pad|> tokens takes them instead of the token embeddings, with M-RoPE positions
 // (t, t + y, t + x); the text after it continues from t + max(nx, ny). Bound in order, one per run of image_pad.
 // 0, or -1 if this model has no <|image_pad|> token.

@@ -137,8 +137,9 @@ template [[host_name("mv1_q4_K")]] kernel void mv1_q4<false>(device const uchar 
 template [[host_name("mvg1_q4_K")]] kernel void mv1_q4<true>(device const uchar *, device float *, constant MV &, uint, uint);
 
 // ---------------------------------------------------------------- matmul (T large): 64 rows x 32 columns per threadgroup
-// Columns are tokens, or (MoE) the entries of expert e's list: entry v -> x row v / x_div, y row v.
-#define MM_KERNEL(NAME, DQ)                                                                            \
+// Columns are tokens, or (MoE) the entries of expert e's list: entry v -> x row v / x_div, y row v. HALF, and in mh
+// QT 30 and 0: rows of bf16 or f32 weights may end in half a chunk (n_in a multiple of 16), zeros fill it.
+#define MM_KERNEL(NAME, DQ, HALF)                                                                      \
 kernel void NAME(device const uchar *W [[buffer(0)]], device float *A [[buffer(1)]],                  \
                  device const int *I [[buffer(2)]], constant MM &p [[buffer(3)]],                      \
                  uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],  \
@@ -162,7 +163,7 @@ kernel void NAME(device const uchar *W [[buffer(0)]], device float *A [[buffer(1
     for (int i = 0; i < 2; i++) for (int j = 0; j < 4; j++) acc[i][j] = simdgroup_float8x8(0);         \
     uint ar = tid >> 1, ah = tid & 1, bc = tid >> 2, bp = tid & 3;                                     \
     for (uint k0 = 0; k0 < p.n_in; k0 += 32) {                                                         \
-        if (r0 + ar < p.n_out) DQ(w + (ulong)(r0 + ar) * p.row_bytes, k0 / 32, ah, sa + ar * 32 + ah * 16); \
+        if (r0 + ar < p.n_out && (!HALF || k0 + ah * 16 < p.n_in)) DQ(w + (ulong)(r0 + ar) * p.row_bytes, k0 / 32, ah, sa + ar * 32 + ah * 16); \
         else for (int i = 0; i < 16; i++) sa[ar * 32 + ah * 16 + i] = 0;                               \
         int x = xr[bc];                                                                                \
         for (int i = 0; i < 8; i++)                                                                    \
@@ -188,16 +189,16 @@ kernel void NAME(device const uchar *W [[buffer(0)]], device float *A [[buffer(1
         if (r0 + rr < p.n_out && yr[cc] >= 0) A[p.y_off + (ulong)yr[cc] * p.y_stride + r0 + rr] = sa[rr * 32 + cc]; \
     }                                                                                                  \
 }
-MM_KERNEL(mm_q8_0, dq_q8_0)
-MM_KERNEL(mm_q4_K, dq_q4_K)
-MM_KERNEL(mm_q2_K, dq_q2_K)
-MM_KERNEL(mm_q3_K, dq_q3_K)
-MM_KERNEL(mm_q5_K, dq_q5_K)
-MM_KERNEL(mm_q6_K, dq_q6_K)
-MM_KERNEL(mm_bf16, dq_bf16)
-MM_KERNEL(mm_f32,  dq_f32)
-MM_KERNEL(mm_nvfp4, dq_nvfp4)
-MM_KERNEL(mm_mxfp4, dq_mxfp4)
+MM_KERNEL(mm_q8_0, dq_q8_0, 0)
+MM_KERNEL(mm_q4_K, dq_q4_K, 0)
+MM_KERNEL(mm_q2_K, dq_q2_K, 0)
+MM_KERNEL(mm_q3_K, dq_q3_K, 0)
+MM_KERNEL(mm_q5_K, dq_q5_K, 0)
+MM_KERNEL(mm_q6_K, dq_q6_K, 0)
+MM_KERNEL(mm_bf16, dq_bf16, 1)
+MM_KERNEL(mm_f32, dq_f32, 1)
+MM_KERNEL(mm_nvfp4, dq_nvfp4, 0)
+MM_KERNEL(mm_mxfp4, dq_mxfp4, 0)
 
 // ---------------------------------------------------------------- matmul, half activations read from device (Metal 4 matmul2d)
 // X: half rows of n_in, packed: dense row t = column t; list mode: expert e's entries are rows I[offs_off + e] + c.
@@ -227,7 +228,7 @@ kernel void mh(device const uchar *W [[buffer(0)]], device float *A [[buffer(1)]
     uint ar = tid >> 1, ah = tid & 1;
     for (uint k0 = 0; k0 < p.n_in; k0 += 32) {
         threadgroup half *y = sa + ar * 32 + ah * 16;
-        if (r0 + ar >= p.n_out) for (int i = 0; i < 16; i++) y[i] = 0;
+        if (r0 + ar >= p.n_out || ((QT == 30 || QT == 0) && k0 + ah * 16 >= p.n_in)) for (int i = 0; i < 16; i++) y[i] = 0;
         else {
             device const uchar *row = w + (ulong)(r0 + ar) * p.row_bytes;
             if (QT == 12) dq_q4_K(row, k0 / 32, ah, y);

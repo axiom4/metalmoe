@@ -19,7 +19,7 @@ extern int att_split_keys, att_split_max;   // about this many keys per split, a
     X(ink_rms) X(ink_mix) X(ink_ctrl) X(ink_conv) X(ink_qk) X(ink_attn) X(ink_attn_dec) X(ink_attn_comb) X(ink_fa) X(ink_resid) X(ink_copy) X(ink_router) X(ink_situ) X(ink_moe_sum) \
     X(ds_mix) X(ds_kv) X(ds_qk) X(ds_attn) X(ds_comb) X(ds_silu) X(ds_joint) X(ds_gru) X(ds_z) \
     X(m5_res) X(m5_ln) X(m5_act) X(m5_kv) X(m5_ikey) X(m5_score) X(m5_score1) X(m5_select) X(m5_router) X(m5_moe_sum) X(m5_gdp_in) X(m5_gdp_rule) X(m5_gdp_prep) X(m5_gdp_chunk) X(m5_gdp_norm) \
-    X(vit_qkv) X(vit_fold) X(vit_gelu) X(vit_add) X(fa_d64) X(fa_d96)
+    X(vit_qkv) X(vit_fold) X(vit_gelu) X(vit_add) X(fa_d64) X(fa_d72) X(fa_d96)
 
 enum { WT_Q8_0, WT_Q4_K, WT_BF16, WT_F32, WT_Q3_K, WT_Q5_K, WT_Q6_K, WT_Q2_K, WT_NVFP4, WT_MXFP4, WT_N };   // weight types with GPU matmuls: index into the pipeline arrays
 

@@ -67,7 +67,7 @@ static inline void matmul(pass *b, const W *w, uint32_t x, uint32_t y, uint32_t 
         b->packed = x; b->first = 1;   // the matmuls wait for it
     }
     bind(b, 0, c->buf); bind(b, 1, A); bind(b, 2, g->I);
-    if (T <= MV_MAX_T && !tensor) {
+    if (T <= MV_MAX_T && !tensor && n_in % 32 == 0) {   // the matvecs read whole chunks
         MV p = { .n_in = n_in, .n_out = no, .w_off = off, .x_off = x, .x_stride = n_in, .y_off = y, .y_stride = ys,
                  .lanes = mv_lanes(n_in), .n_tok = T, .x_div = 1 };
         ARGS(b, 3, p);

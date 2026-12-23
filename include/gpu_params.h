@@ -175,9 +175,10 @@ typedef struct {
 // Image encoders (src/kernels/vit.metal, host src/vit.m): T rows, patches or cells, from r0 on. *_off: floats into A, ints into I;
 // b*, w_off: vectors in S.
 // vit_qkv: q, k, v [T][H * D] and their biases into the fa layout, q and k turned by the row's two coordinates I[at_off + 2 row]:
-// the first turns the first half of a head by base^(-4c / D), the second the rest by base^(-(4c + shift) / D)
+// the first turns the first half of a head by base^(-4c / D), the second the rest by base^(-(4c + shift) / D). split: the
+// pairs are values c and c + D / 2 of a head, not 2c and 2c + 1
 // vit_fold: the patches I[cell_off + 4 row + s] of cell row of x [E] into row t of y, one after the other (cat) or [4c + s]
-typedef struct { uint32_t T, r0, H, D, E, q_off, k_off, v_off, bq, bk, bv, at_off, x_off, y_off, cell_off, cat; float base, shift; } VIT;
+typedef struct { uint32_t T, r0, H, D, E, q_off, k_off, v_off, bq, bk, bv, at_off, x_off, y_off, cell_off, cat, split; float base, shift; } VIT;
 // rows of n. vit_gelu: x = gelu(x + b), the exact one or its tanh form; vit_add: x += w a + b
 typedef struct { uint32_t T, n, x_off, a_off, w_off, b_off, exact; } VACT;
 

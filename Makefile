@@ -6,7 +6,7 @@ METAL := -fno-objc-arc -framework Metal -framework Foundation -framework Acceler
 # llama.cpp is linked only by the tests that use it as the reference oracle
 REF := -I$(P)/include -I$(G)/include -L$(P)/lib -lllama -Wl,-rpath,$(P)/lib -Wno-deprecated-declarations
 
-ENGINE := src/gguf.c src/tokenizer.c src/quant.c src/metalmoe.c src/metal_setup.m src/metalmoe_metal.m src/expert_cache.m src/vision.c
+ENGINE := src/gguf.c src/tokenizer.c src/quant.c src/metalmoe.c src/metal_setup.m src/metalmoe_metal.m src/expert_cache.m src/vision.c src/vit.m
 HEADERS := $(wildcard include/*.h) $(B)/kernels_src.h
 # Metal source compiled at runtime: the kernel files concatenated, with the shared param structs after common.metal.
 # #line keeps compiler errors pointing at the original file.
@@ -56,7 +56,7 @@ $(B)/logits_test $(B)/ref_prefill_test: $(B)/%: tests/%.c $(ENGINE) $(HEADERS)
 # Inkling 2: CPU reference vs llama.cpp (tokens and logits)
 INK2 := src/gguf.c src/tokenizer.c src/quant.c src/inkling2.c
 # Inkling 2 needs the Qwen4 engine files for the shared pipelines and matmul helpers of its Metal path
-INK2_GPU := $(ENGINE) src/inkling2.c src/inkling2_metal.m src/ink2_dspark.c src/glimmer.m src/mistral5.m src/vit.m
+INK2_GPU := $(ENGINE) src/inkling2.c src/inkling2_metal.m src/ink2_dspark.c src/glimmer.m src/mistral5.m
 $(B)/ink2_logits_test: tests/ink2_logits_test.c $(INK2_GPU) $(HEADERS)
 	cc $(CFLAGS) $(INK2_GPU) $< $(REF) $(METAL) -o $@
 # Inkling 2 Metal path vs its CPU reference

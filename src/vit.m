@@ -1,7 +1,9 @@
-// Image encoders on Metal, one code for three: Mistral 5's, Inkling 2's and Muse Glimmer 1.5's. Same graphs as llama.cpp
-// tools/mtmd/models/{pixtral,inkling2v,muse-glimmer}.cpp: patches of P x P pixels, pre-norm blocks (2D rope; every patch
-// attends every patch, or its window), 2 x 2 patches merged into a cell, two or three layers up to the model's embedding.
+// Image encoders on Metal, one code for four: Qwen4's, Mistral 5's, Inkling 2's and Muse Glimmer 1.5's. Same graphs as
+// llama.cpp tools/mtmd/models/{qwen3vl,pixtral,inkling2v,muse-glimmer}.cpp: patches of P x P pixels, pre-norm blocks (2D rope;
+// every patch attends every patch, or its window), 2 x 2 patches merged into a cell, two or three layers up to the model's
+// embedding.
 //               pixels             positions       norms, biases     FFN      attention
+//   Qwen4       resized (cubic)    rope, learned   LayerNorm, all    GELU     all
 //   Mistral 5   resized (cubic)    rope            RMS, none         SwiGLU   all
 //   Inkling 2   as they are        rope, learned   LayerNorm, all    GELU     all; a class row first; a scale per output
 //   Glimmer     resized (Lanczos)  rope, learned   LayerNorm, all    GELU     windows of 32 x 32, all in every 4th block
@@ -16,12 +18,14 @@
 
 #define VT 2048     // rows encoded at once (as queries, for the attention)
 #define SIDE 1540   // Mistral 5: pixels of a picture's longest side
-#define GRID 32     // side of the learned positions' grid, and of Glimmer's windows, in patches
+#define WIN 32      // side of Glimmer's windows, in patches
 
-static const struct { const char *proj, *cell; int P; } KIND[] = {   // projector type, token of a cell, pixels per side of a patch
-    [VIT_MISTRAL5] = { "pixtral", "[IMG]", 14 },
-    [VIT_INKLING2] = { "inkling2v", "<|unused_200054|>", 20 },
-    [VIT_GLIMMER] = { "muse-glimmer-1.5", "<|patch|>", 14 },
+// projector type, token of a cell, pixels per side of a patch, side of the learned positions' grid (0: none)
+static const struct { const char *proj, *cell; int P, grid; } KIND[] = {
+    [VIT_QWEN4] = { "qwen3vl_merger", "<|image_pad|>", 16, 48 },
+    [VIT_MISTRAL5] = { "pixtral", "[IMG]", 14, 0 },
+    [VIT_INKLING2] = { "inkling2v", "<|unused_200054|>", 20, 32 },
+    [VIT_GLIMMER] = { "muse-glimmer-1.5", "<|patch|>", 14, 32 },
 };
 typedef struct { uint32_t w, b; } vec2;   // a weight and a bias in S
 typedef struct { W q, k, v, o, gate, up, down; vec2 ln1, ln2, sa, sf; uint32_t bq, bk, bv, bup; } vit_layer;   // sa, sf: scale and bias of the attention's and the FFN's output
@@ -31,7 +35,8 @@ struct vit {
     int type, n_layer, E, FF, H, LE;   // blocks, embedding, FFN width, heads; embedding of the language model
     float eps, base, mean[3], std[3];
     float *patch; const float *pos, *cls[2];   // patch: [pixel][E], transposed: the sums vectorize
-    vit_layer l[MAX_LAYERS]; vec2 pre, post; W mm[3];
+    const float *bpatch, *bout;        // Qwen4: biases of the patches and of the cells' rows
+    vit_layer l[MAX_LAYERS]; vec2 pre, post; W mm[3]; uint32_t bmm;   // bmm: bias of mm[0]
     uint32_t zero, one; size_t s_top; float *s_tmp;
     int32_t cell; float *row; int n_row, i_row;   // rows of the next cells: [n_row][LE], those before i_row used
 };
@@ -39,15 +44,20 @@ struct vit {
 static void need(int ok, const char *what) { if (!ok) { fprintf(stderr, "bad image encoder: %s\n", what); exit(1); } }
 
 // ---------------------------------------------------------------- picture -> pixels
+static int env_int(const char *k, int def) { const char *s = getenv(k); return s && atoi(s) > 0 ? atoi(s) : def; }
 void vit_size(int type, int w, int h, int *nx, int *ny) {
-    const char *e = getenv("METALMOE_IMG_MAX_TOKENS");
-    int S = 2 * KIND[type].P, most = e && atoi(e) > 0 ? atoi(e) : VIT_MAX_CELLS, bx = 0, by = 0;
+    int S = 2 * KIND[type].P, most = env_int("METALMOE_IMG_MAX_TOKENS", type == VIT_QWEN4 ? 1024 : VIT_MAX_CELLS), bx = 0, by = 0;
     if (w < 1) w = 1;
     if (h < 1) h = 1;
     if (type == VIT_MISTRAL5) {
         double r = (w > h ? w : h) / (double)SIDE;
         if (r > 1) w = (int)nearbyint(w / r), h = (int)nearbyint(h / r);
         bx = ((w > 1 ? w : 1) + S - 1) / S; by = ((h > 1 ? h : 1) + S - 1) / S;
+    } else if (type == VIT_QWEN4) {   // mtmd's calc_size_preserved_ratio: the nearest multiples (half to even), then the two bounds
+        int least = env_int("METALMOE_IMG_MIN_TOKENS", 8); float r;
+        bx = (int)fmaxf(nearbyintf((float)w / S), 1); by = (int)fmaxf(nearbyintf((float)h / S), 1);
+        if ((long)bx * by > most) r = sqrtf((float)h * w / (most * S * S)), bx = (int)fmaxf(floorf(w / r / S), 1), by = (int)fmaxf(floorf(h / r / S), 1);
+        else if ((long)bx * by < least) r = sqrtf((float)(least * S * S) / ((float)h * w)), bx = (int)ceilf(w * r / S), by = (int)ceilf(h * r / S);
     } else if (type == VIT_INKLING2) {
         bx = (w + S - 1) / S; by = (h + S - 1) / S;
         if ((long)bx * by > most) {   // the model takes any size: this only bounds the cells, as mtmd's calc_size_preserved_ratio
@@ -85,7 +95,7 @@ static tap *taps(int in, int out) {   // cubic, a = -0.75, four source pixels wh
 static float *pixels(const vit *v, const uint8_t *rgb, int w, int h, int nx, int ny, const int32_t *at) {
     int P = KIND[v->type].P, gw = nx * P, gh = ny * P, cubic = v->type == VIT_MISTRAL5;
     tap *tx = cubic ? taps(w, gw) : NULL, *ty = cubic ? taps(h, gh) : NULL;
-    uint8_t *fit = !cubic && (v->type == VIT_GLIMMER || w > gw || h > gh) ? vision_resample(rgb, w, h, gw, gh, v->type == VIT_GLIMMER) : NULL;
+    uint8_t *fit = !cubic && (v->type != VIT_INKLING2 || w > gw || h > gh) ? vision_resample(rgb, w, h, gw, gh, v->type == VIT_GLIMMER) : NULL;
     const uint8_t *src = fit ? fit : rgb; int sw = fit ? gw : w, sh = fit ? gh : h;
     float *o = malloc((size_t)gw * gh * 3 * sizeof *o);
     if (o && (!cubic || (tx && ty))) dispatch_apply(ny, DISPATCH_APPLY_AUTO, ^(size_t py) {
@@ -105,16 +115,17 @@ static float *pixels(const vit *v, const uint8_t *rgb, int w, int h, int nx, int
 }
 // the patches' embeddings x [nx * ny][E]: their pixels through the convolution, and the learned positions, bilinear
 static void embed(const vit *v, const float *px, float *x, int nx, int ny, const int32_t *at) {
-    int P = KIND[v->type].P, E = v->E, VIN = 3 * P * P;
+    int P = KIND[v->type].P, G = KIND[v->type].grid, E = v->E, VIN = 3 * P * P;
     dispatch_apply((size_t)nx * ny, DISPATCH_APPLY_AUTO, ^(size_t n) {
         float *o = x + (size_t)at[n] * E; const float *in = px + (size_t)at[n] * VIN;
-        memset(o, 0, E * sizeof *o);
+        if (v->bpatch) memcpy(o, v->bpatch, E * sizeof *o); else memset(o, 0, E * sizeof *o);
         for (int k = 0; k < VIN; k++) for (int e = 0; e < E; e++) o[e] += in[k] * v->patch[(size_t)k * E + e];
         if (!v->pos) return;
-        float fy = fmaxf((n / nx + 0.5f) * GRID / ny - 0.5f, 0), fx = fmaxf((n % nx + 0.5f) * GRID / nx - 0.5f, 0);
-        int y0 = (int)fy, y1 = y0 + 1 < GRID ? y0 + 1 : y0, x0 = (int)fx, x1 = x0 + 1 < GRID ? x0 + 1 : x0;
-        const float b = fy - y0, a = fx - x0, *p = v->pos + (size_t)(y0 * GRID + x0) * E, *q = v->pos + (size_t)(y0 * GRID + x1) * E,
-                    *r = v->pos + (size_t)(y1 * GRID + x0) * E, *s = v->pos + (size_t)(y1 * GRID + x1) * E;
+        float fy = fmaxf((n / nx + 0.5f) * G / ny - 0.5f, 0), fx = fmaxf((n % nx + 0.5f) * G / nx - 0.5f, 0);
+        if (v->type == VIT_QWEN4) fy = (n / nx) / ((ny - 1) / (G - 1.0f)), fx = (n % nx) / ((nx - 1) / (G - 1.0f));   // corner on corner
+        int y0 = (int)fy, y1 = y0 + 1 < G ? y0 + 1 : y0, x0 = (int)fx, x1 = x0 + 1 < G ? x0 + 1 : x0;
+        const float b = fy - y0, a = fx - x0, *p = v->pos + (size_t)(y0 * G + x0) * E, *q = v->pos + (size_t)(y0 * G + x1) * E,
+                    *r = v->pos + (size_t)(y1 * G + x0) * E, *s = v->pos + (size_t)(y1 * G + x1) * E;
         for (int e = 0; e < E; e++) o[e] += (1 - b) * ((1 - a) * p[e] + a * q[e]) + b * ((1 - a) * r[e] + a * s[e]);
     });
 }
@@ -139,14 +150,14 @@ static void rows(pass *b, kpipe k, VACT p) {
     bind(b, 0, b->g->act); bind(b, 1, b->g->S); ARGS(b, 2, p);
     grid(b, k, (size_t)p.T * p.n);
 }
-static void gelu(pass *b, uint32_t x, uint32_t n, uint32_t bias) { rows(b, b->g->vit_gelu, (VACT){ .n = n, .x_off = x, .b_off = bias, .exact = ((vit *)b->m)->type != VIT_MISTRAL5 }); }
+static void gelu(pass *b, uint32_t x, uint32_t n, uint32_t bias) { rows(b, b->g->vit_gelu, (VACT){ .n = n, .x_off = x, .b_off = bias, .exact = ((vit *)b->m)->type == VIT_INKLING2 || ((vit *)b->m)->type == VIT_GLIMMER }); }
 static void add(pass *b, uint32_t x, uint32_t a, vec2 o) { rows(b, b->g->vit_add, (VACT){ .n = ((vit *)b->m)->E, .x_off = x, .a_off = a, .w_off = o.w, .b_off = o.b }); }
 
 float *vit_encode(vit *v, const uint8_t *rgb, int w, int h, int *cx, int *cy) {
     if (!v || w < 1 || h < 1) return NULL;
     vit_size(v->type, w, h, cx, cy);
     int nx = 2 * *cx, ny = 2 * *cy, cls = v->cls[0] != NULL, N = nx * ny + cls, C = N / 4, E = v->E, FF = v->FF, D = E / v->H, LE = v->LE;
-    int win = v->type == VIT_GLIMMER ? GRID : N, rope = v->type == VIT_MISTRAL5, T = N < VT ? N : VT, nw = 0, bad = 0;   // rope: Mistral 5's, row first and from 0
+    int win = v->type == VIT_GLIMMER ? WIN : N, rope = v->type == VIT_QWEN4 || v->type == VIT_MISTRAL5, T = N < VT ? N : VT, nw = 0, bad = 0;   // rope: Qwen4's and Mistral 5's, row first and from 0
     gpu g = v->g; g.nch = 0;
     // The rows of x: the class row, then the patches, window by window. at: the row of patch (x, y), less the class row; cut: the
     // first row of every window; in I, every row's coordinates and the four patches of every cell.
@@ -181,23 +192,23 @@ float *vit_encode(vit *v, const uint8_t *rgb, int w, int h, int *cx, int *cy) {
         embed(v, px, y + cls * E, nx, ny, at);
     }
     free(px);
-    kpipe fa = D == 64 ? g.fa_d64 : D == 96 ? g.fa_d96 : g.fa_d128;
+    kpipe fa = D == 64 ? g.fa_d64 : D == 72 ? g.fa_d72 : D == 96 ? g.fa_d96 : g.fa_d128;
     for (int il = 0; !bad && il <= v->n_layer; il++) @autoreleasepool {   // a command buffer each; the last one: the merger
         const vit_layer *l = &v->l[il]; char name[32];
         snprintf(name, sizeof name, il < v->n_layer ? "v.blk.%d." : "mm.", il); map_block(v, &g, name);
         pass b = { .m = v, .g = &g, .cb = [g.cq commandBuffer] };
         open_enc(&b);
         #define SLICES(n) for (int r = 0; r < (n) && (b.T = (n) - r < T ? (n) - r : T); r += T)
-        if (!il) SLICES(N) norm(&b, x + r * E, x + r * E, v->pre);
+        if (!il && v->pre.w != v->one) SLICES(N) norm(&b, x + r * E, x + r * E, v->pre);
         if (il == v->n_layer) {
             if (v->post.w != v->one) SLICES(N) norm(&b, x + r * E, x + r * E, v->post);
             SLICES(C) {
-                VIT p = { .T = b.T, .r0 = r, .E = E, .x_off = x, .y_off = a, .cell_off = i_cell, .cat = v->type == VIT_INKLING2 };
+                VIT p = { .T = b.T, .r0 = r, .E = E, .x_off = x, .y_off = a, .cell_off = i_cell, .cat = v->type == VIT_QWEN4 || v->type == VIT_INKLING2 };
                 bind(&b, 0, g.act); bind(&b, 1, g.I); ARGS(&b, 2, p); grid(&b, g.vit_fold, (size_t)b.T * 4 * E);
                 for (int i = 0; i < 3 && v->mm[i].d; i++) {   // from a to t, to a, and so on; GELU between two layers, but for Mistral 5's first
                     int last = i == 2 || !v->mm[i + 1].d; uint32_t to = last ? o + r * LE : i % 2 ? a : t;
                     matmul(&b, &v->mm[i], i % 2 ? t : a, to, 0, 0);
-                    if (!last && (i || v->type != VIT_MISTRAL5)) gelu(&b, to, (uint32_t)v->mm[i].ne1, v->zero);
+                    if (!last && (i || v->type != VIT_MISTRAL5)) gelu(&b, to, (uint32_t)v->mm[i].ne1, i ? v->zero : v->bmm);
                 }
             }
         } else {
@@ -209,7 +220,7 @@ float *vit_encode(vit *v, const uint8_t *rgb, int w, int h, int *cx, int *cy) {
                 norm(&b, x + r * E, t, l->ln1);
                 par_begin(&b); matmul(&b, &l->q, t, a, 0, 0); matmul(&b, &l->k, t, k, 0, 0); matmul(&b, &l->v, t, vv, 0, 0); par_end(&b);
                 VIT p = { .T = b.T, .r0 = r, .H = v->H, .D = D, .q_off = a, .k_off = k, .v_off = vv, .bq = l->bq, .bk = l->bk, .bv = l->bv,
-                          .at_off = i_at, .base = v->base, .shift = rope ? 2 : 0 };
+                          .at_off = i_at, .split = v->type == VIT_QWEN4, .base = v->base, .shift = v->type == VIT_MISTRAL5 ? 2 : 0 };
                 bind(&b, 0, g.act); bind(&b, 1, g.S); bind(&b, 2, g.I); ARGS(&b, 3, p); bind(&b, 4, q[1]); bind(&b, 5, q[2]);
                 [b.e setBuffer:q[0] offset:(size_t)r * E * 2 atIndex:6];
                 grid(&b, g.vit_qkv, (size_t)b.T * E / 2);
@@ -237,6 +248,7 @@ float *vit_encode(vit *v, const uint8_t *rgb, int w, int h, int *cx, int *cy) {
     }
     if (!bad) memcpy(out, (float *)g.act.contents + o, (size_t)C * LE * 4);
     else free(out), out = NULL;
+    for (size_t i = 0; out && v->bout && i < (size_t)C * LE; i++) out[i] += v->bout[i % LE];
     map_block(v, &g, NULL);
     for (int i = 0; i < 3; i++) [q[i] release];
     [g.act release]; [g.xh release]; [g.I release];
@@ -270,7 +282,9 @@ static char *full(char s[96], int il, const char *name) {   // the name of a ten
 }
 static W mat(const vit *v, int il, const char *name, int64_t ne0, int64_t ne1) {   // a matrix; ne1 0: of any number of rows
     char s[96]; const gtensor *t = gguf_tensor(&v->f, full(s, il, name));
-    need(t && (int64_t)t->ne[0] == ne0 && (!ne1 || (int64_t)t->ne[1] == ne1) && t->ne[1] % 64 == 0 && t->ne[2] == 1 && row_bytes(t->type, ne0), s);
+    need(t && (int64_t)t->ne[0] == ne0 && (!ne1 || (int64_t)t->ne[1] == ne1) && t->ne[2] == 1 && row_bytes(t->type, ne0) &&
+         ne0 % 16 == 0 && row_bytes(t->type, ne0) * 256 == row_bytes(t->type, 256) * ne0, s);   // whole blocks, half chunks at least
+    wtype(t->type);   // one the GPU cannot multiply stops the start, not the first picture
     return (W){ t->data, t->type, ne0, t->ne[1], 1 };
 }
 static const float *raw(const vit *v, const char *name, uint64_t n) {   // an f32 tensor of n values, read from the file
@@ -299,31 +313,42 @@ vit *vit_load(const gpu *eng, const char *path, int type, const tokenizer *tok, 
     memcpy(v->mean, me->v.a.p, 12); memcpy(v->std, sd->v.a.p, 12);
     int E = v->E = ku(v, V "embedding_length"), FF = v->FF = ku(v, V "feed_forward_length"), H = v->H = ku(v, V "attention.head_count");
     v->type = type; v->LE = LE; v->n_layer = ku(v, V "block_count"); v->eps = (float)ep->v.f; v->base = fb ? (float)fb->v.f : 10000;
-    need(H > 0 && E > 0 && E % H == 0 && (E / H == 64 || E / H == 96 || E / H == 128) && E % 256 == 0 && FF > 0 && FF % 64 == 0 && v->n_layer > 0 && v->n_layer < MAX_LAYERS &&
+    need(H > 0 && E > 0 && E % H == 0 && (E / H == 64 || E / H == 72 || E / H == 96 || E / H == 128) && FF > 0 && v->n_layer > 0 && v->n_layer < MAX_LAYERS &&
          ku(v, V "patch_size") == P && ku(v, V "spatial_merge_size") == 2 && (type != VIT_MISTRAL5 || ku(v, V "preproc_image_size") == SIDE), "sizes");
     #undef V
     v->zero = region(&v->s_top, E > FF ? E : FF); v->one = region(&v->s_top, E);   // where the file has no bias or no scale
     if (!(v->s_tmp = calloc(v->s_top, 4))) abort();
     for (int e = 0; e < E; e++) v->s_tmp[v->one + e] = 1;
     if (!(v->patch = calloc((size_t)VIN * E, sizeof(float)))) abort();
-    for (int i = 0; i < 1 + (type == VIT_GLIMMER); i++) {   // Glimmer: one for each of two frames of a film, here twice the same picture
+    for (int i = 0; i < 1 + (type == VIT_GLIMMER || type == VIT_QWEN4); i++) {   // these two: one for each of two frames of a film, here twice the same picture
         const float *p = raw(v, i ? "v.patch_embd.weight.1" : "v.patch_embd.weight", (uint64_t)VIN * E);
         for (int e = 0; e < E; e++) for (int k = 0; k < VIN; k++) v->patch[(size_t)k * E + e] += p[(size_t)e * VIN + k];
     }
-    if (type != VIT_MISTRAL5) v->pos = raw(v, "v.position_embd.weight", (uint64_t)GRID * GRID * E);
+    if (KIND[type].grid) v->pos = raw(v, "v.position_embd.weight", (uint64_t)KIND[type].grid * KIND[type].grid * E);
+    if (type == VIT_QWEN4) v->bpatch = raw(v, "v.patch_embd.bias", E), v->bout = raw(v, "mm.2.bias", LE);
     if (type == VIT_INKLING2) v->cls[0] = raw(v, "v.class_embd", E), v->cls[1] = raw(v, "v.class_position_embd.weight", E);
     int rms = type == VIT_MISTRAL5; uint32_t b0 = rms ? v->zero : NONE;   // the biases of the others must be there
-    v->pre = (vec2){ vec(v, -1, "v.pre_ln.weight", E, NONE), vec(v, -1, "v.pre_ln.bias", E, b0) };
+    v->pre = type == VIT_QWEN4 ? (vec2){ v->one, v->zero } : (vec2){ vec(v, -1, "v.pre_ln.weight", E, NONE), vec(v, -1, "v.pre_ln.bias", E, b0) };
     v->post = type == VIT_INKLING2 ? (vec2){ v->one, v->zero } : (vec2){ vec(v, -1, rms ? "mm.input_norm.weight" : "v.post_ln.weight", E, NONE), vec(v, -1, "v.post_ln.bias", E, b0) };
     if (rms) v->mm[0] = mat(v, -1, "mm.patch_merger.weight", 4 * E, E), v->mm[1] = mat(v, -1, "mm.1.weight", E, LE), v->mm[2] = mat(v, -1, "mm.2.weight", LE, LE);
     else if (type == VIT_INKLING2) v->mm[0] = mat(v, -1, "mm.1.weight", 4 * E, 0), v->mm[1] = mat(v, -1, "mm.2.weight", v->mm[0].ne1, LE);
+    else if (type == VIT_QWEN4) v->mm[0] = mat(v, -1, "mm.0.weight", 4 * E, 4 * E), v->mm[1] = mat(v, -1, "mm.2.weight", 4 * E, LE);
     else v->mm[0] = mat(v, -1, "mm.0.weight", 4 * E, 0), v->mm[1] = mat(v, -1, "mm.1.weight", v->mm[0].ne1, 0), v->mm[2] = mat(v, -1, "mm.2.weight", v->mm[1].ne1, LE);
+    v->bmm = type == VIT_QWEN4 ? vec(v, -1, "mm.0.bias", 4 * E, NONE) : v->zero;
     for (int il = 0; il < v->n_layer; il++) {
         vit_layer *l = &v->l[il];
-        l->q = mat(v, il, "attn_q.weight", E, E); l->k = mat(v, il, "attn_k.weight", E, E); l->v = mat(v, il, "attn_v.weight", E, E); l->o = mat(v, il, "attn_out.weight", E, E);
+        if (type == VIT_QWEN4) {   // q, k and v, one after the other
+            l->q = mat(v, il, "attn_qkv.weight", E, 3 * E); l->q.ne1 = E; l->k = l->v = l->q;
+            l->k.d = (const uint8_t *)l->q.d + E * row_bytes(l->q.type, E); l->v.d = (const uint8_t *)l->k.d + E * row_bytes(l->q.type, E);
+            l->bq = vec(v, il, "attn_qkv.bias", 3 * E, NONE); l->bk = l->bq + E; l->bv = l->bk + E;
+        } else {
+            l->q = mat(v, il, "attn_q.weight", E, E); l->k = mat(v, il, "attn_k.weight", E, E); l->v = mat(v, il, "attn_v.weight", E, E);
+            l->bq = vec(v, il, "attn_q.bias", E, b0); l->bk = vec(v, il, "attn_k.bias", E, b0); l->bv = vec(v, il, "attn_v.bias", E, b0);
+        }
+        l->o = mat(v, il, "attn_out.weight", E, E);
         l->up = mat(v, il, "ffn_up.weight", E, FF); l->down = mat(v, il, "ffn_down.weight", FF, E);
         if (rms) l->gate = mat(v, il, "ffn_gate.weight", E, FF);
-        l->bq = vec(v, il, "attn_q.bias", E, b0); l->bk = vec(v, il, "attn_k.bias", E, b0); l->bv = vec(v, il, "attn_v.bias", E, b0); l->bup = vec(v, il, "ffn_up.bias", FF, b0);
+        l->bup = vec(v, il, "ffn_up.bias", FF, b0);
         l->ln1 = (vec2){ vec(v, il, "ln1.weight", E, NONE), vec(v, il, "ln1.bias", E, b0) };
         l->ln2 = (vec2){ vec(v, il, "ln2.weight", E, NONE), vec(v, il, "ln2.bias", E, b0) };
         uint32_t s0 = type == VIT_INKLING2 ? NONE : v->one;

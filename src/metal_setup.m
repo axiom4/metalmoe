@@ -1,6 +1,7 @@
 // Metal setup for Qwen4-35B-A3B: compile the kernels, wrap the weights, allocate scratch and state.
 // Weights are not copied: Metal buffers wrap the GGUF mmap (no-copy). The PLE table (11 GB) stays CPU-side.
 #include "metal_gpu.h"
+#include "vit.h"
 #include "quant.h"
 #include "kernels_src.h"
 #include <stdio.h>
@@ -266,6 +267,8 @@ int metalmoe_gpu_init(metalmoe *m) {
     metalmoe_gpu_reset(m);
     return 0;
 }
+
+struct vit *metalmoe_vit(metalmoe *m, const char *mmproj) { return vit_load(m->gpu, mmproj, VIT_QWEN4, m->tok, m->n_embd); }
 
 void metalmoe_gpu_reset(metalmoe *m) {
     gpu *g = m->gpu;

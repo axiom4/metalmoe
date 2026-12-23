@@ -12,7 +12,8 @@
 #include <string.h>
 
 enum { N_OUT = 96, T_MV = 3, T_MM = 40 };
-static int N_IN;   // 512 (16 lanes per matvec row, as the expert down projection) and 2048
+static int N_IN;   // 512 (16 lanes per matvec row, as the expert down projection), 2048, and 2064: bf16 rows that end in half a
+                   // chunk, as those of Qwen4's image encoder (4304)
 
 static id<MTLDevice> dev;
 static uint32_t rng = 12345;
@@ -31,7 +32,7 @@ static double run(id<MTLLibrary> lib, const char *kname, id<MTLBuffer> W, size_t
     id<MTLCommandQueue> cq = [dev newCommandQueue];
     id<MTLBuffer> A = [dev newBufferWithLength:(size_t)T * (N_IN + N_OUT) * 4 options:MTLResourceStorageModeShared];
     id<MTLBuffer> I = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
-    id<MTLBuffer> X = [dev newBufferWithLength:(size_t)T * N_IN * 2 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> X = [dev newBufferWithLength:(size_t)T * N_IN * 2 + 32 options:MTLResourceStorageModeShared];
     float *a = A.contents; __fp16 *xh = X.contents;
     memcpy(a, x, (size_t)T * N_IN * 4);
     for (int i = 0; i < T * N_IN; i++) xh[i] = x[i];
@@ -70,10 +71,10 @@ int main(void) {
     if (!lib) { fprintf(stderr, "metal compile: %s\n", err.localizedDescription.UTF8String); return 1; }
 
     const struct { uint32_t t; const char *name; } types[] = {
-        { T_Q2_K, "q2_K" }, { T_Q3_K, "q3_K" }, { T_Q4_K, "q4_K" }, { T_Q5_K, "q5_K" }, { T_Q6_K, "q6_K" }, { T_Q8_0, "q8_0" }, { T_NVFP4, "nvfp4" }, { T_MXFP4, "mxfp4" } };
+        { T_Q2_K, "q2_K" }, { T_Q3_K, "q3_K" }, { T_Q4_K, "q4_K" }, { T_Q5_K, "q5_K" }, { T_Q6_K, "q6_K" }, { T_Q8_0, "q8_0" }, { T_NVFP4, "nvfp4" }, { T_MXFP4, "mxfp4" }, { T_BF16, "bf16" } };
     int bad = 0;
-    for (int sz = 0; sz < 2; sz++) {
-    N_IN = sz ? 2048 : 512;
+    for (int sz = 0; sz < 3; sz++) {
+    N_IN = (int[]){ 512, 2048, 2064 }[sz];
     printf("n_in %d\n", N_IN);
     float *w = malloc(sizeof(float) * N_IN * N_OUT), *x = malloc(sizeof(float) * T_MM * N_IN);
     float *dq = malloc(sizeof(float) * N_IN * N_OUT), *gg = malloc(sizeof(float) * N_IN * N_OUT);
@@ -82,6 +83,7 @@ int main(void) {
     for (int i = 0; i < T_MM * N_IN; i++) x[i] = frand();
     for (size_t ti = 0; ti < sizeof types / sizeof *types; ti++) {
         uint32_t t = types[ti].t;
+        if (N_IN % 32 && t != T_BF16) continue;
         size_t rb = row_bytes(t, N_IN);
         if (rb != ggml_row_size((enum ggml_type)t, N_IN)) { printf("%s: row bytes %zu vs ggml %zu\n", types[ti].name, rb, ggml_row_size((enum ggml_type)t, N_IN)); bad = 1; continue; }
         id<MTLBuffer> W = [dev newBufferWithLength:rb * N_OUT options:MTLResourceStorageModeShared];
@@ -99,7 +101,7 @@ int main(void) {
                 ref[tk * N_OUT + r] = s;
             }
         char kn[32];
-        snprintf(kn, sizeof kn, "mv_%s", types[ti].name);    double e_mv = run(lib, kn, W, rb, T_MV, x, ref);
+        snprintf(kn, sizeof kn, "mv_%s", types[ti].name);    double e_mv = N_IN % 32 ? 0 : run(lib, kn, W, rb, T_MV, x, ref);   // the matvecs take whole chunks
         snprintf(kn, sizeof kn, "mm_%s", types[ti].name);    double e_mm = run(lib, kn, W, rb, T_MM, x, ref);
         snprintf(kn, sizeof kn, "mh64_%s", types[ti].name);  double e_64 = run(lib, kn, W, rb, T_MM, x, ref);
         snprintf(kn, sizeof kn, "mh128_%s", types[ti].name); double e_128 = run(lib, kn, W, rb, T_MM, x, ref);

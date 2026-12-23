@@ -1,10 +1,11 @@
-// Image input against llama.cpp mtmd: the image embeddings (vision_encode vs mtmd_encode_chunk on the same decoded
+// Image input of Qwen4 against llama.cpp mtmd: the image embeddings (vit_encode vs mtmd_encode_chunk on the same decoded
 // pixels) and the language model's logits after a prompt holding the image (M-RoPE positions, image rows in place of
 // token embeddings). llama.cpp runs first and is freed: both models at once exhaust 36 GB. Then an image left queued by
 // an interrupted request, cleared with metalmoe_clear_images: the run after it must give the same logits.
 // usage: vision_test model-00001.gguf mmproj.gguf image ["prompt with <__media__>"]
 #include "metalmoe.h"
 #include "vision.h"
+#include "vit.h"
 #include "llama.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
@@ -45,7 +46,7 @@ int main(int argc, char **argv) {
     llama_backend_init();
     struct llama_model *lm = llama_model_load_from_file(argv[1], llama_model_default_params());
     struct mtmd_context_params mp = mtmd_context_params_default();
-    mp.image_min_tokens = 8; mp.image_max_tokens = 1024;   // vision_size's defaults
+    mp.image_min_tokens = 8; mp.image_max_tokens = 1024;   // vit_size's defaults
     if (getenv("REF_CPU")) mp.use_gpu = false;             // encoder reference on the CPU: f32 throughout
     mtmd_context *mc = lm ? mtmd_init_from_file(argv[2], lm, mp) : NULL;
     struct llama_context_params cp = llama_context_default_params();
@@ -83,15 +84,14 @@ int main(int argc, char **argv) {
     llama_free(lc); llama_model_free(lm); llama_backend_free();
 
     // phase 2: ours
-    vision *v = vision_load(argv[2]);
-    if (!v) return 1;
+    metalmoe *m = metalmoe_load(argv[1], 4096);
+    vit *v;
+    if (!m || metalmoe_gpu_init(m) || !(v = metalmoe_vit(m, argv[2]))) return 1;
     int nx, ny;
     double t0 = now();
-    float *emb = vision_encode(v, rgb, w, h, &nx, &ny);
+    float *emb = vit_encode(v, rgb, w, h, &nx, &ny);
     double te = now() - t0;
     if (!n_img) {   // baseline: the same comparison on text alone
-        metalmoe *m = metalmoe_load(argv[1], 4096);
-        if (!m || metalmoe_gpu_init(m)) return 1;
         float *a = metalmoe_eval_gpu(m, toks, n);
         double dm, c = corr(a, ref, nv, &dm);
         printf("text only: %d tokens | logits corr %.6f maxdiff %.3f | top ours %d llama %d\n", n, c, dm, argmax(a, nv), argmax(ref, nv));
@@ -103,13 +103,12 @@ int main(int argc, char **argv) {
     printf("image %dx%d -> %dx%d tokens, encoded in %.2f s | embeddings corr %.6f (worst token %.6f) maxdiff %.4f\n",
            w, h, nx, ny, te, ce, worst, dmax);
 
-    metalmoe *m = metalmoe_load(argv[1], 4096);
     // REF_EMB: the language model on llama.cpp's image rows, to separate the encoder from the M-RoPE path
     if (getenv("REF_EMB")) { memcpy(emb, ref_e, (size_t)n_img * E * sizeof(float)); printf("language model on llama.cpp's image rows\n"); }
     size_t eb = (size_t)n_img * E * sizeof(float);
     float *emb2 = malloc(eb), *junk = calloc(1, eb);
     memcpy(emb2, emb, eb);
-    if (!m || metalmoe_gpu_init(m) || metalmoe_add_image(m, emb, nx, ny)) return 1;
+    if (metalmoe_add_image(m, emb, nx, ny)) return 1;
     float *a = metalmoe_eval_gpu(m, toks, n);
     if (!a) return 1;
     float *first = malloc(nv * sizeof(float));
@@ -123,9 +122,9 @@ int main(int argc, char **argv) {
     double cl = corr(a, ref, nv, &dmax);
     int ia = argmax(a, nv), ib = argmax(ref, nv);
     printf("%d tokens (%d image) | logits corr %.6f maxdiff %.3f | top ours %d llama %d\n", n, n_img, cl, dmax, ia, ib);
-    // tolerances: the encoder runs f32 here, bf16-ish on llama's Metal; the last logits of a text-only prompt of 405
-    // tokens already correlate only 0.96 between the two engines (prefill blocks, router near ties of the Q4 model)
-    int ok = same && ce > 0.999 && worst > 0.97 && cl > 0.95 && (ia == ib || fabs(ref[ia] - ref[ib]) < 0.5);
+    // tolerances: the logits after a picture are chaotic (router near ties of the Q4 model). Noise of 1e-4 of the image rows
+    // moves their correlation between 0.80 and 0.98; another picture's rows give 0.45
+    int ok = same && ce > 0.999 && worst > 0.97 && cl > 0.7 && (ia == ib || fabs(ref[ia] - ref[ib]) < 0.5);
     printf("%s\n", ok ? "OK" : "FAIL");
     return !ok;
 }

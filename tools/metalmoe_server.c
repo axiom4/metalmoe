@@ -119,8 +119,7 @@ static void user_turn(rnd *r, sb *u, int *open) {
 
 // ---------- images (-v mmproj) ----------
 static const char *g_mmproj;   // set: image blocks go to the model (the front process only sizes them)
-static vision *g_vis;          // Qwen4's encoder
-static vit *g_vit;             // that of the others, part of their engine
+static vit *g_vit;             // the encoder, on the engine's GPU
 static uint64_t fnv(const void *p, size_t n);
 static uint8_t *b64(const char *s, size_t n, size_t *out) {
     uint8_t *o = malloc(n / 4 * 3 + 3);
@@ -176,13 +175,12 @@ static int image_tokens(rnd *r, const jv *blk) {
     const marks mk = image_marks();
     if (!data) return 0;
     if (!r->t) { ctl(r, mk.open); ctl(r, mk.cell); ctl(r, mk.close); return 1; }   // the self-tests of the templates: one cell
-    size_t len; int w, h, rw, rh;
+    size_t len; int w, h;
     uint8_t *bytes = b64(data->s, data->len, &len), *rgb = bytes ? vision_decode(bytes, len, &w, &h) : NULL;
     free(bytes);
     if (!rgb) return 0;
-    vision_size(w, h, &rw, &rh);
-    rimg im = { rgb, w, h, rw / 32, rh / 32, 0 };
-    if (g_mi5 || g_ink || g_glim) vit_size(g_mi5 ? VIT_MISTRAL5 : g_ink ? VIT_INKLING2 : VIT_GLIMMER, w, h, &im.nx, &im.ny);
+    rimg im = { .rgb = rgb, .w = w, .h = h };
+    vit_size(g_mi5 ? VIT_MISTRAL5 : g_ink ? VIT_INKLING2 : g_glim ? VIT_GLIMMER : VIT_QWEN4, w, h, &im.nx, &im.ny);
     uint64_t key = fnv(data->s, data->len);
     ctl(r, mk.open);
     flush(r);
@@ -1573,9 +1571,9 @@ static void messages(int fd, const jv *req) {
         for (int p = im->at, k = 0; k < im->nx * im->ny; p++) if (r.tok[p] < 0) k++, done += p < reuse;
         if (done == im->nx * im->ny || (M && done)) continue;   // metalmoe keeps the image of the cells it has
         double ti = now();
-        float *e = g_vit ? vit_encode(g_vit, im->rgb, im->w, im->h, &nx, &ny) : g_vis ? vision_encode(g_vis, im->rgb, im->w, im->h, &nx, &ny) : NULL;
-        if (!e || nx != im->nx || ny != im->ny || (g_vit ? vit_add(g_vit, e, done, nx * ny) : metalmoe_add_image(M, e, nx, ny))) {
-            reply_error(fd, 400, "invalid_request_error", g_vis || g_vit ? "cannot encode an image" : "images need the encoder (-v mmproj.gguf)");
+        float *e = vit_encode(g_vit, im->rgb, im->w, im->h, &nx, &ny);
+        if (!e || nx != im->nx || ny != im->ny || (M ? metalmoe_add_image(M, e, nx, ny) : vit_add(g_vit, e, done, nx * ny))) {
+            reply_error(fd, 400, "invalid_request_error", g_vit ? "cannot encode an image" : "images need the encoder (-v mmproj.gguf)");
             goto out;
         }
         fprintf(stderr, "image %dx%d: %d tokens in %.2f s\n", im->w, im->h, nx * ny, now() - ti);
@@ -2317,12 +2315,11 @@ static int engine_init(const char *path, const char *mtp) {
     if (g_temp < 0) g_temp = g_mi5 ? 1 : 0.6f;
     g_minp = g_mi5 ? 0.005f : 0.05f; g_topp = g_mi5 ? 1 : 0.95f; g_topk = g_mi5 ? 0 : 20;
     if (g_mi5 ? !(MI = mi5_load(path, mtp, g_mmproj, g_ctx)) : g_glim ? !(GL = glim_load(path, g_mmproj, g_nw ? 4096 : g_ctx)) : g_ink ? !(I2 = ink2_load(path, g_nw ? 4096 : g_ctx)) || (!g_nw && ink2_gpu_init(I2, g_mmproj))
-              : !(M = metalmoe_load(path, g_nw ? 4096 : g_ctx)) || (!g_nw && ((mtp && metalmoe_load_mtp(M, mtp)) || metalmoe_gpu_init(M)))) {
+              : !(M = metalmoe_load(path, g_nw ? 4096 : g_ctx)) || (!g_nw && ((mtp && metalmoe_load_mtp(M, mtp)) || metalmoe_gpu_init(M) || (g_mmproj && !(g_vit = metalmoe_vit(M, g_mmproj)))))) {
         fprintf(stderr, "cannot load the model\n"); return 1;
     }
     if (g_ink && mtp && !g_nw && !(DS = ink2_dspark_load(I2, mtp))) { fprintf(stderr, "cannot load the drafter %s\n", mtp); return 1; }
-    g_vit = MI ? mi5_vit(MI) : GL ? glim_vit(GL) : I2 ? ink2_vit(I2) : NULL;
-    if (g_mmproj && M && !g_nw && !(g_vis = vision_load(g_mmproj))) { fprintf(stderr, "cannot load %s\n", g_mmproj); return 1; }
+    if (!M) g_vit = MI ? mi5_vit(MI) : GL ? glim_vit(GL) : ink2_vit(I2);
     struct stat st;   // disk snapshots belong to this model file
     if (g_snapdir && (stat(path, &st) || (mkdir(g_snapdir, 0700) && errno != EEXIST))) { perror(g_snapdir); return 1; }
     if (g_snapdir) { uint64_t k[4] = { (uint64_t)st.st_size, (uint64_t)st.st_mtime, (uint64_t)!!mtp, GL || MI ? 0 : I2 ? ink2_weights_key(I2) : metalmoe_weights_key(M) }; g_model_key = fnv(k, sizeof k); }
