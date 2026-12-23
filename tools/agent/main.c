@@ -32,7 +32,7 @@ static char *env_section(void) {
     sb_printf(&s, "# Environment\nWorking directory: %s\nGit repository: %s\nPlatform: %s %s\nToday's date: %s\nModel: %s\n",
               C.cwd, git ? "yes" : "no", u.sysname, u.release, day, C.model);
     if (git) {
-        char *argv[] = { "git", "status", "--short", "--branch", NULL };
+        char *argv[] = { "/usr/bin/sandbox-exec", "-p", sandbox_profile(), "git", "status", "--short", "--branch", NULL };   // .git/config can name programs to run
         proc_res r;
         if (!proc_run(argv, C.cwd, NULL, 5000, 1, 0, &r) && !r.status) {
             truncate_middle(&r.out, 2000);
@@ -501,7 +501,7 @@ static int slash(const char *line) {   // 1: handled; 0: not a command; -1: exit
 
 // ---------------------------------------------------------------- one prompt
 static char *git_branch(void) {
-    char *argv[] = { "git", "rev-parse", "--abbrev-ref", "HEAD", NULL };
+    char *argv[] = { "/usr/bin/sandbox-exec", "-p", sandbox_profile(), "git", "rev-parse", "--abbrev-ref", "HEAD", NULL };
     proc_res r; char *b = NULL;
     if (!proc_run(argv, C.cwd, NULL, 2000, 0, 0, &r) && !r.status && r.out.p) b = strndup(r.out.p, strcspn(r.out.p, "\n"));
     proc_res_free(&r);
@@ -661,6 +661,10 @@ static int perm_bash(const char *cmd) {
 static void perm_list(const char **cmd, int want, const char *what) {
     for (; *cmd; cmd++) { int got = perm_bash(*cmd); if (got != want) { fprintf(stderr, "FAIL %s: %s (%d, not %d)\n", what, *cmd, got, want); fails++; } }
 }
+static int perm_key(const char *tool, const char *key, const char *val) {
+    jv in = jobj(); jset(&in, key, jstrv(val)); char why[256];
+    int r = perm_check(tool, &in, why, sizeof why); jfree(&in); return r;
+}
 static int selftest(void) {
     fails += api_selftest();
     // permission rules
@@ -775,6 +779,16 @@ static int selftest(void) {
     CHECK(access(outside, F_OK) && strstr(r.text, "not permitted"), "sandbox blocks writes outside");
     char *ins = xasprintf("%s/sub/inside.txt", real); CHECK(!access(ins, F_OK), "sandbox allows writes inside"); free(ins);
     free(r.text); free(cmd); unlink(outside); free(outside);
+    // the agent's own settings: not from the sandbox, nor with Write, whatever the way there
+    char *own = xasprintf("%s/.metalmoe", real), *own2 = xasprintf("%s/m", real), *set = xasprintf("%s/settings.json", own); mkdirs(own); write_file(set, "{}", 2); if (symlink(".metalmoe", own2)) {}
+    jset(&b, "command", jstrv("cd .. ; echo x > .metalmoe/settings.json; echo x > .METALMOE/settings.local.json; echo x > m/new.json; ln .metalmoe/settings.json h; mkdir y; mv y sub/.metalmoe"));
+    r = tool_run(&cv, "Bash", &b, 0); free(r.text); body = read_file(set, NULL);
+    CHECK(body && !strcmp(body, "{}"), "Bash cannot write the settings"); free(body);
+    char *nw[] = { ".metalmoe/settings.local.json", "m/new.json", "h", "sub/.metalmoe" };
+    for (int i = 0; i < 4; i++) { char *q = xasprintf("%s/%s", real, nw[i]); CHECK(access(q, F_OK), nw[i]); free(q); }
+    CHECK(perm_key("Write", "file_path", ".metalmoe/settings.json") == PERM_DENY && perm_key("Write", "file_path", ".METALMOE/hooks/a.sh") == PERM_DENY &&
+          perm_key("Edit", "file_path", "m/settings.json") == PERM_DENY && perm_key("Write", "file_path", ".metalmoe/commands/a.md") == PERM_ALLOW, "Write and the settings");
+    free(own); free(own2); free(set);
     // a symlink that leads out
     char *ln = xasprintf("%s/escape", real); if (symlink(getenv("HOME"), ln)) {}
     jv sw = jobj(); jset(&sw, "file_path", jstrv("escape/.mmagent-selftest")); jset(&sw, "content", jstrv("x"));

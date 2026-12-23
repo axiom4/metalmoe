@@ -287,7 +287,10 @@ metalmoe_agent -c                             # continue the last session here; 
   (symlinks resolved). Bash runs under `sandbox-exec`: it writes only in the working directory and `$TMPDIR` (not
   `/tmp`, not `~`: tools that keep a cache in `~` need it moved, e.g. `"env": {"npm_config_cache": ".npm-cache"}`),
   cannot read keys and credentials (`~/.ssh`, `~/.aws`, `~/.gnupg`, keychains, `~/.config/gh`…), and the directory a
-  command `cd`s to outside is reset. The sandbox failing to start stops the command.
+  command `cd`s to outside is reset. The sandbox failing to start stops the command. A `.metalmoe` folder can be written
+  only by the user (Write and Edit: only its `.md` files), because the hooks and MCP servers set there run outside the
+  sandbox at the next start: a git checkout that changes one must be run by hand. Not protected: `.git/hooks`, and the
+  scripts in the project that your own hooks and MCP servers run.
 - **Harmful commands** are refused before any rule: sudo, su, doas; rm of `/`, `~`, `.`, `..` or `*`; piping into a
   shell (`curl … | sh`, `bash <(…)`); git push --force/--delete, reset --hard, clean -f; kill -1, killall, pkill;
   launchctl, crontab, osascript, security, defaults, diskutil, mkfs, dd to a device, shutdown and the like; a fork
@@ -884,7 +887,7 @@ model.
 | `sample_test` | `metalmoe_sample`: frequencies follow softmax(logits / t) (chi-square), determinism, min-p, top-k and top-p cuts, no model |
 | `snap_test model [mtp]` | snapshot restore without and with K/V rows and through a file: bit-identical logits; a truncated file is refused |
 | `metalmoe_server --selftest` | chat template rendering vs Jinja, images and PDF documents in the prompt, tool-call, thinking and stop-sequence stream parsing, domain filter, a client that leaves, no model |
-| `metalmoe_agent --selftest` | SSE parsing, permission rules and the commands they must find, file tools, Bash directory, Glob, Grep, pictures (Read, attached to a prompt, from an MCP server, from a private clipboard), PDF pages, a blocking hook, no server |
+| `metalmoe_agent --selftest` | SSE parsing, permission rules and the commands they must find, sandbox, file tools, Bash directory, Glob, Grep, pictures (Read, attached to a prompt, from an MCP server, from a private clipboard), PDF pages, a blocking hook, no server |
 | `gpu_bench model [n]` | decode speed and GPU time per token |
 | `split_bench model file` | decode attention split-K settings at long context |
 | `tok_test model [files]` | tokenizer vs llama.cpp (llama.cpp) |
