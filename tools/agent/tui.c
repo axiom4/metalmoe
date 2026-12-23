@@ -511,16 +511,19 @@ int tui_add(int kind, int depth, const char *s) {
         if (kind == E_ERROR || kind == E_WARN) fprintf(g_errf ? g_errf : stderr, "%s\n", s);
         return -1;
     }
+    if (C.json) return json_add(kind, depth, s);
     E = realloc(E, (NE + 1) * sizeof *E); if (!E) abort();
     entry *e = &E[NE]; memset(e, 0, sizeof *e);
     e->kind = kind; e->depth = depth; e->cw = -1;
     sb_puts(&e->text, s ? s : "");
     return NE++;
 }
-void tui_append(int idx, const char *s, size_t n) { if (idx >= 0 && idx < NE) sb_put(&E[idx].text, s, n); }
-void tui_set(int idx, const char *s) { if (idx >= 0 && idx < NE) { E[idx].text.n = 0; sb_puts(&E[idx].text, s); } }
+void tui_append(int idx, const char *s, size_t n) { if (C.json) json_append(idx, s, n); else if (idx >= 0 && idx < NE) sb_put(&E[idx].text, s, n); }
+void tui_set(int idx, const char *s) { if (C.json) json_set(idx, s); else if (idx >= 0 && idx < NE) { E[idx].text.n = 0; sb_puts(&E[idx].text, s); } }
+void tui_tool(int idx, const char *name, const jv *input) { if (C.json && idx >= 0) json_tool(idx, name, input); }
 static int sel_on;
 void tui_clear(void) {
+    if (C.json) { json_clear(); return; }
     for (int i = 0; i < NE; i++) { free(E[i].text.p); lfree(&E[i].cache); lfree(&E[i].side); }
     free(E); E = NULL; NE = 0; scroll_lines = 0; sel_on = 0; side_scroll = 0;
 }
@@ -540,19 +543,21 @@ static char hint[160]; static double hint_until;   // a short message in the sta
 static jv todos_v;
 static const char **cmd_names, **cmd_descs; static int ncmd;
 void tui_busy(const char *what) {
+    if (C.json) { if (tui_active) json_busy(what); return; }
     free(busy_label); busy_label = what ? xstrdup(what) : NULL;
     if (what) { busy_t0 = now_s(); stream_n = 0; }
     tui_redraw();
 }
-void tui_tokens(int ctx_used, int out_tok) { ctx_used_n = ctx_used; out_tok_n = out_tok; }
+void tui_tokens(int ctx_used, int out_tok) { if (C.json) json_tokens(ctx_used, out_tok); ctx_used_n = ctx_used; out_tok_n = out_tok; }
 void tui_stats(double tps, double turn, const char *br) {
+    if (C.json) json_stats(tps, turn, br);
     if (tps >= 0) st_tps = tps;
     if (turn >= 0) st_turn = turn;
     if (br) { free(st_branch); st_branch = *br ? xstrdup(br) : NULL; }
 }
 void tui_stream_tick(void) { stream_n++; }
-void tui_todos(const jv *t) { jfree(&todos_v); todos_v = t ? jcopy(t) : jarr(); }
-void tui_set_commands(const char **n, const char **d, int k) { cmd_names = n; cmd_descs = d; ncmd = k; }
+void tui_todos(const jv *t) { if (C.json) json_todos(t); jfree(&todos_v); todos_v = t ? jcopy(t) : jarr(); }
+void tui_set_commands(const char **n, const char **d, int k) { if (C.json) json_set_commands(n, d, k); cmd_names = n; cmd_descs = d; ncmd = k; }
 static void set_hint(const char *s) { snprintf(hint, sizeof hint, "%s", s); hint_until = now_s() + 2.5; }
 
 // ---------------------------------------------------------------- input editor
@@ -576,7 +581,7 @@ static void in_delete(size_t a, size_t b) {
     memmove(in.p + a, in.p + b, in.n - b + 1); in.n -= b - a; if (cur > a) cur = cur >= b ? cur - (b - a) : a;
 }
 static void in_set(const char *s) { in.n = 0; sb_puts(&in, s ? s : ""); cur = in.n; }
-void tui_set_input(const char *s) { in_set(s); }
+void tui_set_input(const char *s) { if (C.json) json_set_input(s); else in_set(s); }
 static size_t line_start(size_t i) { while (i && in.p[i - 1] != '\n') i--; return i; }
 static size_t line_end(size_t i) { while (i < in.n && in.p[i] != '\n') i++; return i; }
 static size_t col_of(size_t i) { size_t s = line_start(i), c = 0; while (s < i) { s = next_cp(s); c++; } return c; }
@@ -699,6 +704,7 @@ static void out(const char *s, size_t n) { while (n) { ssize_t k = write(1, s, n
 static void get_size(void) { struct winsize ws; if (!ioctl(1, TIOCGWINSZ, &ws) && ws.ws_col > 0) { W = ws.ws_col; H = ws.ws_row; } }
 static void on_winch(int s) { (void)s; winch = 1; }
 int tui_start(void) {
+    if (C.json) { json_start(); return 0; }
     if (!isatty(0) || !isatty(1)) return -1;
     setlocale(LC_CTYPE, "");
     tcgetattr(0, &orig_tio);
@@ -719,6 +725,7 @@ int tui_start(void) {
 void tui_stop(void) {
     if (!tui_active) return;
     tui_active = 0;
+    if (C.json) return;
     const char *s = "\x1b[?1000l\x1b[?1002l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[?1049l";
     out(s, strlen(s));
     tcsetattr(0, TCSAFLUSH, &orig_tio);
@@ -925,7 +932,7 @@ static void side_row(sb *f, const lines *side, int row, int lw, int sw) {
     sb_puts(f, "\x1b[0m");
 }
 void tui_redraw(void) {
-    if (!tui_active) return;
+    if (!tui_active || C.json) return;
     if (winch) { winch = 0; get_size(); }
     last_draw = now_s();
     sb f = {0};
@@ -1315,6 +1322,7 @@ static char *take_input(void) {
 }
 void tui_pump(void) {
     if (!tui_active || in_keys) return;
+    if (C.json) { json_pump(); return; }
     key k; int changed = 0;
     in_keys = 1;
     while (read_key(&k, 0)) {
@@ -1331,6 +1339,7 @@ void tui_pump(void) {
     if (changed || winch || now_s() - last_draw > 0.1) tui_redraw();
 }
 char *tui_take_queued(void) {   // the queued messages joined, NULL if none
+    if (C.json) return json_take_queued();
     if (!nq) return NULL;
     sb s = {0};
     for (int i = 0; i < nq; i++) { if (i) sb_puts(&s, "\n\n"); sb_puts(&s, qd[i]); free(qd[i]); }
@@ -1338,6 +1347,7 @@ char *tui_take_queued(void) {   // the queued messages joined, NULL if none
     return s.p;
 }
 char *tui_input(void) {
+    if (C.json) return json_input();
     if (nq) return tui_take_queued();   // the queued messages go together
     for (;;) {
         tui_redraw();
@@ -1364,6 +1374,7 @@ char *tui_input(void) {
 }
 int tui_choose(const char *title, const char *body, const char **opts, int nopts, int asked) {
     if (!tui_active) return -1;
+    if (C.json) return json_choose(title, body, opts, nopts, asked);
     dialog d = { title, body, opts, nopts, 0 };
     dlg = &d;
     int r = -1;

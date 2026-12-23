@@ -332,6 +332,8 @@ metalmoe_agent -c                             # continue the last session here; 
   `~/.metalmoe/sessions/<directory>/<id>.json` (`~/.metalmoe` is readable only by its user). Near the window's end
   (window − output limit − 13k) the conversation is summarized with the request the server recognizes as a compaction;
   when it is already too long for that, the largest tool results are shortened first.
+- **Other programs**: with `--json` another program is the screen: events on stdout, operations on stdin, one JSON object
+  per line. The protocol is described at the top of [jsonui.c](tools/agent/jsonui.c).
 - Not done: notebooks, restoring files on rewind, OAuth for MCP servers.
 
 ## Source map

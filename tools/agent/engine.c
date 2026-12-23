@@ -70,7 +70,7 @@ int engine_start(const char *name) {
     if (!mmproj) C.no_images = "no image encoder for this model";
     else if (stat(mmproj, &st)) { C.no_images = xasprintf("the model's image encoder is missing: %s", mmproj); mmproj = NULL; }
     // two models do not fit in 36 GB: swap, then GPU resets
-    char *argv[] = { "pgrep", "-f", "build/metalmoe_server", NULL };
+    char *argv[] = { "pgrep", "-x", "metalmoe_server", NULL };   // by its name: an app runs the one in its bundle
     proc_res r;
     if (!proc_run(argv, NULL, NULL, 5000, 0, 0, &r) && r.status == 0) {
         snprintf(err, sizeof err, "a metalmoe_server is running (pid %.*s): stop it first (tools/cc.sh stop), or connect to it with --url",
@@ -93,7 +93,7 @@ const char *engine_error(void) { return err; }
 int engine_wait(void) {
     if (state) return state;
     tui_busy("Loading the model");
-    while (!state) { if (tui_active) tui_pump(); usleep(50000); }
+    while (!state && !(C.json && g_interrupt)) { if (tui_active) tui_pump(); usleep(50000); }   // a program that quits does not wait for the model
     tui_busy(state > 0 ? "Thinking" : NULL);
     return state;
 }

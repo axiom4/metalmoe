@@ -2,6 +2,7 @@
 // The model runs in this process (engine.c): no server, no port.
 // usage: metalmoe_agent [-m qwen|inkling|qwen-ablated|inkling-ablated|glimmer|mistral|file.gguf] [prompt]   interactive, full screen
 //        metalmoe_agent -p "prompt"             print mode: one answer on stdout, no dialogs ("-": stdin)
+//        metalmoe_agent --json                  another program is the screen: events on stdout, operations on stdin (jsonui.c)
 //        options: -c (continue the last session here), -r [id] (resume), --permission-mode m,
 //                 --dangerously-skip-permissions, --url URL (a Messages API server instead), --selftest
 // Environment: METALMOE_AGENT_MODEL (default model), CLAUDE_CODE_MAX_CONTEXT_TOKENS (131072), CLAUDE_CODE_MAX_OUTPUT_TOKENS
@@ -20,6 +21,7 @@
 #include <unistd.h>
 
 int api_selftest(void);
+int json_selftest(void);
 void html_text(const char *h, sb *o);
 
 static conv MAIN;
@@ -129,8 +131,9 @@ static void ui_block(void *u, int idx, const jv *b) {
     const char *ty = jgets(b, "type");
     if (!ty) return;
     if (!strcmp(ty, "server_tool_use")) {
-        sb t = {0}; tool_display(jgets(b, "name") ? jgets(b, "name") : "?", jget(b, "input"), &t);
-        tui_add(E_TOOL, x->cv->depth, t.p); free(t.p);
+        const char *name = jgets(b, "name") ? jgets(b, "name") : "?";
+        sb t = {0}; tool_display(name, jget(b, "input"), &t);
+        tui_tool(tui_add(E_TOOL, x->cv->depth, t.p), name, jget(b, "input")); free(t.p);
     } else if (!strcmp(ty, "web_search_tool_result")) {
         jv *c = jget(b, "content");
         char *s = c && c->t == J_ARR ? xasprintf("%d results", c->n) : xstrdup(jgets(c, "error_code") ? jgets(c, "error_code") : "search failed");
@@ -384,7 +387,7 @@ static void replay(const jv *msgs) {
                 const char *t = jgets(b, "text");
                 if (t && (!user || strncmp(t, "<system-reminder>", 17))) tui_add(user ? E_USER : E_TEXT, 0, t);
             }
-            else if (!strcmp(ty, "tool_use")) { sb t = {0}; tool_display(jgets(b, "name"), jget(b, "input"), &t); tui_add(E_TOOL, 0, t.p); free(t.p); }
+            else if (!strcmp(ty, "tool_use")) { sb t = {0}; tool_display(jgets(b, "name"), jget(b, "input"), &t); tui_tool(tui_add(E_TOOL, 0, t.p), jgets(b, "name"), jget(b, "input")); free(t.p); }
             else if (!strcmp(ty, "tool_result")) {
                 jv *rc = jget(b, "content"); const char *s = rc && rc->t == J_STR ? rc->s : "";
                 if (rc && rc->t == J_ARR && rc->n) s = jgets(&rc->a[0], "text") ? jgets(&rc->a[0], "text") : "[picture]";   // see result_content
@@ -427,7 +430,7 @@ static void new_session(const char *source) {
     free(pending_ctx); pending_ctx = h.context ? xstrdup(h.context) : NULL;
     hook_out_free(&h);
 }
-static int is_command(const char *line) {   // /name, not the /path/of/a dropped file
+int is_command(const char *line) {   // /name, not the /path/of/a dropped file
     return line[0] == '/' && line[1] && !memchr(line + 1, '/', strcspn(line + 1, " \n"));
 }
 static int slash(const char *line) {   // 1: handled; 0: not a command; -1: exit
@@ -439,7 +442,7 @@ static int slash(const char *line) {   // 1: handled; 0: not a command; -1: exit
     else if (!strcmp(name, "help")) {
         sb_puts(&o, "Commands:\n");
         for (int i = 0; i < ncmds; i++) sb_printf(&o, "  /%-14s %s\n", cmd_names[i], cmd_descs[i]);
-        sb_puts(&o, "\nKeys: Enter send · Alt+Enter, Ctrl+J or \\ at the end: new line · Esc: interrupt · Shift+Tab: permission mode\n"
+        if (!C.json) sb_puts(&o, "\nKeys: Enter send · Alt+Enter, Ctrl+J or \\ at the end: new line · Esc: interrupt · Shift+Tab: permission mode\n"
                     "Ctrl+O: expand tool results · Ctrl+T: reasoning sidebar (wheel over it scrolls) · PgUp/PgDn, wheel: scroll · Up/Down: history · Ctrl+C twice or Ctrl+D: quit\n"
                     "Ctrl+R: search the prompt history · Ctrl+F: find in the transcript · drag with the mouse: copy (pbcopy)\n"
                     "@ then a path: attach a file (Tab or Enter picks) · drop a picture or a PDF on the terminal, or @ its path: show it to the model\n"
@@ -704,7 +707,7 @@ static int perm_key(const char *tool, const char *key, const char *val) {
     int r = perm_check(tool, &in, why, sizeof why); jfree(&in); return r;
 }
 static int selftest(void) {
-    fails += api_selftest();
+    fails += api_selftest() + json_selftest();
     // permission rules
     C.mode = MODE_DEFAULT;
     set_rules("Bash(npm test:*)", "Bash(rm:*)");
@@ -971,17 +974,23 @@ static void usage(void) {
         "  -p, --print           answer the prompt (or stdin) on stdout and exit\n"
         "  -c, --continue        continue the last session in this directory\n"
         "  -r, --resume [id]     resume a session (default: pick one)\n"
+        "  --json                another program is the screen: events on stdout, operations on stdin, a JSON object a line (see tools/agent/jsonui.c)\n"
         "  --url URL             use a Messages API server (metalmoe_server) instead of the engine in this process\n"
         "  --permission-mode m   default, acceptEdits, plan or bypassPermissions\n"
         "  --dangerously-skip-permissions   bypassPermissions\n"
         "  --selftest            run the built-in tests (no server)\n");
 }
 static void on_term(int s) { tools_cleanup(); tui_stop(); signal(s, SIG_DFL); raise(s); }   // a closed window, kill: no command stays behind
+static int give_up(const char *why) {   // before the conversation starts
+    if (C.json) { tui_start(); commands_load(); tui_add(E_ERROR, 0, why); }
+    else fprintf(g_errf ? g_errf : stderr, "%s\n", why);
+    return 1;
+}
 int main(int argc, char **argv) {
     curl_global_init(CURL_GLOBAL_DEFAULT);
     config_load();
     tools_init();
-    int print = 0, cont = 0, resume = 0; const char *resume_id = NULL, *url = NULL, *model = getenv("METALMOE_AGENT_MODEL"); sb prompt = {0};
+    int print = 0, cont = 0, resume = 0; const char *resume_id = NULL, *url = NULL, *named = NULL, *model = getenv("METALMOE_AGENT_MODEL"); sb prompt = {0};
     if (!model || !*model) model = "qwen";
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -990,13 +999,20 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "-p") || !strcmp(a, "--print")) print = 1;
         else if (!strcmp(a, "-c") || !strcmp(a, "--continue")) cont = 1;
         else if (!strcmp(a, "-r") || !strcmp(a, "--resume")) { resume = 1; if (i + 1 < argc && argv[i + 1][0] != '-') resume_id = argv[++i]; }
-        else if ((!strcmp(a, "-m") || !strcmp(a, "--model")) && i + 1 < argc) model = argv[++i];
+        else if ((!strcmp(a, "-m") || !strcmp(a, "--model")) && i + 1 < argc) model = named = argv[++i];
         else if (!strcmp(a, "--url") && i + 1 < argc) url = argv[++i];
+        else if (!strcmp(a, "--json")) C.json = 1;
         else if (!strcmp(a, "--permission-mode") && i + 1 < argc) {
             int m = mode_from_name(argv[++i]); if (m < 0) { fprintf(stderr, "unknown permission mode %s\n", argv[i]); return 2; } C.mode = m;
         } else if (!strcmp(a, "--dangerously-skip-permissions")) C.mode = MODE_BYPASS;
         else if (a[0] == '-' && a[1]) { fprintf(stderr, "unknown option %s\n", a); usage(); return 2; }
         else { if (prompt.n) sb_puts(&prompt, " "); sb_puts(&prompt, a); }
+    }
+    if (C.json) {
+        if (print) { fprintf(stderr, "--json or -p, not both\n"); return 2; }
+        const char *k = getenv("METALMOE_KEY");   // the program's, whatever other key the environment has
+        if (k && *k) { free(C.key); C.key = xstrdup(k); }
+        if (named || !url) { free(C.model); C.model = xstrdup(model); }
     }
     if (print && (!prompt.n || !strcmp(prompt.p, "-"))) {   // the prompt from stdin
         prompt.n = 0; char t[65536]; size_t k;
@@ -1013,11 +1029,11 @@ int main(int argc, char **argv) {
         int fd = open(lf, O_WRONLY | O_CREAT | O_APPEND, 0600);
         if (fd >= 0) { dup2(fd, 2); close(fd); }
         free(ld); free(lf);
-        if (engine_start(model)) { fprintf(g_errf, "%s\n", engine_error()); return 1; }
+        if (engine_start(model)) return give_up(engine_error());
     }
     MAIN.msgs = jarr();
     if (cont || (resume && resume_id)) {
-        if (session_load(resume_id, &MAIN.msgs, &g_todos)) { fprintf(g_errf ? g_errf : stderr, "no session to resume in %s\n", C.cwd); return 1; }
+        if (session_load(resume_id, &MAIN.msgs, &g_todos)) return give_up(xasprintf("no session to resume in %s", C.cwd));
     }
     if (print && !prompt.n) { fprintf(g_errf ? g_errf : stderr, "no prompt\n"); return 2; }
     if (!print) {
@@ -1026,7 +1042,9 @@ int main(int argc, char **argv) {
         commands_load();
         char *w = xasprintf("metalmoe-agent · %s · %s\n%s\n/help for commands · shift+tab: permission mode · esc: interrupt",
                             C.local ? model : C.model, C.local ? "engine in this process (loading…)" : C.base_url, C.cwd);
-        tui_add(E_INFO, 0, w); free(w);
+        if (!C.json) tui_add(E_INFO, 0, w);   // hello said it
+        else if (C.warn) tui_add(E_WARN, 0, C.warn);
+        free(w);
     }
     mcp_start();
     MAIN.system = build_system(NULL);
@@ -1064,11 +1082,13 @@ int main(int argc, char **argv) {
         free(line);
     }
     session_save(&MAIN.msgs, &g_todos);
+    if (C.json) { tui_stop(); g_interrupt = 0; }   // the end of stdin stops a turn, not the SessionEnd hooks
     jv ein = jobj(); jset(&ein, "reason", jstrv("exit"));
     hook_out h = hooks_run("SessionEnd", NULL, &ein); jfree(&ein); hook_out_free(&h);
     tools_cleanup();
     mcp_stop();
     tui_stop();
-    if (!print && MAIN.msgs.n) printf("Session %s saved · resume with: metalmoe_agent -r %s\n", C.session_id, C.session_id);
+    if (C.json) json_bye();
+    else if (!print && MAIN.msgs.n) printf("Session %s saved · resume with: metalmoe_agent -r %s\n", C.session_id, C.session_id);
     return print && rc;
 }

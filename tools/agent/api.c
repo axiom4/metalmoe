@@ -130,7 +130,7 @@ static int on_progress(void *u, curl_off_t a, curl_off_t b, curl_off_t c, curl_o
 typedef struct { int fd; const char *body; volatile int done; } lreq;
 static void *lthread(void *a) { lreq *q = a; metalmoe_engine_request(q->fd, q->body, strlen(q->body)); close(q->fd); q->done = 1; return NULL; }
 static int local_post(const char *body, st_t *s, char *err, size_t nerr) {
-    if (engine_wait() < 0) { snprintf(err, nerr, "%s", engine_error()); return -1; }
+    if (engine_wait() <= 0) { snprintf(err, nerr, "%s", engine_error()); return -1; }
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) { snprintf(err, nerr, "socketpair failed"); return -1; }
     lreq q = { sv[1], body, 0 };

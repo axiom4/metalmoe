@@ -284,7 +284,11 @@ static void merge_settings(const char *path) {
     char *t = read_file(path, NULL);
     if (!t) return;
     jv *s = jparse_str(t); free(t);
-    if (!s || s->t != J_OBJ) { fprintf(stderr, "%s: invalid JSON, ignored\n", path); jfree_p(s); return; }
+    if (!s || s->t != J_OBJ) {
+        fprintf(stderr, "%s: invalid JSON, ignored\n", path);
+        char *w = xasprintf("%s%s%s: invalid JSON, ignored", C.warn ? C.warn : "", C.warn ? "\n" : "", path); free(C.warn); C.warn = w;
+        jfree_p(s); return;
+    }
     jv *p = jget(s, "permissions"), *dp = jget(&C.settings, "permissions");
     if (p && p->t == J_OBJ) {
         merge_list(dp, "allow", p); merge_list(dp, "deny", p); merge_list(dp, "ask", p);

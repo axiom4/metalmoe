@@ -1,6 +1,7 @@
 // metalmoe_agent: a coding agent in the terminal on the Anthropic Messages API (metalmoe_server by default).
 // Files: main.c (startup, conversation loop, slash commands, subagents), api.c (HTTP + SSE), tui.c (full-screen
-// terminal), tools.c (built-in tools), config.c (settings, permissions, hooks, sessions, memory files, commands),
+// terminal), jsonui.c (--json: another program instead of the terminal), tools.c (built-in tools), config.c (settings,
+// permissions, hooks, sessions, memory files, commands),
 // mcp.c (MCP clients, stdio and HTTP).
 #pragma once
 #include "json.h"
@@ -45,9 +46,10 @@ void proc_kill_all(void);   // the commands proc_run waits for (this process end
 enum { MODE_DEFAULT, MODE_ACCEPT_EDITS, MODE_PLAN, MODE_BYPASS, NMODES };
 typedef struct {
     char *base_url, *key, *model, *cwd, *home_dir;   // home_dir: ~/.metalmoe
-    int ctx, max_out, timeout_ms, mode, print_mode, local;   // local: the engine runs in this process
+    int ctx, max_out, timeout_ms, mode, print_mode, local, json;   // local: the engine runs in this process; json: --json
     jv settings;          // merged: permissions {allow, deny, ask}, hooks, env, mcpServers
     char *memory;         // CLAUDE.md files, joined with their paths
+    char *warn;           // settings files that could not be read
     const char *no_images;   // why the model cannot see pictures; NULL: it can (or, with --url, the server says)
     char session_id[40];
 } config;
@@ -101,7 +103,7 @@ extern volatile int g_interrupt;
 // the engine in this process (unless --url): metalmoe_server built with METALMOE_EMBED, see engine.c
 void metalmoe_engine_request(int fd, const char *body, size_t n);
 int engine_start(const char *model);   // qwen, inkling, qwen-ablated, inkling-ablated, glimmer, mistral or a .gguf; loads on a thread
-int engine_wait(void);                 // 1 ready, -1 failed; shows a spinner while loading
+int engine_wait(void);                 // 1 ready, -1 failed, 0 interrupted (--json only); shows a spinner while loading
 const char *engine_error(void);
 extern FILE *g_errf;                   // the terminal's stderr (fd 2 goes to the engine log)   // set by Esc: the request or tool in progress stops
 
@@ -112,6 +114,7 @@ void tui_stop(void);
 int tui_add(int kind, int depth, const char *s);          // a log entry; returns its index
 void tui_append(int idx, const char *s, size_t n);         // streamed text
 void tui_set(int idx, const char *s);
+void tui_tool(int idx, const char *name, const jv *input);   // the call behind an E_TOOL entry, for --json
 void tui_busy(const char *what);   // NULL: idle; else a spinner with this label
 void tui_tokens(int ctx_used, int out_tok);
 void tui_todos(const jv *todos);
@@ -130,6 +133,24 @@ char *tui_take_queued(void);             // messages typed while busy, joined; N
 extern int tui_active;
 extern int tui_mode_changed;   // Shift+Tab cycled C.mode
 extern int tui_rewind;         // Esc Esc on an empty input: tui_input returned "" to ask for the rewind dialog
+// --json (jsonui.c): another program is the screen; with C.json the functions above hand over to these
+void json_start(void);
+int json_add(int kind, int depth, const char *s);
+void json_append(int i, const char *s, size_t n);
+void json_set(int i, const char *s);
+void json_tool(int i, const char *name, const jv *input);
+void json_busy(const char *what);
+void json_tokens(int used, int out);
+void json_todos(const jv *t);
+void json_pump(void);
+char *json_input(void);
+int json_choose(const char *title, const char *body, const char **opts, int n, int asked);
+void json_set_commands(const char **names, const char **descs, int n);
+void json_clear(void);
+void json_set_input(const char *s);
+void json_stats(double tps, double turn, const char *branch);
+char *json_take_queued(void);
+void json_bye(void);           // the last event
 
 // ---------- tools ----------
 typedef struct conv conv;
@@ -162,5 +183,6 @@ struct conv {
     int ctx_used, out_tok;
 };
 int conv_run(conv *cv);   // the agent loop until the model stops; 0 ok, -1 error, -2 interrupted
+int is_command(const char *line);
 char *subagent_run(const char *type, const char *prompt, const char *desc, int *is_error);
 char *side_query(const char *system, const char *prompt, int max_tokens);   // one non-streamed answer, no tools

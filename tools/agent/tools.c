@@ -651,7 +651,7 @@ static int ask_user(const char *name, const jv *in, const char *display) {
 tool_result tool_run(conv *cv, const char *name, const jv *input, int depth) {
     (void)cv;
     sb title = {0}; tool_display(name, input, &title);
-    int ent = tui_add(E_TOOL, depth, title.p);
+    tui_tool(tui_add(E_TOOL, depth, title.p), name, input);
     tui_redraw();
     tool_result r = {0};
     sb disp = {0};
@@ -720,7 +720,6 @@ tool_result tool_run(conv *cv, const char *name, const jv *input, int depth) {
                    !strcmp(name, "TodoWrite") ? E_TODO : E_RESULT;
         tui_add(kind, depth, disp.p);
     }
-    (void)ent;
     free(disp.p); free(title.p);
     tui_redraw();
     return r;
