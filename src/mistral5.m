@@ -14,6 +14,9 @@
 #define M5_T 4096
 #define M5_SB 256   // tokens the indexer selects for at once: its scores take n_ctx floats per token
 #define NONE (~0u)
+#define DRAFTS (MI5_SPEC_MAX - 1)
+#define PAUSE 128   // plain steps after drafts that did not pay, see mi5_spec_next
+#define PEND (PAUSE + MI5_SPEC_MAX + 1)
 
 typedef struct {
     int attn, dense, moe;   // moe: index among the MoE layers, -1 none
@@ -33,7 +36,15 @@ struct mi5 {
     int SH, SD, SV, C, CK;                                    // DeltaProduct heads, key and value dims, conv channels, width
     float eps, ln_eps, w_scale, decay_min;
     W tok_embd, output; uint32_t out_norm; float hr[3];
-    m5_layer l[MAX_LAYERS];
+    int n_all; m5_layer l[MAX_LAYERS];                        // n_all: n_layer, and the MTP head as one more layer
+    // MTP head. Its entry at position p takes the token there and the trunk's output row of p - 1. mt.n: positions whose
+    // entries are done; those from there to n_past, at most PEND - 1, are left for the next pass: their tokens are in mt.tok,
+    // the output rows from mt.n - 1 on at hp.
+    W eh; uint32_t enorm, hnorm, head_norm, em, cat, hp, i_pick;
+    struct { int32_t n, tok[PEND]; } mt;
+    float win; int pause, all;                                // mi5_spec_next: what drafting gained lately, plain steps to go; every draft is verified
+    id<MTLBuffer> ck_conv[MAX_LAYERS], ck_ssm[MAX_LAYERS];    // recurrent states after each token of a verify block but the last
+    int back;                                                 // the one n_past is at, -1: the states themselves
     float *logits;
     gpu g; size_t s_top; float *s_tmp;
     uint32_t st, x, xr, u, u2, lgt;
@@ -88,7 +99,7 @@ static uint32_t small(mi5 *m, W w) {
 static void few(W w, float *out) { dequant_row(w.type, w.d, out, w.ne0 * w.ne1); }
 
 // ---------------------------------------------------------------- encoding helpers (as in glimmer.m)
-typedef struct { mi5 *m; gpu *g; id<MTLCommandBuffer> cb; id<MTLComputeCommandEncoder> e; int T, pos0, par, first; uint32_t packed; } pass;
+typedef struct { mi5 *m; gpu *g; id<MTLCommandBuffer> cb; id<MTLComputeCommandEncoder> e; int T, pos0, par, first, ckpt; uint32_t packed; } pass;
 static void open_enc(pass *b) { b->e = [b->cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]; }
 static void bind(pass *b, int i, id<MTLBuffer> buf) { [b->e setBuffer:buf offset:0 atIndex:i]; }
 #define ARGS(b, i, p) [(b)->e setBytes:&(p) length:sizeof(p) atIndex:(i)]
@@ -199,14 +210,14 @@ static void gdp(pass *b, int il) {
     matmul(b, &l->wq, m->x, m->cin, m->C, 0); matmul(b, &l->wk, m->x, m->cin + qd, m->C, 0); matmul(b, &l->wv, m->x, m->cin + qd + kd, m->C, 0);
     matmul(b, &l->alpha, m->x, m->al, 0, 0); matmul(b, &l->beta, m->x, m->be, 0, 0); matmul(b, &l->wg, m->x, m->gt, 0, 0);
     par_end(b);
-    LIN c = { .C = m->C, .K = m->CK, .QZ = m->C, .T = T, .x_off = m->cin, .out_off = m->cout, .w_off = l->conv };
-    bind(b, 0, g->act); bind(b, 1, g->S); bind(b, 2, m->conv[il]); ARGS(b, 3, c); bind(b, 4, m->conv[il]);
+    LIN c = { .C = m->C, .K = m->CK, .QZ = m->C, .T = T, .x_off = m->cin, .out_off = m->cout, .w_off = l->conv, .ckpt = b->ckpt };
+    bind(b, 0, g->act); bind(b, 1, g->S); bind(b, 2, m->conv[il]); ARGS(b, 3, c); bind(b, 4, b->ckpt ? m->ck_conv[il] : m->conv[il]);
     grid(b, g->ssm_conv, m->C);
     uint32_t kk = m->cin + T * qd, vv = kk + T * kd;   // q, k, v per head fill the conv input again, W and U the conv output
     M5GDP p = { .T = T, .C = m->C, .H = H, .D = m->SD, .V = m->SV, .in_off = m->cout, .q_off = m->cin, .k_off = kk, .v_off = vv,
                 .be_off = m->bb, .g_off = m->gg, .al_off = m->al, .bl_off = m->be, .gate_off = m->gt, .o_off = m->o, .dtb_off = l->dtb,
-                .a_off = l->a, .nw_off = l->nw, .w_s = m->cout, .u_s = m->cout + T * kd, .aq_s = m->aq, .eps = m->eps, .decay_min = m->decay_min };
-    bind(b, 0, g->act); bind(b, 1, g->S); ARGS(b, 2, p); bind(b, 3, m->ssm[il]);
+                .a_off = l->a, .nw_off = l->nw, .w_s = m->cout, .u_s = m->cout + T * kd, .aq_s = m->aq, .ckpt = b->ckpt, .eps = m->eps, .decay_min = m->decay_min };
+    bind(b, 0, g->act); bind(b, 1, g->S); ARGS(b, 2, p); bind(b, 3, m->ssm[il]); bind(b, 4, b->ckpt ? m->ck_ssm[il] : m->ssm[il]);
     run(b, g->m5_gdp_in, (NSUInteger)T * H, 128);
     if (T > MV_MAX_T && g->tensor_mm) {
         run(b, g->m5_gdp_prep, (NSUInteger)((T + M5_CT - 1) / M5_CT) * H, 128);
@@ -306,63 +317,195 @@ static void moe(pass *b, int il, uint64_t r) {
     stage(b, 6, "experts");
 }
 
-// T tokens at n_past, logits of the last (head) in lgt. The recurrent states change in place: a failed block loses them.
-static int eval_block(mi5 *m, const int32_t *tok, int T, int head) {
-    gpu *g = &m->g; float *st = (float *)g->act.contents + m->st;
-    size_t erb = row_bytes(m->tok_embd.type, m->E), E = m->E;
+// layer il on the streams; *mix, *w and *u2: the write its last sublayer leaves to do, on entry the one before's
+static void layer_enc(pass *b, int il, const float **mix, const float **w, uint32_t *u2) {
+    mi5 *m = b->m; const m5_layer *l = &m->l[il]; uint64_t r = 0;
+    streams(b, *mix, *w, *u2, l->ar, l->norm, m->x, l->moe >= 0 ? l->mr : NULL, l->pre_norm, m->xr);
+    *mix = l->am; *w = l->aw; *u2 = NONE;
+    if (l->moe >= 0) r = route(b, il);
+    if (l->attn) mqa(b, il); else gdp(b, il);
+    if (l->moe < 0 && !l->dense) return;
+    streams(b, *mix, *w, *u2, l->fr, l->ffn_norm, m->x, NULL, 0, 0);
+    *mix = l->fm; *w = l->fw;
+    if (l->moe >= 0) { moe(b, il, r); *u2 = m->u2; return; }
+    matmul(b, &l->up, m->x, m->sa, 0, 0);
+    act(b, m->sa, (size_t)b->T * m->FF);
+    matmul(b, &l->down, m->sa, m->u, 0, 0);
+    stage(b, 0, "dense");
+}
+static void rmsn(pass *b, uint32_t x, uint32_t y, uint32_t w) {   // rows of x, every other row of y
+    uint32_t E = b->m->E;
+    IRMS p = { .n = E, .x_off = x, .xs = E, .y_off = y, .ys = 2 * E, .g_off = w, .eps = b->m->eps };
+    bind(b, 0, b->g->act); bind(b, 1, b->g->S); ARGS(b, 2, p);
+    run(b, b->g->ink_rms, b->T, 256);
+}
+static void copy_rows(pass *b, uint32_t from, uint32_t to, int n) {
+    IRES p = { .T = n, .E = b->m->E, .cur_off = to, .a_off = from };
+    bind(b, 0, b->g->act); ARGS(b, 1, p);
+    grid(b, b->g->ink_copy, (size_t)n * b->m->E);
+}
+// the MTP head's entries of b->T positions from b->pos0: their tokens' embeddings in em, the output rows of the positions
+// before them at h. Leaves its own output rows in x: the last one stands for the trunk's in the entry after.
+static void mtp_enc(pass *b, uint32_t h) {
+    mi5 *m = b->m; const float *mix = NULL, *w = NULL; uint32_t u2 = NONE;
+    par_begin(b);
+    rmsn(b, m->em, m->cat, m->enorm); rmsn(b, h, m->cat + m->E, m->hnorm);
+    par_end(b);
+    matmul(b, &m->eh, m->cat, m->st, 3 * m->E, 0);
+    layer_enc(b, m->n_layer, &mix, &w, &u2);
+    streams(b, mix, w, u2, m->l[m->n_layer].ar, m->head_norm, m->x, NULL, 0, 0);
+}
+static void embed(mi5 *m, const int32_t *tok, int T, int trunk) {   // into em (the MTP head's) and the three streams (trunk)
+    float *a = m->g.act.contents; size_t erb = row_bytes(m->tok_embd.type, m->E), E = m->E;
     dispatch_apply(T, DISPATCH_APPLY_AUTO, ^(size_t t) {
-        float *r = st + t * 3 * E;
+        float *st = a + m->st + t * 3 * E, *em = a + m->em + t * E, *r = trunk ? st : em;
         dequant_row(m->tok_embd.type, (const uint8_t *)m->tok_embd.d + (size_t)tok[t] * erb, r, E);
-        memcpy(r + E, r, E * 4); memcpy(r + 2 * E, r, E * 4);
+        if (trunk) for (int i = 1; i < 3; i++) memcpy(st + i * E, r, E * 4);
+        if (trunk && m->n_all > m->n_layer) memcpy(em, r, E * 4);
     });
-    pass b = { .m = m, .g = g, .T = T, .pos0 = m->n_past };
-    b.cb = [g->cq commandBuffer]; open_enc(&b);
-    const float *mix = NULL, *w = NULL; uint32_t u2 = NONE;   // the write still to do
-    for (int il = 0; il < m->n_layer; il++) {
-        const m5_layer *l = &m->l[il]; uint64_t r = 0;
-        streams(&b, mix, w, u2, l->ar, l->norm, m->x, l->moe >= 0 ? l->mr : NULL, l->pre_norm, m->xr);
-        mix = l->am; w = l->aw; u2 = NONE;
-        if (l->moe >= 0) r = route(&b, il);
-        if (l->attn) mqa(&b, il); else gdp(&b, il);
-        if (l->moe < 0 && !l->dense) continue;
-        streams(&b, mix, w, u2, l->fr, l->ffn_norm, m->x, NULL, 0, 0);
-        mix = l->fm; w = l->fw;
-        if (l->moe >= 0) { moe(&b, il, r); u2 = m->u2; continue; }
-        matmul(&b, &l->up, m->x, m->sa, 0, 0);
-        act(&b, m->sa, (size_t)T * m->FF);
-        matmul(&b, &l->down, m->sa, m->u, 0, 0);
-        stage(&b, 0, "dense");
+}
+static pass pass_open(mi5 *m, int T, int pos0) {
+    pass b = { .m = m, .g = &m->g, .T = T, .pos0 = pos0 };
+    b.cb = [m->g.cq commandBuffer];
+    if (m->back >= 0) {   // some drafts of the last block were rejected
+        id<MTLBlitCommandEncoder> bl = [b.cb blitCommandEncoder];
+        for (int il = 0; il < m->n_layer; il++) if (!m->l[il].attn) {
+            size_t nc = m->conv[il].length, ns = m->ssm[il].length;
+            [bl copyFromBuffer:m->ck_conv[il] sourceOffset:m->back * nc toBuffer:m->conv[il] destinationOffset:0 size:nc];
+            [bl copyFromBuffer:m->ck_ssm[il] sourceOffset:m->back * ns toBuffer:m->ssm[il] destinationOffset:0 size:ns];
+        }
+        [bl endEncoding];
+        m->back = -1;
     }
+    open_enc(&b);
+    return b;
+}
+// The recurrent states change in place: a failed block loses them.
+static int pass_run(pass *b) {
+    [b->e endEncoding]; [b->cb commit]; [b->cb waitUntilCompleted];
+    if (b->cb.status != MTLCommandBufferStatusError) return 0;
+    fprintf(stderr, "Mistral 5 GPU: %s\n", b->cb.error.localizedDescription.UTF8String);
+    ecache_release(b->g); mi5_reset(b->m);
+    return -1;
+}
+static void head(pass *b, uint32_t x, int rows) {   // logits of the rows of x, in lgt
+    int T = b->T;
+    b->T = rows; matmul(b, &b->m->output, x, b->m->lgt, 0, 0); b->T = T;
+    stage(b, 7, "head");
+}
+
+// the token after each of the first rows of lgt, for position pos on
+static void picks(pass *b, const AMX *pick, int rows, int pos) {
+    par_begin(b);
+    for (int i = 0; i < rows; i++) {
+        AMX p = *pick; p.x_off = b->m->lgt + (uint32_t)i * b->m->n_vocab; p.out_off = b->m->i_pick + i; p.pos = pos + i;
+        bind(b, 0, b->g->act); bind(b, 1, b->g->I); ARGS(b, 2, p);
+        run(b, b->g->argmax_row, 1, 1024);
+    }
+    par_end(b);
+}
+
+// T tokens at n_past and the logits of the last rows of them. pick: a step of mi5_spec_next, with the token after every row;
+// the recurrent states are kept after each token and the MTP entries are left to do. Else those run too.
+static int eval_block(mi5 *m, const int32_t *tok, int T, int rows, const AMX *pick) {
+    embed(m, tok, T, 1);
+    pass b = pass_open(m, T, m->n_past);
+    b.ckpt = pick ? T - 1 : 0;
+    const float *mix = NULL, *w = NULL; uint32_t u2 = NONE, last = m->x + (uint32_t)(T - 1) * m->E;
+    for (int il = 0; il < m->n_layer; il++) layer_enc(&b, il, &mix, &w, &u2);
     streams(&b, mix, w, u2, m->hr, m->out_norm, m->x, NULL, 0, 0);
-    if (head) { b.T = 1; matmul(&b, &m->output, m->x + (uint32_t)(T - 1) * m->E, m->lgt, 0, 0); }
-    stage(&b, 7, "head");
-    [b.e endEncoding]; [b.cb commit]; [b.cb waitUntilCompleted];
-    if (b.cb.status == MTLCommandBufferStatusError) {
-        fprintf(stderr, "Mistral 5 GPU: %s\n", b.cb.error.localizedDescription.UTF8String);
-        ecache_release(g); mi5_reset(m);
-        return -1;
-    }
+    if (rows) head(&b, last - (uint32_t)(rows - 1) * m->E, rows);
+    if (pick) { picks(&b, pick, rows, b.pos0 + 1); copy_rows(&b, m->x, m->hp + (uint32_t)(b.pos0 + 1 - m->mt.n) * m->E, T); }
+    else if (m->n_all > m->n_layer) { copy_rows(&b, m->hp, m->x - m->E, 1); copy_rows(&b, last, m->hp, 1); mtp_enc(&b, m->x - m->E); }
+    if (pass_run(&b)) return -1;
     m->n_past += T;
+    if (!pick) m->mt.n = m->n_past;
+    return 0;
+}
+
+static int settle(mi5 *m) {   // the MTP entries that steps of mi5_spec_next left to do
+    int n = m->n_all > m->n_layer ? m->n_past - m->mt.n : 0;
+    if (!n) return 0;
+    embed(m, m->mt.tok, n, 0);
+    pass b = pass_open(m, n, m->mt.n);
+    mtp_enc(&b, m->hp); copy_rows(&b, m->hp + (uint32_t)n * m->E, m->hp, 1);
+    if (pass_run(&b)) return -1;
+    m->mt.n = m->n_past;
     return 0;
 }
 
 float *mi5_eval_gpu(mi5 *m, const int32_t *tok, int n) {
     if (n <= 0 || m->n_past + n > m->n_ctx) return NULL;
     for (int i = 0; i < n; i++) if (tok[i] < 0 || tok[i] >= m->n_vocab) return NULL;
+    @autoreleasepool { if (settle(m)) return NULL; }
+    m->win = 0; m->pause = 0;   // another text: drafts may pay there
     for (int i = 0; i < n; i += M5_T) {
         int bad;
-        @autoreleasepool { bad = eval_block(m, tok + i, n - i < M5_T ? n - i : M5_T, n - i <= M5_T); }
+        @autoreleasepool { bad = eval_block(m, tok + i, n - i < M5_T ? n - i : M5_T, n - i <= M5_T, NULL); }
         if (bad) return NULL;
     }
     return memcpy(m->logits, (const float *)m->g.act.contents + m->lgt, m->n_vocab * sizeof(float));
 }
 
+// the share of the token pick in softmax(x * it)
+static float share(const float *x, int n, int pick, float it) {
+    float z = 0;
+    for (int i = 0; i < n; i++) { float d = (x[i] - x[pick]) * it; if (d > -16) z += expf(d); }
+    return 1 / z;
+}
+// Drafts from the MTP head, one entry each, then one block of the trunk over tok and those worth it with its own pick on
+// every row. Draft and pick at a position are Gumbel-max samples with the same noise, so what is kept (the drafts up to the
+// first that differs, then the pick there) is what plain decoding samples with this seed, whatever is drafted.
+// What is worth it: a row more reads as many experts from the file as a plain step does, and costs 0.45 to 0.6 of its time
+// (M5 Max, 9 GB of experts in memory; 0.25 with all of them there), a draft 0.14. So a draft is verified if it is likely
+// right (its share of the head's distribution), another one made only after an almost sure one, and when all that does not
+// pay, as on prose, PAUSE plain steps follow. The numbers are the best of a simulation over 1400 recorded steps.
+int mi5_spec_next(mi5 *m, int32_t tok, float temp, float min_p, int top_k, float top_p, uint64_t seed, int32_t *out) {
+    int P = m->n_past, room = m->n_ctx - P - 1, k = 0, kmax = room < DRAFTS ? room : DRAFTS, a = 0, made = 0;
+    if (m->n_all == m->n_layer || room < 0 || tok < 0 || tok >= m->n_vocab) return -1;
+    AMX pk = { .n = (uint32_t)m->n_vocab, .inv_temp = temp > 0 ? 1.0f / temp : 0, .cut = min_p > 0 ? logf(min_p) : -INFINITY,
+               .s0 = (uint32_t)seed, .s1 = (uint32_t)(seed >> 32), .top_k = top_k > 0 ? (uint32_t)top_k : 0, .top_p = top_p > 0 && top_p < 1 ? top_p : 1 };
+    const int32_t *got = (const int32_t *)m->g.I.contents + m->i_pick;
+    int32_t blk[MI5_SPEC_MAX] = { tok };
+    int n = P - m->mt.n + 1; uint32_t h = m->hp; float sure = 1;   // the first pass does the entries left, and tok's
+    m->mt.tok[n - 1] = tok;
+    if (m->pause && n < PEND - 1) m->pause--, kmax = 0;
+    @autoreleasepool {
+        while (k < kmax && (sure >= 0.98f || m->all)) {
+            embed(m, k ? blk + k : m->mt.tok, n, 0);
+            pass b = pass_open(m, n, k ? P + k : m->mt.n);
+            mtp_enc(&b, h);
+            h = m->x + (uint32_t)(n - 1) * m->E;   // where the head left the output row the next entry takes
+            head(&b, h, 1); picks(&b, &pk, 1, P + k + 1);
+            if (pass_run(&b)) return -1;
+            made++; n = 1; m->mt.n = P + 1;
+            sure *= share((const float *)m->g.act.contents + m->lgt, m->n_vocab, got[0], temp > 0 ? 1 / temp : 1);
+            if (sure < 0.7f && !m->all) break;
+            blk[++k] = got[0];
+        }
+        if (eval_block(m, blk, k + 1, k + 1, &pk)) return -1;
+    }
+    do out[a] = got[a]; while (a++ < k && out[a - 1] == blk[a]);
+    m->back = a <= k ? a - 1 : -1;
+    m->n_past = P + a;
+    if (!made) return a;
+    memcpy(m->mt.tok, blk + 1, (a - 1) * sizeof *blk);
+    m->win += (a - 1 - 0.55f * k - 0.14f * made - m->win) / 32;
+    if (m->win < -0.05f && !m->all) m->win = 0, m->pause = PAUSE;
+    return a;
+}
+
 // ---------------------------------------------------------------- setup
+// stream weights, 3 x cols; the MTP head (layer n_layer) has none: its residual is the first stream alone
+static void hc(mi5 *m, int il, const char *name, int cols, float *out) {
+    if (il < m->n_layer) few(getl(m, il, name, 3, cols), out);
+    else for (int i = 0; i < 3 * cols; i++) out[i] = i % 4 == 0;
+}
 static void load_layer(mi5 *m, int il) {
-    m5_layer *l = &m->l[il]; int E = m->E;
-    l->attn = karr(m, A "attention.head_count_kv", il); need(l->attn <= 1, "K/V heads");
+    m5_layer *l = &m->l[il]; int E = m->E, trunk = il < m->n_layer;   // else the MTP head: attention and MoE
+    l->attn = trunk ? karr(m, A "attention.head_count_kv", il) : 1; need(l->attn <= 1, "K/V heads");
     l->norm = small(m, getl(m, il, "attn_norm.weight", E, 1));
-    few(getl(m, il, "hc_attn_read.weight", 3, 1), l->ar); few(getl(m, il, "hc_attn_write.weight", 3, 1), l->aw); few(getl(m, il, "hc_attn_mix.weight", 3, 3), l->am);
+    hc(m, il, "hc_attn_read.weight", 1, l->ar); hc(m, il, "hc_attn_write.weight", 1, l->aw); hc(m, il, "hc_attn_mix.weight", 3, l->am);
     if (l->attn) {
         int QD = m->NH * m->D;
         l->wq = getl(m, il, "attn_q.weight", E, QD); l->wk = getl(m, il, "attn_k.weight", E, m->D); l->wv = getl(m, il, "attn_v.weight", E, m->D);
@@ -378,14 +521,14 @@ static void load_layer(mi5 *m, int il) {
         l->conv = small(m, getl(m, il, "ssm_conv1d.weight", m->CK, m->C));
         l->dtb = small(m, getl(m, il, "ssm_dt.bias", H, 1)); l->a = small(m, getl(m, il, "ssm_a.weight", H, 1)); l->nw = small(m, getl(m, il, "ssm_norm.weight", VD, 1));
     }
-    int ef = karr(m, A "expert_feed_forward_length", il), ff = karr(m, A "feed_forward_length", il);
+    int ef = trunk ? karr(m, A "expert_feed_forward_length", il) : m->EF, ff = trunk ? karr(m, A "feed_forward_length", il) : 0;
     need(!(ef && ff) && (!ef || ef == m->EF) && (!ff || ff == m->FF), "FFN sizes differ between layers");
     l->dense = ff > 0; l->moe = ef ? m->n_moe++ : -1;
     if (!ff && !ef) return;
     l->ffn_norm = small(m, getl(m, il, "ffn_norm.weight", E, 1));
-    few(getl(m, il, "hc_ffn_read.weight", 3, 1), l->fr); few(getl(m, il, "hc_ffn_write.weight", 3, 1), l->fw); few(getl(m, il, "hc_ffn_mix.weight", 3, 3), l->fm);
+    hc(m, il, "hc_ffn_read.weight", 1, l->fr); hc(m, il, "hc_ffn_write.weight", 1, l->fw); hc(m, il, "hc_ffn_mix.weight", 3, l->fm);
     if (ff) { l->up = getl(m, il, "ffn_up.weight", E, ff); l->down = getl(m, il, "ffn_down.weight", ff, E); return; }
-    few(getl(m, il, "hc_moe_read.weight", 3, 1), l->mr);
+    hc(m, il, "hc_moe_read.weight", 1, l->mr);
     l->pre_norm = small(m, getl(m, il, "ffn_pre_exp_norm.weight", E, 1)); l->routed_norm = small(m, getl(m, il, "ffn_routed_norm.weight", m->L, 1));
     l->bias = small(m, getl(m, il, "exp_probs_b.bias", m->NE, 1));
     l->router = getl(m, il, "ffn_gate_inp.weight", E, m->NE);
@@ -401,10 +544,13 @@ static id<MTLBuffer> buf(gpu *g, size_t len, const char *what) {
     return b;
 }
 
-mi5 *mi5_load(const char *path, int n_ctx) {
+mi5 *mi5_load(const char *path, const char *mtp, int n_ctx) {
     mi5 *m = calloc(1, sizeof *m);
     if (!m || !(m->nf = gguf_open_all(m->f, MAX_SHARDS, path))) { free(m); return NULL; }
-    m->n_layer = ku(m, A "block_count"); need(m->n_layer > 0 && m->n_layer <= MAX_LAYERS, "layer count");
+    m->all = getenv("METALMOE_DRAFTS_ALL") != NULL;
+    int nt_f = m->nf;   // the trunk's files; the MTP head's layer comes from one more
+    if (mtp && (m->nf == MAX_SHARDS || !mi5_is_model(mtp) || gguf_open(&m->f[m->nf++], mtp))) { fprintf(stderr, "%s: not an MTP head of this model\n", mtp); free(m); return NULL; }
+    m->n_layer = ku(m, A "block_count"); m->n_all = m->n_layer + (mtp != NULL); need(m->n_layer > 0 && m->n_all <= MAX_LAYERS, "layer count");
     m->E = ku(m, A "embedding_length"); m->NH = karr(m, A "attention.head_count", 0); m->D = ku(m, A "attention.key_length");
     m->NE = ku(m, A "expert_count"); m->K = karr(m, A "expert_used_count", 0); m->L = ku(m, A "moe_latent_size");
     m->IH = ku(m, A "attention.indexer.head_count"); m->ID = ku(m, A "attention.indexer.key_length"); m->top = ku(m, A "attention.indexer.top_k");
@@ -433,7 +579,11 @@ mi5 *mi5_load(const char *path, int n_ctx) {
     m->n_vocab = tok_n_vocab(m->tok); m->n_ctx = n_ctx;
     m->tok_embd = get(m, "token_embd.weight", E, m->n_vocab, 1); m->output = get(m, "output.weight", E, m->n_vocab, 1);
     m->out_norm = small(m, get(m, "output_norm.weight", E, 1, 1)); few(get(m, "hc_head_read.weight", 3, 1, 1), m->hr);
-    for (int il = 0; il < m->n_layer; il++) load_layer(m, il);
+    for (int il = 0; il < m->n_all; il++) load_layer(m, il);
+    if (mtp) {
+        m->eh = getl(m, m->n_layer, "nextn.eh_proj.weight", 2 * E, E); m->head_norm = small(m, getl(m, m->n_layer, "nextn.shared_head_norm.weight", E, 1));
+        m->enorm = small(m, getl(m, m->n_layer, "nextn.enorm.weight", E, 1)); m->hnorm = small(m, getl(m, m->n_layer, "nextn.hnorm.weight", E, 1));
+    }
     need(m->n_moe > 0, "no MoE layers");
     m->logits = calloc(m->n_vocab, sizeof(float)); need(m->logits != NULL, "out of memory");
 
@@ -446,6 +596,7 @@ mi5 *mi5_load(const char *path, int n_ctx) {
         const gtensor **ts = malloc((m->f[s].n_tensors + 1) * sizeof *ts); int nt = 0;
         for (uint64_t i = 0; i < m->f[s].n_tensors; i++) {   // the experts go through the cache, the embeddings are read by the CPU
             const gtensor *t = &m->f[s].t[i];
+            if (s >= nt_f && strncmp(t->name, "blk.", 4)) continue;   // the MTP file's copies of the trunk's embeddings and head
             if (t->ne[1] > 1 && t->data != m->tok_embd.d && !strstr(t->name, "_exps.") && !strstr(t->name, "ssm_conv1d")) ts[nt++] = t;
         }
         map_tensors(g, &m->f[s], ts, nt);
@@ -458,7 +609,9 @@ mi5 *mi5_load(const char *path, int n_ctx) {
     size_t top = 0, base, end;
 #define TZ(n) region(&top, (size_t)(n) * M5_T)
     size_t QD = (size_t)m->NH * m->D, VD = (size_t)m->SH * m->SV, SA = m->EF > m->FF ? m->EF : m->FF;
-    m->st = TZ(3 * E); m->x = TZ(E); m->xr = TZ(E); m->u = TZ(E); m->u2 = TZ(E); m->w = TZ(m->K); m->lgt = region(&top, m->n_vocab);
+    m->st = TZ(3 * E); m->x = region(&top, E) + E; TZ(E); m->xr = TZ(E); m->u = TZ(E); m->u2 = TZ(E); m->w = TZ(m->K);   // one row before x: see eval_block
+    m->lgt = region(&top, (size_t)m->n_vocab * (mtp ? MI5_SPEC_MAX : 1));
+    if (mtp) m->em = TZ(E), m->hp = region(&top, (size_t)PEND * E);
     base = end = top;
     m->cin = TZ(m->C); m->cout = TZ(m->C); m->al = TZ(m->SH); m->be = TZ(m->SH * M5_R); m->gt = TZ(VD); m->o = TZ(VD);
     m->gg = TZ(m->SH); m->bb = TZ(m->SH * M5_R); m->aq = TZ(m->SH * M5_GC);
@@ -469,31 +622,35 @@ mi5 *mi5_load(const char *path, int n_ctx) {
     top = base;
     m->rl = TZ(m->NE); m->lat = TZ(m->L); m->ea = TZ((size_t)m->K * m->EF); m->eo = TZ((size_t)m->K * m->L); m->ls = TZ(m->L); m->sa = TZ(SA);
     if (top > end) end = top;
+    top = base;
+    if (mtp) m->cat = TZ(2 * E);
+    if (top > end) end = top;
 #undef TZ
     need(end < UINT32_MAX, "scratch too large");
     g->act = buf(g, end * 4, "scratch");
     size_t ti = 0, TK = (size_t)M5_T * m->K;
     g->i_ids = region(&ti, TK); g->i_pred = g->i_ids; g->i_list = region(&ti, (size_t)m->NE * M5_T); g->i_cnt = region(&ti, m->NE);
-    g->i_offs = region(&ti, m->NE); g->i_prow = region(&ti, TK); g->i_tbl = region(&ti, (size_t)m->n_moe * m->NE);
+    g->i_offs = region(&ti, m->NE); g->i_prow = region(&ti, TK); g->i_tbl = region(&ti, (size_t)m->n_moe * m->NE); m->i_pick = region(&ti, MI5_SPEC_MAX);
     g->I = buf(g, ti * 4, "expert lists");
-    size_t xw[] = { E, QD, VD, SA, (size_t)m->K * m->EF, (size_t)m->K * m->L }, xin = 0;
+    size_t xw[] = { 2 * E, QD, VD, SA, (size_t)m->K * m->EF, (size_t)m->K * m->L }, xin = 0;
     for (int i = 0; i < 6; i++) if (xw[i] > xin) xin = xw[i];
     g->xh = [g->dev newBufferWithLength:2 * M5_T * xin options:MTLResourceStorageModePrivate];
     g->nw = (uint32_t)(n_ctx + 31) / 32;
     g->sel = [g->dev newBufferWithLength:(size_t)M5_T * g->nw * 4 options:MTLResourceStorageModePrivate];
     g->sc = [g->dev newBufferWithLength:(size_t)M5_SB * n_ctx * 4 options:MTLResourceStorageModePrivate];
     if (!g->xh || !g->sel || !g->sc || !g->S) { fprintf(stderr, "Mistral 5 GPU: scratch allocation failed (n_ctx %d)\n", n_ctx); return NULL; }
-    for (int il = 0; il < m->n_layer; il++) {   // state, shared: snapshots memcpy it
+    for (int il = 0; il < m->n_all; il++) {   // state, shared: snapshots memcpy it
         if (m->l[il].attn) {
             m->kc[il] = buf(g, (size_t)n_ctx * m->D * 2, "K cache"); m->vc[il] = buf(g, (size_t)n_ctx * m->D * 2, "V cache");
             m->ikc[il] = buf(g, (size_t)n_ctx * m->ID * 4, "indexer keys");
         } else {
             m->conv[il] = buf(g, (size_t)(m->CK - 1) * m->C * 4, "conv state"); m->ssm[il] = buf(g, (size_t)m->SH * m->SV * m->SD * 4, "recurrent state");
+            if (mtp) m->ck_conv[il] = buf(g, DRAFTS * m->conv[il].length, "conv states"), m->ck_ssm[il] = buf(g, DRAFTS * m->ssm[il].length, "recurrent states");
         }
     }
     // the weights mapped above and the buffers take their memory later, when the GPU first uses them
     ecache_src es = { .n_layer = m->n_moe, .NE = m->NE, .nm = 2, .scan = 1, .nocache = 1, .pending = g->dev.currentAllocatedSize };
-    for (int il = 0; il < m->n_layer; il++) {
+    for (int il = 0; il < m->n_all; il++) {
         const m5_layer *l = &m->l[il];
         if (l->moe < 0) continue;
         size_t a = row_bytes(l->eup.type, m->L) * m->EF, c = row_bytes(l->edown.type, m->EF) * m->L;
@@ -515,7 +672,8 @@ void mi5_reset(mi5 *m) {
     for (int il = 0; il < m->n_layer; il++) if (!m->l[il].attn) {
         memset(m->conv[il].contents, 0, m->conv[il].length); memset(m->ssm[il].contents, 0, m->ssm[il].length);
     }
-    m->n_past = 0;
+    m->n_past = 0; m->back = -1; memset(&m->mt, 0, sizeof m->mt);
+    if (m->n_all > m->n_layer) memset((float *)m->g.act.contents + m->hp, 0, m->E * 4);   // the output row before the first token
 }
 const tokenizer *mi5_tok(const mi5 *m) { return m->tok; }
 int mi5_n_vocab(const mi5 *m) { return m->n_vocab; }
@@ -528,15 +686,22 @@ enum { SNAP_MAGIC = 0x3153354d };   // "M5S1"
 // the state in one run of bytes at d: d NULL, its length only; dir 1 save, 0 restore
 static size_t snap_walk(mi5 *m, uint8_t *d, int n, int kv, int save) {
     size_t at = 0;
-    for (int il = 0; il < m->n_layer; il++) {
+    #define WALK(p, len) do { if (d && (len)) { if (save) memcpy(d + at, p, len); else memcpy(p, d + at, len); } at += (len); } while (0)
+    for (int il = 0; il < m->n_all; il++) {
         int a = m->l[il].attn;
         id<MTLBuffer> b[3] = { a ? m->kc[il] : m->conv[il], a ? m->vc[il] : m->ssm[il], a ? m->ikc[il] : nil };
         for (int i = 0; i < 3; i++) {
             size_t len = !b[i] || (a && !kv) ? 0 : a ? b[i].length / m->n_ctx * n : b[i].length;
-            if (d && len) { if (save) memcpy(d + at, b[i].contents, len); else memcpy(b[i].contents, d + at, len); }
-            at += len;
+            uint8_t *p = b[i].contents;
+            if (save && !a && len && m->back >= 0) p = (uint8_t *)(i ? m->ck_ssm : m->ck_conv)[il].contents + m->back * len;
+            WALK(p, len);
         }
     }
+    if (m->n_all > m->n_layer) {
+        WALK(&m->mt, sizeof m->mt);
+        WALK((float *)m->g.act.contents + m->hp, PEND * (size_t)m->E * 4);
+    }
+    #undef WALK
     return at;
 }
 mi5_snap *mi5_gpu_snap(mi5 *m, int kv) {
@@ -551,8 +716,11 @@ mi5_snap *mi5_gpu_snap(mi5 *m, int kv) {
 int mi5_gpu_restore(mi5 *m, const mi5_snap *s) {
     if (!s || s->n > m->n_ctx || s->len != snap_walk(m, NULL, s->n, s->kv, 0)) return -1;
     snap_walk(m, s->d, s->n, s->kv, 0);
-    m->n_past = s->n;
-    return 0;
+    m->n_past = s->n; m->back = -1;
+    int k = s->n - m->mt.n, bad = m->n_all > m->n_layer && (k < 0 || k >= PEND);   // read from a file, maybe
+    for (int i = 0; !bad && m->n_all > m->n_layer && i < k; i++) bad = m->mt.tok[i] < 0 || m->mt.tok[i] >= m->n_vocab;
+    if (bad) mi5_reset(m);
+    return bad ? -1 : 0;
 }
 void mi5_snap_free(mi5_snap *s) { if (s) { free(s->d); free(s); } }
 int mi5_snap_n(const mi5_snap *s) { return s->n; }

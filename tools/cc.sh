@@ -21,7 +21,9 @@ case "$mode" in
     srv=(./build/metalmoe_server models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf -s "$HOME/.cache/metalmoe-glimmer") ;;
   mistral)   # the experts (48 GB) stay in the file, read through a cache sized at load
     name=mistral abl=
-    srv=(./build/metalmoe_server models/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf -s "$HOME/.cache/metalmoe-mistral") ;;
+    srv=(./build/metalmoe_server models/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf -s "$HOME/.cache/metalmoe-mistral")
+    mtp=models/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf   # optional
+    [ -f "$root/$mtp" ] && srv+=("$mtp") ;;
   stop) pkill -f build/metalmoe_server && echo stopped || echo "no server"; exit 0 ;;
   *)    echo "usage: $0 qwen|inkling|qwen-ablated|inkling-ablated|glimmer|mistral|stop [claude args...]" >&2; exit 2 ;;
 esac

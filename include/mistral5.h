@@ -11,13 +11,19 @@
 typedef struct mi5 mi5;
 
 int mi5_is_model(const char *path);            // the GGUF's architecture is nemochonk
-mi5 *mi5_load(const char *path, int n_ctx);    // weights mapped, Metal ready; NULL on error
+// weights mapped, Metal ready; NULL on error. mtp: the GGUF of the MTP head, for mi5_spec_next, or NULL
+mi5 *mi5_load(const char *path, const char *mtp, int n_ctx);
 void mi5_reset(mi5 *m);                        // back to an empty context
 const tokenizer *mi5_tok(const mi5 *m);
 int mi5_n_vocab(const mi5 *m);
 int mi5_n_past(const mi5 *m);
 // n tokens at mi5_n_past; logits of the last. NULL on error: after a failed GPU block the context is empty.
 float *mi5_eval_gpu(mi5 *m, const int32_t *tok, int n);
+// Speculative step with the MTP head: evaluates tok (chosen, not evaluated) and up to MI5_SPEC_MAX - 1 drafts after it in one
+// block. Writes the 1 .. MI5_SPEC_MAX tokens that follow tok to out, all but the last evaluated, and returns their count, -1 on
+// error: the samples metalmoe_sample gives with the same settings, up to rounding in near ties.
+#define MI5_SPEC_MAX 4
+int mi5_spec_next(mi5 *m, int32_t tok, float temp, float min_p, int top_k, float top_p, uint64_t seed, int32_t *out);
 void mi5_prof_dump(void);                      // METALMOE_PROF=1: GPU time per stage since the last dump
 void mi5_cache_stats(const mi5 *m, uint64_t *hits, uint64_t *loads, int *slots);   // expert picks, those read from the file
 

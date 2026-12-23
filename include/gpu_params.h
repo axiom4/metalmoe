@@ -167,6 +167,7 @@ typedef struct { uint32_t n, off; float clamp; } M5ACT;   // x = relu(clamp tanh
 #define M5_GC 64
 typedef struct {
     uint32_t T, C, H, D, V, in_off, q_off, k_off, v_off, be_off, g_off, al_off, bl_off, gate_off, o_off, dtb_off, a_off, nw_off, w_s, u_s, aq_s;
+    uint32_t ckpt;   // m5_gdp_rule: as in LIN, the state after each token t < ckpt, slot t of buffer 4
     float eps, decay_min;
 } M5GDP;
 

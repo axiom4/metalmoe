@@ -1570,7 +1570,7 @@ static void messages(int fd, const jv *req) {
             int32_t last = pend[np - 1], nx[SPEC_CAP];
             hist_push(&last, 1);
             if (g_mtp || GL) {   // Glimmer: n-gram drafts, no drafter to load
-                int k = GL ? glim_spec_next(GL, hist, nh, temp, g_minp, top_k, top_p, seed, nx) : DS ? ink2_spec_next(DS, last, nx) : metalmoe_spec_next(M, last, nx);
+                int k = MI ? mi5_spec_next(MI, last, temp, g_minp, top_k, top_p, seed, nx) : GL ? glim_spec_next(GL, hist, nh, temp, g_minp, top_k, top_p, seed, nx) : DS ? ink2_spec_next(DS, last, nx) : metalmoe_spec_next(M, last, nx);
                 if (k < 0) goto fail;
                 hist_push(nx, k - 1);   // all but the last are evaluated
                 memcpy(pend, nx, k * sizeof *nx); np = k;
@@ -1589,7 +1589,7 @@ static void messages(int fd, const jv *req) {
         rnd c = { .t = t, .special = -1 };   // the next round's prompt: the results as tool turns
         if (g_ink) ctl(&c, eog == 2 ? "" : "<|content_model_end_sampling|>");
         else if (g_glim) ctl(&c, eog == 2 ? "" : "<|eot|>");
-        else if (g_mi5) ctl(&c, "</s>");
+        else if (g_mi5) ctl(&c, eog == 2 ? "" : "</s>");
         else ctl(&c, eog == 2 ? "\n" : "<|im_end|>\n");
         for (int i = 0; i < nc; i++) {
             char id[32];
@@ -2172,11 +2172,11 @@ static int engine_init(const char *path, const char *mtp) {
     g_ink = is_inkling(path); g_glim = glim_is_model(path); g_mi5 = mi5_is_model(path);
     if ((g_ink || g_glim || g_mi5) && g_mmproj) { fprintf(stderr, "%s: no image encoder (-v)\n", g_ink ? "Inkling 2" : g_glim ? "Muse Glimmer" : "Mistral 5"); return 1; }
     if (g_glim && (mtp || g_nw)) { fprintf(stderr, "Muse Glimmer: no drafter file (n-gram drafts are built in) and no workers (-n) yet\n"); return 1; }
-    if (g_mi5 && (mtp || g_nw)) { fprintf(stderr, "Mistral 5: no drafter file and no workers (-n) yet\n"); return 1; }
+    if (g_mi5 && g_nw) { fprintf(stderr, "Mistral 5: no workers (-n) yet\n"); return 1; }
     // the sampling a model was released with (Qwen4's for the others); a request's own values win
     if (g_temp < 0) g_temp = g_mi5 ? 1 : 0.6f;
     g_minp = g_mi5 ? 0.005f : 0.05f; g_topp = g_mi5 ? 1 : 0.95f; g_topk = g_mi5 ? 0 : 20;
-    if (g_mi5 ? !(MI = mi5_load(path, g_ctx)) : g_glim ? !(GL = glim_load(path, g_nw ? 4096 : g_ctx)) : g_ink ? !(I2 = ink2_load(path, g_nw ? 4096 : g_ctx)) || (!g_nw && ink2_gpu_init(I2))
+    if (g_mi5 ? !(MI = mi5_load(path, mtp, g_ctx)) : g_glim ? !(GL = glim_load(path, g_nw ? 4096 : g_ctx)) : g_ink ? !(I2 = ink2_load(path, g_nw ? 4096 : g_ctx)) || (!g_nw && ink2_gpu_init(I2))
               : !(M = metalmoe_load(path, g_nw ? 4096 : g_ctx)) || (!g_nw && ((mtp && metalmoe_load_mtp(M, mtp)) || metalmoe_gpu_init(M)))) {
         fprintf(stderr, "cannot load the model\n"); return 1;
     }

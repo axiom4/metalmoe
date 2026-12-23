@@ -52,8 +52,9 @@ int engine_start(const char *name) {
         model = xasprintf("%s/models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf", root);
         snap = xasprintf("%s/.cache/metalmoe-glimmer", home);
         if (!strcmp(C.model, "local")) { free(C.model); C.model = xstrdup("glimmer"); }
-    } else if (!strcmp(name, "mistral")) {   // experts from the file through the cache; no drafter, no ablation edit
+    } else if (!strcmp(name, "mistral")) {   // experts from the file through the cache; no ablation edit
         model = xasprintf("%s/models/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf", root);
+        mtp = xasprintf("%s/models/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf", root);   // optional
         snap = xasprintf("%s/.cache/metalmoe-mistral", home);
         if (!strcmp(C.model, "local")) { free(C.model); C.model = xstrdup("mistral"); }
     } else if (strstr(name, ".gguf")) model = abs_path(name);   // any GGUF the engine reads, no MTP

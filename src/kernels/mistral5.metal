@@ -195,7 +195,8 @@ kernel void m5_gdp_in(device float *A [[buffer(0)]], device const float *S [[buf
 }
 // small T: threadgroup h, 4 V threads; row j of the state [V][D] in registers over 4 lanes; tokens in order
 kernel void m5_gdp_rule(device float *A [[buffer(0)]], device const float *S [[buffer(1)]], constant M5GDP &p [[buffer(2)]],
-                        device float *state [[buffer(3)]], uint h [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+                        device float *state [[buffer(3)]], device float *ck [[buffer(4)]],
+                        uint h [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float sh[32];
     uint j = tid >> 2, part = tid & 3, c0 = part * 32;
     device float *row = state + ((ulong)h * p.V + j) * p.D + c0;
@@ -221,6 +222,7 @@ kernel void m5_gdp_rule(device float *A [[buffer(0)]], device const float *S [[b
         o *= scale * silu(A[p.gate_off + at]);
         float ss = tg_sum(part == 0 ? o * o : 0.0f, sh, tid, 4 * p.V);
         if (part == 0) A[p.o_off + at] = o * rsqrt(ss / p.V + p.eps) * S[p.nw_off + h * p.V + j];
+        if (t < p.ckpt) for (uint i = 0; i < 32; i++) ck[((ulong)(t * p.H + h) * p.V + j) * p.D + c0 + i] = r[i];
     }
     for (uint i = 0; i < 32; i++) row[i] = r[i];
 }

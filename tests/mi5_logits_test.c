@@ -6,8 +6,11 @@
 // dot products patched to f32), so 0.98 passes. A random model amplifies it: MI5_REF_GPU=1 runs llama.cpp on Metal (f32).
 // MI5_REF=file: the reference logits are kept there and llama.cpp runs only when the file is missing or for other tokens
 // (Nano: 53 GB of weights through 36 GB of memory).
+// MI5_MTP=file: ours runs with this MTP head, and at the end the speculative steps must give the tokens of plain decoding
+// (METALMOE_DRAFTS_ALL=1: every draft is verified, with a random head at temperature 30 some are right and some wrong).
 // usage: mi5_logits_test model.gguf ["prompt" | bench]
 #include "mistral5.h"
+#include "metalmoe.h"
 #include "llama.h"
 #include <math.h>
 #include <stdio.h>
@@ -21,7 +24,7 @@ static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
 // ours alone: 2048 tokens in one call, then 32 decode steps (MI5_BENCH_N=n: n tokens)
 static int bench(const char *path) {
     int n = getenv("MI5_BENCH_N") ? atoi(getenv("MI5_BENCH_N")) : 2048, ng = 32;
-    mi5 *m = mi5_load(path, n + ng + 1);
+    mi5 *m = mi5_load(path, NULL, n + ng + 1);
     int32_t *t = malloc(n * sizeof *t);
     if (!m || !t) return 1;
     for (int i = 0; i < n; i++) t[i] = 1000 + i * 7919 % 100000;
@@ -36,6 +39,43 @@ static int bench(const char *path) {
     for (int i = 0; i < ng; i++) { int32_t k = argmax(lg, mi5_n_vocab(m)); if (!(lg = mi5_eval_gpu(m, &k, 1))) return 1; }
     printf("decode %d: %.1f tok/s, %.1f ms per token\n", ng, ng / (now() - t1), (now() - t1) * 1e3 / ng); fflush(stdout); mi5_prof_dump();
     return 0;
+}
+
+// speculative steps from got[g - 1] on, up to G tokens; *mid: a snapshot after the first g >= G / 2, at *at
+static int spec(mi5 *m, float temp, int32_t *got, int g, int G, mi5_snap **mid, int *at) {
+    int steps = 0;
+    for (; g < G; steps++) {
+        int k = mi5_spec_next(m, got[g - 1], temp, 0.005f, 0, 1, 42, got + g);
+        if (k < 0) return -1;
+        g += k;
+        if (!*mid && g >= G / 2) *mid = mi5_gpu_snap(m, 1), *at = g;
+    }
+    return steps;
+}
+// plain and speculative decoding after n tokens, the second also from a snapshot between two of its steps: same tokens?
+static int check_mtp(mi5 *m, const int32_t *toks, int n) {
+    enum { G = 170 };   // past the 128 plain steps that follow drafts that do not pay
+    int fails = 0;
+    for (int c = 0; c < 3; c++) {
+        float temp = (float[]){ 0, 1, 30 }[c];
+        int32_t want[G], got[G + MI5_SPEC_MAX]; mi5_snap *mid = NULL; int at = 0, d1 = 0, d2 = 0;
+        mi5_reset(m);
+        float *a = mi5_eval_gpu(m, toks, n);
+        mi5_snap *s = mi5_gpu_snap(m, 1);
+        for (int i = 0; a && i < G; i++) { want[i] = metalmoe_sample(a, mi5_n_vocab(m), temp, 0.005f, 0, 1, 42, n + i); a = mi5_eval_gpu(m, &want[i], 1); }
+        if (!a || !s || mi5_gpu_restore(m, s)) return 1;
+        got[0] = want[0];
+        int steps = spec(m, temp, got, 1, G, &mid, &at);
+        while (d1 < G && got[d1] == want[d1]) d1++;
+        memset(got + at, 0, (G - at) * sizeof *got);
+        if (steps < 0 || mi5_gpu_restore(m, mid) || spec(m, temp, got, at, G, &mid, &at) < 0) return 1;
+        while (d2 < G && got[d2] == want[d2]) d2++;
+        printf("MTP, temperature %2g: %d tokens in %d steps: %s\n", temp, G - 1, steps, d1 < G ? "<-- DIFFER from plain decoding" : d2 < G ? "<-- DIFFER after a snapshot" : "the same as plain decoding");
+        if (d1 < G || d2 < G) printf("  first difference at %d, after the snapshot at %d\n", d1, d2);
+        fails += d1 < G || d2 < G;
+        mi5_snap_free(s); mi5_snap_free(mid);
+    }
+    return fails;
 }
 
 int main(int argc, char **argv) {
@@ -106,7 +146,8 @@ int main(int argc, char **argv) {
     }
     llama_backend_free();
 
-    mi5 *m = mi5_load(argv[1], n + 1);
+    const char *mtp = getenv("MI5_MTP");
+    mi5 *m = mi5_load(argv[1], mtp, n + 1 + (mtp ? 192 : 0));
     if (!m) return 1;
     if (mi5_n_vocab(m) != nv) { printf("vocab: ours %d, llama %d\n", mi5_n_vocab(m), nv); return 1; }
     int fails = 0; double tt = 0, worst = 1;
@@ -149,6 +190,7 @@ int main(int argc, char **argv) {
     printf("snapshot restore: %s\n", snap_ok ? "identical" : "<-- DIFFERS");
     fails += !snap_ok;
     mi5_snap_free(s);
+    if (mtp) fails += check_mtp(m, toks, n);
     printf("%d positions, %d compared, %d mismatches, worst corr %.5f, ours %.1f ms prefill+decode total %.2f s\n", n, nc, fails, worst,
            tt * 1e3 / n, tt);
     return fails != 0 || !tok_ok;

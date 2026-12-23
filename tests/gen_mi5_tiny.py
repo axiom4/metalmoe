@@ -2,7 +2,7 @@
 """A tiny random nemochonk GGUF for tests/mi5_logits_test.c: the shapes and options of Flash (which does not fit this
 machine) or of Nano, few layers and experts, a top_k small enough that a short prompt goes through the sparse attention.
 The tokenizer is copied from a real file (its first 40 MB are enough).
-usage: python3 -I gen_mi5_tiny.py real.gguf out.gguf [flash|nano]"""
+usage: python3 -I gen_mi5_tiny.py real.gguf out.gguf [flash|nano [mtp.gguf]]   mtp.gguf: a random MTP head for it, too"""
 import math, random, struct, sys
 from array import array
 
@@ -46,7 +46,7 @@ E, NE, K, D = 512, 64, 10, 256
 NH, L, EF, H, IH, FF = (32, 192, 448, 40, 8, 1024) if flash else (16, 128, 384, 24, 4, 768)
 #         dense GDP, GDP alone, attention + MoE, GDP + MoE, attention alone, GDP + MoE, dense GDP
 attn, moe, dense = [0, 0, 1, 0, 1, 0, 0], [0, 0, 1, 1, 0, 1, 0], [1, 0, 0, 0, 0, 0, 1]
-N = len(attn)
+N, mtp = len(attn), sys.argv[4] if len(sys.argv) > 4 else None
 kvs = [kv('general.architecture', 'nemochonk'), kv('general.name', 'tiny ' + kind), kv('block_count', N), kv('context_length', 1 << 20),
        kv('embedding_length', E), kv('feed_forward_length', [FF * x for x in dense]), kv('attention.head_count', NH),
        kv('attention.head_count_kv', attn), kv('attention.layer_norm_rms_epsilon', 1e-5), kv('attention.layer_norm_epsilon', 1e-6),
@@ -78,11 +78,16 @@ def add(name, ne, typ, sd=None, mean=0.):
     else: d = mx(n, sd)
     ts.append((name + ('' if name.endswith('.bias') else '.weight'), ne, typ, d))
 add('token_embd', [E, vocab], Q8, 1.); add('output', [E, vocab], Q8, 3 / math.sqrt(E)); add('output_norm', [E], F32, .1, 1.); add('hc_head_read', [3], F32, .3, .5)
-for i in range(N):
+trunk = ts
+attn.append(1); moe.append(1); dense.append(0)   # layer N, the MTP head: no hyper-connections
+for i in range(N + 1 if mtp else N):
     def a(name, ne, typ, *r): add('blk.%d.%s' % (i, name), ne, typ, *r)
+    if i == N:
+        ts = []; a('nextn.eh_proj', [2 * E, E], Q8)
+        for x in 'nextn.enorm', 'nextn.hnorm', 'nextn.shared_head_norm': a(x, [E], F32, .1, 1.)
     a('attn_norm', [E], F32, .1, 1.)
     def hc(p):
-        a('hc_%s_read' % p, [3], F32, .3, .5); a('hc_%s_write' % p, [3], F32, .3, .5); a('hc_%s_mix' % p, [3, 3], BF16, .2, .33)
+        if i < N: a('hc_%s_read' % p, [3], F32, .3, .5); a('hc_%s_write' % p, [3], F32, .3, .5); a('hc_%s_mix' % p, [3, 3], BF16, .2, .33)
     hc('attn')
     if attn[i]:
         a('attn_q', [E, NH * D], Q8, 3 / math.sqrt(E)); a('attn_k', [E, D], Q8); a('attn_v', [E, D], Q8); a('attn_output', [NH * D, E], Q8)
@@ -97,16 +102,19 @@ for i in range(N):
     if not (moe[i] or dense[i]): continue
     a('ffn_norm', [E], F32, .1, 1.); hc('ffn')
     if dense[i]: a('ffn_up', [E, FF], Q8, 2 / math.sqrt(E)); a('ffn_down', [FF, E], Q8); continue
-    a('hc_moe_read', [3], F32, .3, .5)
+    if i < N: a('hc_moe_read', [3], F32, .3, .5)
     a('ffn_pre_exp_norm', [E], F32, .1, 1.); a('ffn_gate_inp', [E, NE], F32, 2 / math.sqrt(E)); a('exp_probs_b.bias', [NE], F32, .1)
     a('ffn_latent_down', [E, L], Q8); a('ffn_latent_up', [L, E], Q8); a('ffn_routed_norm', [L], F32, .1, 1.)
     a('ffn_up_exps', [L, EF, NE], MX, 2 / math.sqrt(L)); a('ffn_down_exps', [EF, L, NE], MX); a('ffn_up_shexp', [E, EF], Q8, 2 / math.sqrt(E)); a('ffn_down_shexp', [EF, E], Q8)
 
-with open(out, 'wb') as o:
-    o.write(b'GGUF' + struct.pack('<IQQ', 3, len(ts), len(kvs)) + b''.join(kvs))
-    off = 0
-    for name, ne, typ, d in ts:
-        o.write(s(name) + struct.pack('<I%dQIQ' % len(ne), len(ne), *ne, typ, off)); off += (len(d) + 31) & ~31
-    for *_, d in ts:
-        o.write(b'\0' * (-o.tell() % 32)); o.write(d)
-    o.write(b'\0' * (-o.tell() % 32))
+def write(path, ts):
+    with open(path, 'wb') as o:
+        o.write(b'GGUF' + struct.pack('<IQQ', 3, len(ts), len(kvs)) + b''.join(kvs))
+        off = 0
+        for name, ne, typ, d in ts:
+            o.write(s(name) + struct.pack('<I%dQIQ' % len(ne), len(ne), *ne, typ, off)); off += (len(d) + 31) & ~31
+        for *_, d in ts:
+            o.write(b'\0' * (-o.tell() % 32)); o.write(d)
+        o.write(b'\0' * (-o.tell() % 32))
+write(out, trunk)
+if mtp: write(mtp, ts)
