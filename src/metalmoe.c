@@ -3,6 +3,7 @@
 #include "metalmoe_internal.h"
 #include "gpu_params.h"
 #include "quant.h"
+#include <arm_neon.h>
 #include <dispatch/dispatch.h>
 #include <math.h>
 #include <stdio.h>
@@ -680,19 +681,45 @@ float metalmoe_router_margin(const metalmoe *m, int pos, uint32_t *route) {
     return in ? m->rmargin[pos] : INFINITY;
 }
 
-static int desc(const void *a, const void *b) { float x = *(const float *)a, y = *(const float *)b; return (x < y) - (x > y); }
+// the largest of x[n]
+static float vmax(const float *x, int n) {
+    float32x4_t a = vdupq_n_f32(-INFINITY), b = a, c = a, d = a;
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        a = vmaxnmq_f32(a, vld1q_f32(x + i)); b = vmaxnmq_f32(b, vld1q_f32(x + i + 4));
+        c = vmaxnmq_f32(c, vld1q_f32(x + i + 8)); d = vmaxnmq_f32(d, vld1q_f32(x + i + 12));
+    }
+    float m = vmaxnmvq_f32(vmaxnmq_f32(vmaxnmq_f32(a, b), vmaxnmq_f32(c, d)));
+    for (; i < n; i++) m = fmaxf(m, x[i]);
+    return m;
+}
+// The vocabulary is read in blocks of SB: few hold a value that matters, their largest tells which
+#define SB 64
+static int sb_end(int i, int n) { return i + SB < n ? i + SB : n; }
+// the k largest of x[n] into top, in descending order (k <= n)
+static void largest(const float *x, int n, float *top, int k) {
+    int m = 0;
+    for (int i = 0; i < n; i += SB) {
+        int e = sb_end(i, n);
+        if (m == k && !(vmax(x + i, e - i) > top[k - 1])) continue;
+        for (int j = i; j < e; j++) {
+            if (m == k && !(x[j] > top[k - 1])) continue;
+            int a = 0, b = m;
+            while (a < b) { int c = (a + b) / 2; if (top[c] >= x[j]) a = c + 1; else b = c; }
+            m += m < k;
+            memmove(top + a + 1, top + a, (m - 1 - a) * sizeof *top);
+            top[a] = x[j];
+        }
+    }
+}
 
 int32_t metalmoe_sample(const float *x, int n, float temp, float min_p, int top_k, float top_p, uint64_t seed, int pos) {
     float it = temp > 0 ? 1.0f / temp : 0, bv = -INFINITY, lo = -INFINITY; int b = 0;
-    if (it > 0 && min_p > 0) {   // as argmax_row: the largest logit, then the cut
-        float mx = -INFINITY;
-        for (int i = 0; i < n; i++) mx = fmaxf(mx, x[i]);
-        lo = mx * it + logf(min_p);
-    }
+    if (it > 0 && min_p > 0) lo = vmax(x, n) * it + logf(min_p);   // as argmax_row: the largest logit, then the cut
     int kk = top_k > 0 && top_k < n ? top_k : n;
     if (!(top_p > 0)) top_p = 1;
     if (top_p < 1 && kk > TOPP_MAX) kk = TOPP_MAX;
-    if (it > 0 && (kk < n || top_p < 1)) {   // as argmax_row: the kk-th largest by radix select, then top-p over the kk
+    if (it > 0 && kk > TOPP_MAX && kk < n) {   // so no top-p: the kk-th largest by radix select
         uint32_t pre = 0, mask = 0, k = (uint32_t)kk, *key = malloc(sizeof *key * n);
         for (int i = 0; i < n; i++) { uint32_t u; memcpy(&u, &x[i], 4); key[i] = fkey(u); }
         for (int s = 24; s >= 0; s -= 8) {
@@ -702,23 +729,28 @@ int32_t metalmoe_sample(const float *x, int n, float temp, float min_p, int top_
             pre |= d << s; mask |= 255u << s;
         }
         uint32_t tb = fkey_inv(pre); float t; memcpy(&t, &tb, 4);
-        if (top_p >= 1) lo = fmaxf(lo, t * it);
-        else {
-            float top[TOPP_MAX]; int m = 0;
-            for (int i = 0; i < n; i++) if (key[i] > pre) top[m++] = x[i];
-            for (int i = 0; i < n && m < kk; i++) if (key[i] == pre) top[m++] = x[i];
-            qsort(top, m, sizeof *top, desc);
-            float y0 = top[0] * it, z = 0, c = 0, y = y0;
+        lo = fmaxf(lo, t * it);
+        free(key);
+    } else if (it > 0 && (kk < n || top_p < 1)) {   // as argmax_row: the kk largest, then top-p over them
+        float top[TOPP_MAX];
+        largest(x, n, top, kk);
+        float y = top[kk - 1] * it;
+        if (top_p < 1) {
+            float y0 = top[0] * it, z = 0, c = 0;
             for (int i = 0; i < kk; i++) z += exp_p(top[i] * it - y0);
             for (int i = 0; i < kk; i++) { y = top[i] * it; c += exp_p(y - y0); if (c >= top_p * z) break; }
-            lo = fmaxf(lo, y);
         }
-        free(key);
+        lo = fmaxf(lo, y);
     }
-    for (int i = 0; i < n; i++) {   // as argmax_row: the first of the largest
-        float v = x[i];
-        if (it > 0) { v *= it; if (v < lo) continue; v += gumbel_noise((uint32_t)seed, (uint32_t)(seed >> 32), (uint32_t)pos, (uint32_t)i); }
-        if (v > bv) bv = v, b = i;
+    for (int i = 0; i < n; i += SB) {   // as argmax_row: the first of the largest
+        int e = sb_end(i, n);
+        float m = vmax(x + i, e - i);
+        if (it > 0 ? m * it < lo : !(m > bv)) continue;
+        for (int j = i; j < e; j++) {
+            float v = x[j];
+            if (it > 0) { v *= it; if (v < lo) continue; v += gumbel_noise((uint32_t)seed, (uint32_t)(seed >> 32), (uint32_t)pos, (uint32_t)j); }
+            if (v > bv) bv = v, b = j;
+        }
     }
     return b;
 }

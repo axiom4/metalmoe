@@ -901,7 +901,7 @@ model.
 | `ctx_test model file` | the same logits at n_ctx 8192 and 140000 |
 | `ecache_test model file [mtp]` | expert cache (`METALMOE_EXPERT_CACHE_GB`, 0.6 GB when not set: constant eviction) vs every expert wired: bit-identical logits and speculative tokens |
 | `gguf_test` | GGUF parser on a synthetic file: truncations and corruptions are rejected, no model |
-| `sample_test` | `metalmoe_sample`: frequencies follow softmax(logits / t) (chi-square), determinism, min-p, top-k and top-p cuts, no model |
+| `sample_test` | `metalmoe_sample`: frequencies follow softmax(logits / t) (chi-square), determinism, min-p, top-k and top-p cuts, the same token as a full sort gives, no model |
 | `snap_test model [mtp]` | snapshot restore without and with K/V rows and through a file: bit-identical logits; a truncated file is refused |
 | `metalmoe_server --selftest` | chat template rendering vs Jinja, images and PDF documents in the prompt, tool-call, thinking and stop-sequence stream parsing, domain filter, a client that leaves, no model |
 | `metalmoe_agent --selftest` | SSE parsing, permission rules and the commands they must find, sandbox, processes that hang, sessions, file tools, Bash directory, Glob, Grep, pictures (Read, attached to a prompt, from an MCP server, from a private clipboard), PDF pages, a blocking hook, no server |
