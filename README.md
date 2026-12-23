@@ -101,7 +101,8 @@ for both, log in `~/.cache/metalmoe-<mode>.log`) unless it already listens, refu
 or mode, or one it did not start), and starts Claude Code with the settings below in the current directory (link it into the `PATH`, e.g.
 `ln -s "$PWD/tools/cc.sh" ~/.local/bin/cc.sh`, to run it from a project). The server gets the model's image encoder when
 `models/` has its file (`mmproj-*.gguf`; where to find them: [Inkling 2](#inkling-2), [Muse Glimmer](#muse-glimmer-15),
-[Mistral 5](#mistral-5); Qwen4's is in the model's repository). The key is `$METALMOE_KEY`, else one kept in
+[Mistral 5](#mistral-5); Qwen4's is in the model's repository), and so the drafter of Inkling 2 and Mistral 5
+(speculative decoding, same sections). The key is `$METALMOE_KEY`, else one kept in
 `~/.config/metalmoe/key`. `tools/cc.sh stop` stops the server.
 
 Recommended settings, on a 36 GB machine:
@@ -658,13 +659,19 @@ curl -L -o models/Inkling-2-Mini-mtp.safetensors \
 ./build/ink2_dspark_test models/Inkling-2-Mini-UD-Q4_K_M.gguf models/Inkling-2-Mini-mtp.safetensors gpu 128
 ```
 
+`tools/cc.sh inkling` and `metalmoe_agent -m inkling` load it when `models/` has this file.
+
 Each verify token reads its own 8 experts, so a step with n drafts costs about 1.1 + 0.5 n single-token steps, and drafts
 pay only when they are accepted. A step therefore verifies as many (0 to 3) as give the most tokens for that time at the
 acceptance of the last 16 checked, and when none pays it decodes 128 tokens plainly before trying again. Measured (M5
 Max, Q4_K_M, greedy, `ink2_dspark_test`): 1.17-1.45x on code, 0.97-1.00x on Italian and English prose, where 3 drafts at
-every step took twice the time (0.47x). `INK2_DRAFT=n` (1-7) verifies n at every step. Shortcut: snapshots do not hold
-the drafter's context; after a restore its first drafts read stale rows (fewer accepted, output unchanged) until decoding
-rewrites them.
+every step took twice the time (0.47x). In a Claude Code session (`tools/cc.sh inkling`, a function to fix, one to add
+and their test: 2,581 tokens at temperature 0.6 after 14,000 of context) decoding was 1.19x as fast as its own plain
+steps: 1.18-1.45x in the requests that read files and wrote code, 1.03x in the last two (a command, the summary). The
+gain shrinks while another app uses the GPU (one code prompt: from 1.13x to 1.00x with a browser at 20%).
+`INK2_DRAFT=n` (1-7) verifies n at every step. Shortcut: snapshots do not hold the drafter's context, so it does not see
+the text a restart restores from the disk (output unchanged). With only the system prompt restored an edit made 3.05
+tokens per step instead of 3.24; with the code to edit restored too, 1.01.
 
 Uncensored: [OpenUncensored/Inkling-2-Mini-Uncensored](https://huggingface.co/OpenUncensored/Inkling-2-Mini-Uncensored)
 edits only the attention output projections of layers 4-23, `W' = W - s Q Qᵀ W` with one rank-2 `Q` (s = 4.0, and
