@@ -1040,6 +1040,26 @@ static size_t holdback(const char *s, size_t n, const char *tag) {
     }
     return h > u ? h : u;
 }
+// The unsent text of a part goes out as kind (2 thinking, 1 text), up to its end tag at f, tl long (NULL: not met yet, and the last h
+// bytes may begin it) or, in text, up to a stop sequence. 1: the part has ended; g->stop: at that sequence
+static int send_part(gen_t *g, out_t *o, int kind, const char *f, size_t tl, size_t h, int final) {
+    const char *s = g->all.p + g->sent, *stop = NULL;
+    size_t n = g->all.n - g->sent, sl = 0;
+    for (int i = 0; n && kind == 1 && g->stops && g->stops->t == J_ARR && i < g->stops->n; i++) {
+        const jv *x = &g->stops->a[i];
+        if (x->t != J_STR || !x->len) continue;
+        const char *e = memmem(s, f ? (size_t)(f - s) : n, x->s, x->len);
+        if (e && (!stop || e < stop)) stop = e, sl = x->len, g->stop = x->s;
+        size_t hx = holdback(s, n, x->s);
+        if (hx > h) h = hx;
+    }
+    if (stop) f = stop, tl = sl, g->phase = 3;
+    size_t k = f ? (size_t)(f - s) : final ? n : n - h;
+    blk_text(o, kind, s, k);
+    if (f) blk_close(o);
+    g->sent += k + (f ? tl : 0);
+    return f != NULL;
+}
 // Inkling: parts <|message_model|>[name]<|content_KIND|>...<|end_message|>. ip: 0 between parts, 1 thinking, 2 text,
 // 3 in the header, 4 a tool call (JSON {"name":..,"args":{..}}, taken whole), 5 another kind (dropped).
 static void advance_ink(gen_t *g, out_t *o, int final) {
@@ -1066,22 +1086,9 @@ static void advance_ink(gen_t *g, out_t *o, int final) {
         }
         f = n ? memmem(s, n, END, sizeof END - 1) : NULL;
         if (g->ip <= 2) {
-            int kind = g->ip == 1 ? 2 : 1;   // out_t: 2 thinking, 1 text
-            size_t h = holdback(s, n, END);
-            const char *stop = NULL; size_t sl = 0;
-            for (int i = 0; g->ip == 2 && g->stops && g->stops->t == J_ARR && i < g->stops->n; i++) {   // text only
-                const jv *x = &g->stops->a[i];
-                if (x->t != J_STR || !x->len) continue;
-                const char *e = memmem(s, f ? (size_t)(f - s) : n, x->s, x->len);
-                if (e && (!stop || e < stop)) stop = e, sl = x->len, g->stop = x->s;
-                size_t hx = holdback(s, n, x->s);
-                if (hx > h) h = hx;
-            }
-            if (stop) { blk_text(o, kind, s, stop - s); blk_close(o); g->sent += stop - s + sl; g->phase = 3; return; }
-            if (f) { blk_text(o, kind, s, f - s); blk_close(o); g->sent += f - s + sizeof END - 1; g->ip = 0; continue; }
-            size_t k = final ? n : n - h;
-            blk_text(o, kind, s, k); g->sent += k;
-            return;
+            if (!send_part(g, o, g->ip == 1 ? 2 : 1, f, sizeof END - 1, holdback(s, n, END), final) || g->stop) return;
+            g->ip = 0;
+            continue;
         }
         if (!f) return;
         if (g->ip == 4) {   // a call: its args go to the client; unparsable, the text is shown instead
@@ -1169,22 +1176,9 @@ static void advance_glim(gen_t *g, out_t *o, int final) {
         }
         f = n ? memmem(s, n, EOM, sizeof EOM - 1) : NULL;
         if (g->ip <= 2) {
-            int kind = g->ip == 1 ? 2 : 1;   // out_t: 2 thinking, 1 text
-            size_t h = holdback(s, n, EOM);
-            const char *stop = NULL; size_t sl = 0;
-            for (int i = 0; g->ip == 2 && g->stops && g->stops->t == J_ARR && i < g->stops->n; i++) {   // text only
-                const jv *x = &g->stops->a[i];
-                if (x->t != J_STR || !x->len) continue;
-                const char *e = memmem(s, f ? (size_t)(f - s) : n, x->s, x->len);
-                if (e && (!stop || e < stop)) stop = e, sl = x->len, g->stop = x->s;
-                size_t hx = holdback(s, n, x->s);
-                if (hx > h) h = hx;
-            }
-            if (stop) { blk_text(o, kind, s, stop - s); blk_close(o); g->sent += stop - s + sl; g->phase = 3; return; }
-            if (f) { blk_text(o, kind, s, f - s); blk_close(o); g->sent += f - s + sizeof EOM - 1; g->ip = 0; continue; }
-            size_t k = final ? n : n - h;
-            blk_text(o, kind, s, k); g->sent += k;
-            return;
+            if (!send_part(g, o, g->ip == 1 ? 2 : 1, f, sizeof EOM - 1, holdback(s, n, EOM), final) || g->stop) return;
+            g->ip = 0;
+            continue;
         }
         if (!f && !final) return;   // a call is taken whole: at its <|eom|>, or at the end of generation (<|eot|>)
         size_t len = f ? (size_t)(f - s) : n;
@@ -1221,29 +1215,16 @@ static void advance_mi5(gen_t *g, out_t *o, int final) {
             if (!f) { g->ip = 2; return; }
             continue;
         }
-        int kind = g->ip == 1 ? 2 : 1, next = g->ip == 1 ? 2 : 4;   // out_t: 2 thinking, 1 text
+        int next = g->ip == 1 ? 2 : 4;
         size_t h = holdback(s, n, tag);
-        const char *stop = NULL; size_t sl = 0;
-        if (g->ip == 2) {
+        if (g->ip == 2) {   // text may also turn to thinking
             const char *th = n ? memmem(s, f ? (size_t)(f - s) : n, "[THINK]", 7) : NULL;
             size_t ht = holdback(s, n, "[THINK]");
             if (th) f = th, tl = 7, next = 1;
             if (ht > h) h = ht;
-            for (int i = 0; g->stops && g->stops->t == J_ARR && i < g->stops->n; i++) {
-                const jv *x = &g->stops->a[i];
-                if (x->t != J_STR || !x->len) continue;
-                const char *e = n ? memmem(s, f ? (size_t)(f - s) : n, x->s, x->len) : NULL;
-                if (e && (!stop || e < stop)) stop = e, sl = x->len, g->stop = x->s;
-                size_t hx = holdback(s, n, x->s);
-                if (hx > h) h = hx;
-            }
         }
-        if (stop) { blk_text(o, kind, s, stop - s); blk_close(o); g->sent += stop - s + sl; g->phase = 3; return; }
-        if (f) { if (f > s) blk_text(o, kind, s, f - s); blk_close(o); g->sent += f - s + tl; g->ip = next; continue; }
-        size_t k = final ? n : n - h;
-        if (k) blk_text(o, kind, s, k);
-        g->sent += k;
-        return;
+        if (!send_part(g, o, g->ip == 1 ? 2 : 1, f, tl, h, final) || g->stop) return;
+        g->ip = next;
     }
 }
 static void advance(gen_t *g, out_t *o, int final) {
@@ -1255,26 +1236,8 @@ static void advance(gen_t *g, out_t *o, int final) {
         size_t n = g->all.n - g->sent, tl = strlen(tag);
         int kind = g->phase ? 1 : 2;
         if (o->open != kind) while (n && strchr(" \t\n\r", *s)) s++, n--, g->sent++;   // the template trims both
-        const char *f = n ? memmem(s, n, tag, tl) : NULL, *stop = NULL;
-        size_t h = holdback(s, n, tag);
-        for (int i = 0; g->phase && g->stops && g->stops->t == J_ARR && i < g->stops->n; i++) {   // text only
-            const jv *x = &g->stops->a[i];
-            if (x->t != J_STR || !x->len) continue;
-            const char *e = memmem(s, n, x->s, x->len);
-            if (e && (!f || e < f)) f = e, stop = x->s, tl = x->len;
-            size_t hx = holdback(s, n, x->s);
-            if (hx > h) h = hx;
-        }
-        if (f) {
-            blk_text(o, kind, s, f - s); blk_close(o);
-            g->sent += f - s + tl; g->calls = g->sent - tl;
-            if (stop) { g->stop = stop; g->phase = 3; return; }
-            g->phase++;
-            continue;
-        }
-        size_t k = final ? n : n - h;
-        blk_text(o, kind, s, k); g->sent += k;
-        return;
+        if (!send_part(g, o, kind, n ? memmem(s, n, tag, tl) : NULL, tl, holdback(s, n, tag), final) || g->stop) return;
+        g->calls = g->sent - tl; g->phase++;
     }
 }
 
