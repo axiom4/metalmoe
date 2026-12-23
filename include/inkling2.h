@@ -3,6 +3,7 @@
 // Reference: llama.cpp src/models/inkling2.cpp and inkling2-loop.cpp (graph), llama-graph.cpp (MoE, attention bias).
 #pragma once
 #include "tokenizer.h"
+#include "vit.h"
 #include <stdint.h>
 #include <stdio.h>
 
@@ -16,7 +17,8 @@ int ink2_n_vocab(const ink2 *m);                // the unpadded vocabulary (the 
 int ink2_n_past(const ink2 *m);
 
 // Metal. After ink2_gpu_init, use ink2_eval_gpu instead of ink2_step (one model, one path; ink2_reset for both).
-int ink2_gpu_init(ink2 *m);                                // 0 when ready
+int ink2_gpu_init(ink2 *m, const char *mmproj);            // 0 when ready; mmproj: the GGUF of the image encoder, or NULL
+vit *ink2_vit(const ink2 *m);                              // the encoder, NULL without one; its cells are <|unused_200054|> tokens
 float *ink2_eval_gpu(ink2 *m, const int32_t *tok, int n);  // n tokens at ink2_n_past; logits of the last, NULL on error
 void ink2_prof_dump(void);                                 // METALMOE_PROF=1: GPU time per stage since the last dump
 uint64_t ink2_weights_key(const ink2 *m);                  // 0, or a hash of the METALMOE_ABLATE edit

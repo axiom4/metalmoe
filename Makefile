@@ -12,12 +12,12 @@ HEADERS := $(wildcard include/*.h) $(B)/kernels_src.h
 # #line keeps compiler errors pointing at the original file.
 KERNELS := src/kernels/common.metal include/gpu_params.h src/kernels/matmul.metal src/kernels/norm_hc.metal \
            src/kernels/deltanet.metal src/kernels/attention.metal src/kernels/indexer.metal src/kernels/moe.metal \
-           src/kernels/ple.metal src/kernels/mtp.metal src/kernels/inkling2.metal src/kernels/dspark.metal src/kernels/mistral5.metal
+           src/kernels/ple.metal src/kernels/mtp.metal src/kernels/inkling2.metal src/kernels/dspark.metal src/kernels/mistral5.metal src/kernels/vit.metal
 
 # engine tests: GPU vs CPU, blocked vs token-by-token, small blocks, long-context decode, sparse vs masked attention
 ENGINE_TESTS := gpu_test gpu_bench prefill_test block_test decode_long sparse_cmp split_bench mtp_test spec_test ctx_test recover_test qsa_test sample_test ecache_test snap_test
 # tests against llama.cpp
-REF_TESTS := tok_test logits_test ref_prefill_test vision_test ink2_logits_test glim_logits_test mi5_logits_test
+REF_TESTS := tok_test logits_test ref_prefill_test vision_test ink2_logits_test glim_logits_test mi5_logits_test vit_test
 
 all: $(B)/gguf_dump $(B)/expert_stats $(B)/ppl $(B)/metalmoe_server $(B)/metalmoe_agent $(B)/gguf_test $(B)/attn_kernel_test $(B)/quant_test $(B)/ink2_gpu_test $(addprefix $(B)/,$(ENGINE_TESTS) $(REF_TESTS))
 
@@ -56,7 +56,7 @@ $(B)/logits_test $(B)/ref_prefill_test: $(B)/%: tests/%.c $(ENGINE) $(HEADERS)
 # Inkling 2: CPU reference vs llama.cpp (tokens and logits)
 INK2 := src/gguf.c src/tokenizer.c src/quant.c src/inkling2.c
 # Inkling 2 needs the Qwen4 engine files for the shared pipelines and matmul helpers of its Metal path
-INK2_GPU := $(ENGINE) src/inkling2.c src/inkling2_metal.m src/ink2_dspark.c src/glimmer.m src/mistral5.m
+INK2_GPU := $(ENGINE) src/inkling2.c src/inkling2_metal.m src/ink2_dspark.c src/glimmer.m src/mistral5.m src/vit.m
 $(B)/ink2_logits_test: tests/ink2_logits_test.c $(INK2_GPU) $(HEADERS)
 	cc $(CFLAGS) $(INK2_GPU) $< $(REF) $(METAL) -o $@
 # Inkling 2 Metal path vs its CPU reference
@@ -81,6 +81,8 @@ $(B)/metalmoe_agent: $(AGENT) tools/agent/agent.h tools/metalmoe_server.c $(INK2
 # image input vs llama.cpp mtmd: embeddings and logits
 $(B)/vision_test: tests/vision_test.c $(ENGINE) $(HEADERS)
 	cc $(CFLAGS) $(ENGINE) $< $(REF) -lmtmd $(METAL) -o $@
+$(B)/vit_test: tests/vit_test.c $(INK2_GPU) $(HEADERS)
+	cc $(CFLAGS) $(INK2_GPU) $< $(REF) -lmtmd $(METAL) -o $@
 
 $(B):
 	mkdir -p $@

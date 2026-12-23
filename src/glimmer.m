@@ -24,6 +24,7 @@ struct glim {
     W tok_embd, output; const float *nrm[GL_MAXL][6], *out_norm;
     gl_layer L[GL_MAXL];
     float *logits;
+    vit *vit;   // the image encoder and the rows of the next <|patch|> cells, NULL: none
     // Metal
     gpu g; gl_so so[GL_MAXL]; uint32_t s_out;
     uint32_t cur, x, qf, k, v, gt, q, att, o, fa, fb, lg;
@@ -200,6 +201,7 @@ static int eval_once(glim *m, const int32_t *tok, int T, int rows) {
     gpu *g = &m->g; float *Ah = g->act.contents;
     size_t erb = row_bytes(m->tok_embd.type, m->E);
     for (int t = 0; t < T; t++) dequant_row(m->tok_embd.type, (const uint8_t *)m->tok_embd.d + (size_t)tok[t] * erb, Ah + m->cur + (size_t)t * m->E, m->E);
+    int cells = vit_take(m->vit, tok, T, Ah + m->cur, m->E);
     pass b = { .m = m, .g = g, .T = T, .pos0 = m->n_past };
     b.cb = [g->cq commandBuffer]; b.e = [b.cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
     rmsn(&b, m->cur, m->cur, NONE, m->eps, T);   // the embedding's own RMS norm, no weight
@@ -209,7 +211,7 @@ static int eval_once(glim *m, const int32_t *tok, int T, int rows) {
     matmul(&b, &m->output, m->x + (uint32_t)(T - rows) * m->E, m->lg);
     stage(&b, 4, "head");
     [b.e endEncoding]; [b.cb commit]; [b.cb waitUntilCompleted];
-    if (b.cb.status == MTLCommandBufferStatusError) { fprintf(stderr, "muse-glimmer GPU: %s\n", b.cb.error.localizedDescription.UTF8String); return -1; }
+    if (b.cb.status == MTLCommandBufferStatusError) { fprintf(stderr, "muse-glimmer GPU: %s\n", b.cb.error.localizedDescription.UTF8String); vit_untake(m->vit, cells); return -1; }
     prof_n[7] = "gpu"; prof_t[7] += b.cb.GPUEndTime - b.cb.GPUStartTime;   // under METALMOE_PROF: the last stage only
     m->n_past += T;
     return 0;
@@ -236,7 +238,7 @@ float *glim_eval_gpu(glim *m, const int32_t *tok, int n) {
 }
 
 // n-gram draft: what followed an earlier occurrence of the last tokens of h[0..n), up to kmax tokens, ending at an end
-// token: of the occurrences of the last NG_MIN tokens the one sharing the longest suffix, the latest on ties.
+// token or before an image: of the occurrences of the last NG_MIN tokens the one sharing the longest suffix, the latest on ties.
 // A verify block costs ~2 steps (T 2) to 2.5 (T 32), a rejected draft one or more: replayed on real replies, NG_MIN 4 never
 // lost to plain decoding (3 lost 2% on prose) and gave the most on copied code; adapting it to the acceptance gave no more
 enum { NG_MIN = 4, NG_CAP = 64 };
@@ -249,7 +251,7 @@ static int ngram_draft(const glim *m, const int32_t *h, int n, int32_t *d, int k
         if (l > bl) bl = l, bj = j;
     }
     int k = 0;
-    if (bj >= 0) while (k < kmax && bj + 1 + k < n && !(k && tok_is_eog(m->tok, d[k - 1]))) d[k] = h[bj + 1 + k], k++;
+    if (bj >= 0) while (k < kmax && bj + 1 + k < n && h[bj + 1 + k] >= 0 && !(k && tok_is_eog(m->tok, d[k - 1]))) d[k] = h[bj + 1 + k], k++;
     return k;
 }
 
@@ -270,7 +272,7 @@ int glim_spec_next(glim *m, const int32_t *h, int n, float temp, float min_p, in
 // ---------------------------------------------------------------- setup
 static uint32_t region(size_t *top, size_t n) { uint32_t o = (uint32_t)*top; *top += (n + 63) & ~(size_t)63; return o; }
 
-glim *glim_load(const char *path, int n_ctx) {
+glim *glim_load(const char *path, const char *mmproj, int n_ctx) {
     glim *m = calloc(1, sizeof *m);
     if (!m || gguf_open(&m->f, path)) { fprintf(stderr, "cannot open %s\n", path); free(m); return NULL; }
     need(!gguf_find(&m->f, "split.count"), "split GGUF (merge it first)");   // shortcut: one file, as inkling2
@@ -353,12 +355,14 @@ glim *glim_load(const char *path, int n_ctx) {
         m->vc[il] = [g->dev newBufferWithLength:2 * KD * n_ctx options:MTLResourceStorageModeShared];
         if (!m->kc[il] || !m->vc[il]) { fprintf(stderr, "muse-glimmer GPU: K/V cache allocation failed (n_ctx %d)\n", n_ctx); return NULL; }
     }
+    if (mmproj && !(m->vit = vit_load(g, mmproj, VIT_GLIMMER, m->tok, E))) return NULL;
     return m;
 }
 #undef A
 
 void glim_reset(glim *m) { m->n_past = 0; }
 const tokenizer *glim_tok(const glim *m) { return m->tok; }
+vit *glim_vit(const glim *m) { return m->vit; }
 int glim_n_vocab(const glim *m) { return m->n_vocab; }
 int glim_n_past(const glim *m) { return m->n_past; }
 

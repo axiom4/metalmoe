@@ -17,7 +17,8 @@ extern int att_split_keys, att_split_max;   // about this many keys per split, a
     X(embed_q8_0) X(mtp_concat) X(argmax_row) X(attn_prep_q8) X(attn_q8) X(fa_q8) X(fa_sparse_q8) X(fa_d128) X(mv1_q4_K) X(mvg1_q4_K) X(mq32_q4_K) X(mq64_q4_K) X(mq128_q4_K) X(attn1) X(glim_post) \
     X(ink_rms) X(ink_mix) X(ink_ctrl) X(ink_conv) X(ink_qk) X(ink_attn) X(ink_attn_dec) X(ink_attn_comb) X(ink_fa) X(ink_resid) X(ink_copy) X(ink_router) X(ink_situ) X(ink_moe_sum) \
     X(ds_mix) X(ds_kv) X(ds_qk) X(ds_attn) X(ds_comb) X(ds_silu) X(ds_joint) X(ds_gru) X(ds_z) \
-    X(m5_res) X(m5_ln) X(m5_act) X(m5_kv) X(m5_ikey) X(m5_score) X(m5_score1) X(m5_select) X(m5_router) X(m5_moe_sum) X(m5_gdp_in) X(m5_gdp_rule) X(m5_gdp_prep) X(m5_gdp_chunk) X(m5_gdp_norm)
+    X(m5_res) X(m5_ln) X(m5_act) X(m5_kv) X(m5_ikey) X(m5_score) X(m5_score1) X(m5_select) X(m5_router) X(m5_moe_sum) X(m5_gdp_in) X(m5_gdp_rule) X(m5_gdp_prep) X(m5_gdp_chunk) X(m5_gdp_norm) \
+    X(vit_qkv) X(vit_fold) X(vit_gelu) X(vit_add) X(fa_d64) X(fa_d96)
 
 enum { WT_Q8_0, WT_Q4_K, WT_BF16, WT_F32, WT_Q3_K, WT_Q5_K, WT_Q6_K, WT_Q2_K, WT_NVFP4, WT_MXFP4, WT_N };   // weight types with GPU matmuls: index into the pipeline arrays
 
@@ -85,6 +86,14 @@ void map_tensors(gpu *g, gguf *f, const gtensor **ts, int n);   // no-copy chunk
 int wtype(int t);                                            // GGUF type -> WT_* (exits when there is no GPU matmul)
 wchunk *chunk_of(gpu *g, const W *w);                        // the chunk holding w
 uint32_t mv_lanes(uint32_t n_in);                            // threads per matvec row
+
+// The image encoder in the GGUF at path for a language model of embedding E, on g's device and pipelines; exits when the
+// file is not that encoder. The rest of its interface: vit.h
+struct vit *vit_load(const gpu *g, const char *path, int type, const tokenizer *tok, int E);
+// Rows x[t * stride] of the T tokens that are image cells take the next rows added with vit_add; returns how many. A cell
+// without a row keeps its token's embedding. v NULL: none
+int vit_take(struct vit *v, const int32_t *tok, int T, float *x, size_t stride);
+void vit_untake(struct vit *v, int n);                       // the last n are to be taken again
 
 typedef struct ecache ecache;
 #define SHADOW_LOAD_MAX 64   // picks per handshake up to which shadow mode runs misses on the shadow (decode)

@@ -57,6 +57,7 @@ typedef struct {
     // Muse Glimmer: q_sep, q rows [T][QD] at qf_off and the gate already at gate_off (no interleave); rope_norm, GPT-J
     // pairs (2i, 2i+1) at the plain position (no mrope); n_swa > 0, a token at p sees keys k > p - n_swa
     uint32_t q_sep, rope_norm, n_swa;
+    uint32_t n_key;   // fa_*, != 0: every token sees keys 0 .. n_key - 1, not only those up to its own (image encoder)
 } ATT;
 
 // QSA indexer: NH heads of D dims; pools j_lo .. are completed by this block; sc_stride floats of scores per token
@@ -170,6 +171,15 @@ typedef struct {
     uint32_t ckpt;   // m5_gdp_rule: as in LIN, the state after each token t < ckpt, slot t of buffer 4
     float eps, decay_min;
 } M5GDP;
+
+// Image encoders (src/kernels/vit.metal, host src/vit.m): T rows, patches or cells, from r0 on. *_off: floats into A, ints into I;
+// b*, w_off: vectors in S.
+// vit_qkv: q, k, v [T][H * D] and their biases into the fa layout, q and k turned by the row's two coordinates I[at_off + 2 row]:
+// the first turns the first half of a head by base^(-4c / D), the second the rest by base^(-(4c + shift) / D)
+// vit_fold: the patches I[cell_off + 4 row + s] of cell row of x [E] into row t of y, one after the other (cat) or [4c + s]
+typedef struct { uint32_t T, r0, H, D, E, q_off, k_off, v_off, bq, bk, bv, at_off, x_off, y_off, cell_off, cat; float base, shift; } VIT;
+// rows of n. vit_gelu: x = gelu(x + b), the exact one or its tanh form; vit_add: x += w a + b
+typedef struct { uint32_t T, n, x_off, a_off, w_off, b_off, exact; } VACT;
 
 // DSpark drafter of Inkling 2 (src/kernels/dspark.metal). Buffers: T the target's activations, A the drafter's, S its
 // small f32 weights, KV its context K/V cache in half.

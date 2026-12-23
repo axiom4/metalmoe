@@ -235,10 +235,10 @@ kernel void fa_t(device float *A [[buffer(0)]], device const uchar *kc [[buffer(
     threadgroup uint kpos[FA_BK];
     uint G = p.NH / p.NKV, QT = FA_BQ / G, KD = p.NKV * D, QD = p.NH * D;
     uint kh = g % p.NKV, t0 = (g / p.NKV) * QT, nt = min(QT, p.T - t0), rows = nt * G;
-    uint n_max = p.pos0 + t0 + nt;
+    uint n_max = p.n_key ? p.n_key : p.pos0 + t0 + nt;
     uint r = tid >> 2, cq = (tid & 3) * 8;
     bool rlive = r < rows;
-    uint nvis = p.pos0 + t0 + r / G + 1;
+    uint nvis = p.n_key ? p.n_key : p.pos0 + t0 + r / G + 1;
     device const uint *srow = sel + (ulong)min(t0 + r / G, p.T - 1) * p.nw;
     float scale = rsqrt((float)D), m = -INFINITY, l = 0;
 
@@ -339,4 +339,4 @@ kernel void fa_t(device float *A [[buffer(0)]], device const uchar *kc [[buffer(
 #define FA(SP, Q8, D, NAME) template [[host_name(NAME)]] kernel void fa_t<SP, Q8, D>(device float *, device const uchar *, \
     device const uchar *, constant ATT &, device const half *, device const uint *, uint, uint);
 FA(false, false, 256, "fa") FA(true, false, 256, "fa_sparse") FA(false, true, 256, "fa_q8") FA(true, true, 256, "fa_sparse_q8")
-FA(false, false, 128, "fa_d128")
+FA(false, false, 128, "fa_d128") FA(false, false, 64, "fa_d64") FA(false, false, 96, "fa_d96")   // the last two: image encoders

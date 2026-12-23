@@ -17,7 +17,7 @@ static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
 // ours alone: 2048 tokens in one call, then 32 decode steps (GLIM_BENCH_N=n: n tokens)
 static int bench(const char *path) {
     int n = getenv("GLIM_BENCH_N") ? atoi(getenv("GLIM_BENCH_N")) : 2048, ng = 32;
-    glim *m = glim_load(path, n + ng + 1);
+    glim *m = glim_load(path, NULL, n + ng + 1);
     int32_t *t = malloc(n * sizeof *t);
     if (!m || !t) return 1;
     for (int i = 0; i < n; i++) t[i] = 1000 + i * 7919 % 100000;
@@ -42,7 +42,7 @@ static int spec(const char *path) {
     for (int i = 0; i < 30; i++) o += sprintf(s + o, "item %d: the %s fox has %d hens\n", i, i % 3 ? "red" : "brown", i * 7 % 101);
     o += sprintf(s + o, "<|eot|><|start|>assistant to=user<|message|>");
     int32_t h[8192], ref[NG], out[GLIM_SPEC_MAX];
-    glim *m = glim_load(path, 8192);
+    glim *m = glim_load(path, NULL, 8192);
     if (!m) return 1;
     int n = tok_encode(glim_tok(m), s, o, h, 4096, 1), nv = glim_n_vocab(m), g = 1, steps = 0;
     float gap[NG];   // plain: best logit minus the second
@@ -125,7 +125,7 @@ int main(int argc, char **argv) {
     }
     llama_free(lc); llama_model_free(lm); llama_backend_free();
 
-    glim *m = glim_load(argv[1], n + 1);
+    glim *m = glim_load(argv[1], NULL, n + 1);
     if (!m) return 1;
     if (glim_n_vocab(m) != nv) { printf("vocab: ours %d, llama %d\n", glim_n_vocab(m), nv); return 1; }
     int fails = 0; double tt = 0, worst = 1;

@@ -32,6 +32,7 @@ models/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf   # pass the first shard: the ot
 models/Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf
 models/Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf
 models/mtp-Qwen4-35B-A3B-Q8_0.gguf                 # optional: the MTP (nextn) layer
+models/mmproj-Qwen4-35B-A3B-BF16.gguf              # optional: the image encoder, for the server and the agent
 ```
 
 ```sh
@@ -87,7 +88,7 @@ failed, to test recovery.
 ```sh
 export METALMOE_KEY=$(openssl rand -hex 16)   # the API key: the server reads it, Claude Code sends it
 METALMOE_EXPERT_CACHE_GB=8 ./build/metalmoe_server models/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf \
-    models/mtp-Qwen4-35B-A3B-Q8_0.gguf -c 131072 -s ~/.cache/metalmoe
+    models/mtp-Qwen4-35B-A3B-Q8_0.gguf -v models/mmproj-Qwen4-35B-A3B-BF16.gguf -c 131072 -s ~/.cache/metalmoe
 
 ANTHROPIC_BASE_URL=http://127.0.0.1:8090 ANTHROPIC_AUTH_TOKEN="$METALMOE_KEY" ANTHROPIC_MODEL=qwen4 \
 ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen4 CLAUDE_CODE_MAX_CONTEXT_TOKENS=131072 CLAUDE_CODE_MAX_OUTPUT_TOKENS=16000 \
@@ -97,7 +98,9 @@ API_TIMEOUT_MS=1800000 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 claude
 [tools/cc.sh](tools/cc.sh) `qwen|inkling[-ablated]|glimmer|mistral [claude args]` does both (`-ablated`: with the uncensored edit, `METALMOE_ABLATE`): it starts the server in the background (port 8090
 for both, log in `~/.cache/metalmoe-<mode>.log`) unless it already listens, refuses while another server runs (other model
 or mode, or one it did not start), and starts Claude Code with the settings below in the current directory (link it into the `PATH`, e.g.
-`ln -s "$PWD/tools/cc.sh" ~/.local/bin/cc.sh`, to run it from a project). The key is `$METALMOE_KEY`, else one kept in
+`ln -s "$PWD/tools/cc.sh" ~/.local/bin/cc.sh`, to run it from a project). The server gets the model's image encoder when
+`models/` has its file (`mmproj-*.gguf`; where to find them: [Inkling 2](#inkling-2), [Muse Glimmer](#muse-glimmer-15),
+[Mistral 5](#mistral-5); Qwen4's is in the model's repository). The key is `$METALMOE_KEY`, else one kept in
 `~/.config/metalmoe/key`. `tools/cc.sh stop` stops the server.
 
 Recommended settings, on a 36 GB machine:
@@ -121,7 +124,7 @@ Recommended settings, on a 36 GB machine:
 | `-w url` | none | SearXNG instance for the web search server tool (Claude Code's WebSearch); without it the tool is not offered |
 | `-s dir` | none | keeps the system-prompt prefixes on disk (about 0.54 GB each, the 4 most recently used), so a new session after a restart starts after them |
 | `-k key` | `$METALMOE_KEY` | requests must carry it in `x-api-key` or `Authorization: Bearer` (else 401), on the workers' ports too. Without a key or with one, requests from web pages (an `Origin` header, or a `Host` other than `127.0.0.1` / `localhost` / `[::1]`) get 403. Prefer the environment variable: `ps` shows a key given with `-k` to every user of the machine |
-| `-v mmproj` | none | the image encoder GGUF (`mmproj-Qwen4-35B-A3B-BF16.gguf`, 0.9 GB, from the same repository as the model): `image` blocks with a base64 source, in user messages and tool results (Claude Code's Read of a picture), go to the model; without it they become a placeholder |
+| `-v mmproj` | none | the model's image encoder, a GGUF file: `image` blocks with a base64 source, in user messages and tool results (Claude Code's Read of a picture), go to the model; without it they become a placeholder |
 | `-n workers` | 1 | up to 8 engine processes on ports `port + 1 ..`, so subagents and side requests run beside the main conversation; each conversation (system prompt and first message) goes back to the worker holding its prompt cache. Weights are shared (one mmap); each worker adds its own K/V, scratch and cache (lower `-c`). A worker that has exited is started again by the next request sent to it |
 
 - **Prompt**: the GGUF's chat template, written in C (`metalmoe_server --selftest` checks it byte for byte against
@@ -130,8 +133,9 @@ Recommended settings, on a 36 GB machine:
   control tokens, so a file that contains `<|im_end|>` stays text. Images (with `-v`) become
   `<|vision_start|>`, one `<|image_pad|>` per 32x32-pixel cell, `<|vision_end|>`, as the template writes them;
   documents and images without `-v` become a placeholder.
-- **Images**: decoded with ImageIO (any format it reads, over white when transparent, a photo turned upright as its EXIF
-  orientation says), resized as Qwen-VL does (sides multiples of 32, aspect kept, 8 to 1024 cells:
+- **Images** (Qwen4; the other models': [Inkling 2](#inkling-2), [Muse Glimmer](#muse-glimmer-15), [Mistral
+  5](#mistral-5)): decoded with ImageIO (any format it reads, over white when transparent, a photo turned upright as its
+  EXIF orientation says), resized as Qwen-VL does (sides multiples of 32, aspect kept, 8 to 1024 cells:
   `METALMOE_IMG_MIN_TOKENS`, `METALMOE_IMG_MAX_TOKENS`) and encoded on the CPU ([src/vision.c](src/vision.c), about 2.5
   s for 300 cells) only when the prompt cache does not already hold them. Their rows replace the token embeddings of the
   cells, which take M-RoPE positions (t, t + row, t + column); the text after the image continues at t + max(columns,
@@ -182,8 +186,8 @@ API_TIMEOUT_MS=1800000 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 claude
 
 What differs from Qwen4:
 
-- No `-v` (the server refuses it); image blocks become a placeholder. Speculative decoding takes the DSpark drafter
-  (`mtp.safetensors`, see [Inkling 2](#inkling-2)) where Qwen4 takes its MTP GGUF. `METALMOE_EXPERT_CACHE_GB`
+- Speculative decoding takes the DSpark drafter (`mtp.safetensors`, see [Inkling 2](#inkling-2)) where Qwen4 takes its
+  MTP GGUF, and `-v` its own encoder (`mmproj-Inkling-2-Mini-BF16.gguf`), which runs on the GPU. `METALMOE_EXPERT_CACHE_GB`
   does not apply: the 16.6 GB file is mapped whole, so keep other models' servers stopped on a 36 GB machine.
 - Memory: the K/V cache is int8 (a half scale per 32 values), about 17 KB per position on the 8 full-attention layer
   visits (2.3 GB at 131072), plus 0.13 GB of sliding-window rings. A checkpoint is about 0.09 GB, a stashed system
@@ -244,13 +248,13 @@ metalmoe_agent -c                             # continue the last session here; 
   `run_in_background` with BashOutput and KillShell), Glob and Grep (ripgrep), WebFetch (the page as text, then a
   short question to the model), the server's web search, TodoWrite, Task (subagents, `general-purpose` or
   custom), AskUserQuestion, ExitPlanMode, and MCP tools.
-- **Pictures** (qwen, with its `mmproj` file in `models/`): Read shows an image file to the model (PNG, JPEG, GIF, WebP,
-  HEIC, whatever ImageIO decodes; the first frame of an animation), as WebFetch does with an image's URL and MCP tools
-  with the images they return. In a prompt, also after `/loop` or a custom command, `@picture.png` attaches it, and so
-  does a picture dropped on the terminal, which writes its absolute path (names with blanks escaped or quoted). A
-  picture named by the user can be anywhere, e.g. a screenshot on the desktop; the model's own Read stays inside the
-  working directory. Sessions keep the pictures, so a resumed one still sees them. With another model, or without the
-  file, Read and the prompt say that the model cannot see it; with `--url` it is the server that needs `-v`.
+- **Pictures** (every model, with its `mmproj` file in `models/`): Read shows an image file to the model (PNG, JPEG,
+  GIF, WebP, HEIC, whatever ImageIO decodes; the first frame of an animation), as WebFetch does with an image's URL and
+  MCP tools with the images they return. In a prompt, also after `/loop` or a custom command, `@picture.png` attaches
+  it, and so does a picture dropped on the terminal, which writes its absolute path (names with blanks escaped or
+  quoted). A picture named by the user can be anywhere, e.g. a screenshot on the desktop; the model's own Read stays
+  inside the working directory. Sessions keep the pictures, so a resumed one still sees them. Without the encoder's
+  file, Read and the prompt say that the model cannot see the picture; with `--url` it is the server that needs `-v`.
 - **Autonomous**: tool calls run without asking (mode bypassPermissions, "auto"); `permissions.deny` rules stop them,
   e.g. `"deny": ["Bash(npm publish:*)", "WebFetch"]`. Shift+Tab cycles auto, plan (read-only until the plan is
   approved), ask before each change, accept edits; `defaultMode` in the settings changes the start. Rules:
@@ -320,7 +324,8 @@ flowchart LR
 | [src/metal_setup.m](src/metal_setup.m) | compiles the kernels at runtime, wraps weights, allocates scratch and state |
 | [src/metalmoe_metal.m](src/metalmoe_metal.m) | encodes a block of tokens as one command buffer; prefill, decode, MTP, speculative step |
 | [include/gpu_params.h](include/gpu_params.h) | parameter structs shared by host and kernels; route hash and Gumbel noise, same on both |
-| [src/vision.c](src/vision.c) | image encoder (mmproj GGUF): decode, bicubic resize as mtmd (Pillow fixed point), ViT and merger on the CPU with Accelerate |
+| [src/vision.c](src/vision.c) | pictures: decode, bicubic and Lanczos resize as Pillow; Qwen4's image encoder (mmproj GGUF), ViT and merger on the CPU with Accelerate |
+| [src/vit.m](src/vit.m), [src/kernels/vit.metal](src/kernels/vit.metal) | the image encoder of Mistral 5, Inkling 2 and Muse Glimmer on the GPU, and the queue of image rows their engines take |
 | [src/expert_cache.m](src/expert_cache.m) | optional expert cache: slot pool, per-layer handshake, loader thread, shadow experts |
 | [tools/gguf_dump.c](tools/gguf_dump.c) | prints a GGUF's keys and tensors |
 | [tools/expert_stats.c](tools/expert_stats.c) | expert usage over a text: concentration per layer, resident expert bytes |
@@ -329,6 +334,7 @@ flowchart LR
 | [src/ink2_dspark.c](src/ink2_dspark.c), [src/kernels/dspark.metal](src/kernels/dspark.metal) | Inkling 2 DSpark drafter: safetensors loading, CPU reference, `ink2_spec_next`; its kernels (context from the taps, block attention, Markov head) |
 | [src/glimmer.m](src/glimmer.m) | Muse Glimmer: loading, Metal blocks (shared matmul and attention kernels), K/V snapshots |
 | [src/mistral5.m](src/mistral5.m), [src/kernels/mistral5.metal](src/kernels/mistral5.metal) | Mistral 5: loading, Metal blocks, speculative step with the MTP head, snapshots; kernels (residual streams, Gated DeltaProduct, attention indexer, router) |
+| [include/metal_pass.h](include/metal_pass.h) | helpers to encode a pass (bindings, barriers, shared matmuls), for `mistral5.m` and `vit.m` |
 | [tools/ppl.c](tools/ppl.c) | perplexity of a text (prefill, then teacher-forced decode), speeds, expert cache counters |
 | [tools/metalmoe_server.c](tools/metalmoe_server.c) | Anthropic Messages API for Claude Code: chat template, tool calls, SSE, prompt cache |
 | [tools/agent/](tools/agent/) | metalmoe_agent: terminal UI, agent loop, tools, permissions, hooks, MCP, sessions |
@@ -531,13 +537,14 @@ Second model: [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingm
 (GGUF architecture `inkling2_loop`, 128 experts, 8 used), API in [include/inkling2.h](include/inkling2.h): the
 loader, the GPT-4o pre-tokenizer (`tokenizer.ggml.pre` `inkling2`, whole pre-tokens first), NVFP4 weights (the
 experts, with a scale per expert), the CPU reference forward, the Metal path, speculative decoding with the DSpark
-drafter, and the server. Not supported: images.
+drafter, images, and the server.
 
-The server picks the model by the GGUF's architecture; the same options apply, without `-v`; the second file is the
-DSpark drafter (optional):
+The server picks the model by the GGUF's architecture; the same options apply; the second file is the DSpark drafter
+and `-v` the image encoder (both optional):
 
 ```sh
-./build/metalmoe_server models/Inkling-2-Mini-UD-Q4_K_M.gguf models/Inkling-2-Mini-mtp.safetensors -c 65536 -s snapshots
+./build/metalmoe_server models/Inkling-2-Mini-UD-Q4_K_M.gguf models/Inkling-2-Mini-mtp.safetensors \
+    -v models/mmproj-Inkling-2-Mini-BF16.gguf -c 65536 -s snapshots
 ```
 
 It renders Inkling's own template (tool specs as sorted compact JSON, one `<|message_ROLE|>…<|end_message|>` per
@@ -571,6 +578,27 @@ likely cause). Speed (M5 Max, `ink2_gpu_test bench`): prefill 1200
 tok/s at 2048 tokens, decode 21 ms per token (48 layer visits); at 32768 tokens (`INK2_BENCH_N=32768`) prefill 920
 tok/s, decode 25 ms per token (decode attention split over the keys, one load per key for the 3 heads of a KV head). In the server: tool calls and the prompt cache work
 with Claude Code's request format (a reply re-rendered as the next prompt hits the cache to its last token).
+
+### Images
+
+```sh
+curl -L -o models/mmproj-Inkling-2-Mini-BF16.gguf \
+  https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/mmproj-BF16.gguf   # 0.6 GB
+```
+
+`tools/cc.sh inkling` and `metalmoe_agent -m inkling` load the encoder when they find this file. A picture is taken at its own
+size, as cells of 40 x 40 pixels, one token each, the last column and row padded. Above 2048 cells (3.3 megapixels) it is
+scaled down; `METALMOE_IMG_MAX_TOKENS` moves that limit. The encoder is a ViT of 23 blocks that runs on the GPU
+([src/vit.m](src/vit.m)): 0.1-0.3 s for 400 cells, 1.1-1.7 s for 2000.
+
+The limit was chosen by asking for 12 rows out of the 236 on a full MacBook screen (3456 x 2234, 13 pt text) and 12 out of
+the 365 on a 4K one (20-pixel text). At 1024 cells the model copies 0 and 5 of them right, at 2048 12 and 11, at 4096 12 and
+11 again, with 6-10 s of encoder per picture.
+
+Against llama.cpp's mtmd on the same pixels (`vit_test`) the embeddings have a mean correlation per cell of 0.99997 or
+better (worst cell 0.9991). After a prompt with a picture the top token is the same and the logits correlate at 0.990; with
+mtmd's embeddings in place of ours they reach 0.998, so most of that distance is the model's own sensitivity to small
+differences.
 
 ### DSpark speculative decoding
 
@@ -626,7 +654,29 @@ tools/cc.sh glimmer     # expects models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf
 ```
 
 Memory: 15.7 GB of weights and 52 KB of K/V per position (7 GB at 131072). A prompt-cache snapshot keeps only the
-last 2048 rows of the sliding-window layers. No drafter model, no images, no ablation edit, one worker.
+last 2048 rows of the sliding-window layers. No drafter model, no ablation edit, one worker.
+
+**Images.** They need the encoder's file, which `tools/cc.sh glimmer` and the agent load when they find it:
+
+```sh
+curl -L -o models/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf \
+  https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/resolve/main/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf   # 2.1 GB
+```
+
+A picture is stretched to a grid of cells of 28 x 28 pixels, one token each, 2048 at most here (1.6 megapixels). The
+encoder, a ViT of 50 blocks, runs on the GPU ([src/vit.m](src/vit.m)): 0.8 s for 800 cells, 2.3-4.5 s for 2000. The model
+accepts up to 4096 cells, with `METALMOE_IMG_MAX_TOKENS=4096`: it then reads small text better, but a full screen takes
+20-33 s before the first word instead of about 10. Rows copied right, of 12 asked, from three screens full of text:
+
+| cells at most | 3456 x 2234, 13 pt | 3840 x 2160, 20-pixel text | 1179 x 2556 (a phone) |
+|---|---|---|---|
+| 1024 | 7 | 2 | 12 |
+| 2048 | 11 | 7 | 12 |
+| 4096 | 12 | 12 | 12 |
+
+Against llama.cpp's mtmd on the same pixels the embeddings have a mean correlation per cell of 0.997 to 1.0000. A few
+cells of small norm differ more, as they do between llama.cpp's own CPU and Metal encoders. After a prompt with a picture
+the top token is the same and the logits correlate at 0.9993.
 
 Speed on the M5 Max, runs alternated with `llama-bench` while other apps also used the GPU (`glim_logits_test model bench`):
 
@@ -653,11 +703,12 @@ only) is larger than the machine's memory: its 14336 experts (47.9 GB) stay in t
 [expert cache](#expert-cache). The server, `metalmoe_agent -m mistral` and `tools/cc.sh mistral` run it.
 
 ```sh
-# the model; optional: the MTP head for speculative decoding (3.5 GB)
-for f in NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf; do
+# the model; optional: the MTP head for speculative decoding (3.5 GB), the image encoder (1.8 GB)
+for f in NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+         mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf; do
   curl -L -o models/$f https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF/resolve/main/$f
 done
-tools/cc.sh mistral   # uses the head if it finds it; by hand: metalmoe_server model.gguf mtp.gguf
+tools/cc.sh mistral   # uses the ones it finds; by hand: metalmoe_server model.gguf mtp.gguf -v mmproj.gguf
 ```
 
 What differs from the other models ([src/mistral5.m](src/mistral5.m)): three residual streams, which every block reads,
@@ -714,9 +765,19 @@ memory). So a draft is verified only when the head gives it 70% or more, and whe
 follow. Against plain decoding, runs alternated: editing code 1.18 times as fast, new code 1.06, a code review 1.03,
 Italian prose 1.00.
 
-Not done: images, the ablation edit, more than one worker, n-gram drafts. Mistral 5 Flash (422B-A24B, 233 GB in three
-files) uses the same code: its split files, shapes and kernels are checked on a small random model against llama.cpp,
-its MTP step against plain decoding; its real weights never ran.
+**Images.** With the encoder's file (`-v`) the server takes `image` blocks with a base64 source, in user messages and
+tool results; the [terminal agent](#terminal-agent) loads the file by itself. A picture is a grid of cells of 28 x 28
+pixels, one `[IMG]` token each and `[IMG_BREAK]` between rows, its longest side scaled down to 1540 pixels at most (3025
+cells). The encoder (a ViT of 30 blocks, [src/vit.m](src/vit.m)) runs on the GPU. It wires its weights one layer at a
+time and keeps nothing after an image, so the memory stays with the experts: 805 cells take 0.8 s, 1925 cells 4.1 s,
+3025 cells 6 s, up to twice that while another app uses the GPU. Against llama.cpp's mtmd on the same pixels the
+embeddings have a mean correlation per cell of 0.9986 to 1.0000. A few cells of small norm differ (21 of 1925 below
+0.99), and they differ more between llama.cpp's own Metal and CPU encoders. After a prompt with a picture the logits
+match at 0.9993, with the same top token.
+
+Not done: the ablation edit, more than one worker, n-gram drafts. Mistral 5 Flash (422B-A24B, 233 GB in three files)
+uses the same code: its split files, shapes and kernels are checked on a small random model against llama.cpp, its MTP
+step against plain decoding; its real weights never ran.
 
 ## Speculative decoding with MTP
 
@@ -790,7 +851,7 @@ Most tests take the first model shard; the ones marked llama.cpp need it install
 | `gguf_test` | GGUF parser on a synthetic file: truncations and corruptions are rejected, no model |
 | `sample_test` | `metalmoe_sample`: frequencies follow softmax(logits / t) (chi-square), determinism, min-p, top-k and top-p cuts, no model |
 | `snap_test model [mtp]` | snapshot restore without and with K/V rows and through a file: bit-identical logits; a truncated file is refused |
-| `metalmoe_server --selftest` | chat template rendering vs Jinja, tool-call, thinking and stop-sequence stream parsing, domain filter, no model |
+| `metalmoe_server --selftest` | chat template rendering vs Jinja, images in the prompt, tool-call, thinking and stop-sequence stream parsing, domain filter, no model |
 | `metalmoe_agent --selftest` | SSE parsing, permission rules, file tools, Bash directory, Glob, Grep, pictures (Read, attached to a prompt, from an MCP server), a blocking hook, no server |
 | `gpu_bench model [n]` | decode speed and GPU time per token |
 | `split_bench model file` | decode attention split-K settings at long context |
@@ -799,6 +860,7 @@ Most tests take the first model shard; the ones marked llama.cpp need it install
 | `ink2_gpu_test model [n]` | Inkling 2: Metal vs CPU path, prompt block then n decode steps; `bench`: GPU only, 2048-token prefill and 64 decode steps; `attn`: one 3001-token prefill vs 3000 + a decode step (prefill and decode attention kernels, rel err under 1e-3); `snap`: snapshot restores (after the SWA ring wrapped, after another sequence, through a file) give bit-identical logits |
 | `glim_logits_test model [prompt]` | Muse Glimmer: tokens vs `llama_tokenize`, Metal logits vs llama.cpp on a prompt longer than the sliding window (one block call, then 8 decode steps), and a snapshot restore gives bit-identical logits; `GLIM_CHUNK=k`: in calls of k tokens; `bench`: ours alone, `GLIM_BENCH_N` (2048) tokens then 32 decode steps; `spec`: greedy n-gram drafts vs plain decoding, same tokens and speed (llama.cpp) |
 | `mi5_logits_test model [prompt]` | Mistral 5: tokens vs `llama_tokenize`, Metal logits vs llama.cpp (one block call, then 8 decode steps), and a snapshot restore gives bit-identical logits. `MI5_REF=file` keeps llama.cpp's logits for the next run, `MI5_CHUNK=k`: in calls of k tokens, `MI5_LINES=n`: prompt length; `MI5_MTP=file`: with this MTP head, also speculative vs plain decoding (the same tokens at temperatures 0, 1 and 30); `bench`: ours alone. Needs a llama.cpp that knows `nemochonk` (see Mistral 5). [tests/gen_mi5_tiny.py](tests/gen_mi5_tiny.py) writes small random models with the shapes of Nano and Flash, and MTP heads for them; compare those with `MI5_REF_GPU=1` |
+| `vit_test model mmproj image...` | Mistral 5, Inkling 2, Muse Glimmer: each image's size and embeddings vs mtmd on the same pixels, then the logits after a prompt with the first one, evaluated whole and in two parts cut inside the image; `EMBD=1`: the embeddings only (llama.cpp, one that knows the model and its projector) |
 | `ink2_dspark_test model mtp [gpu] [n] [prompt]` | Inkling 2 DSpark drafter: CPU, drafts against greedy decoding (accepted per depth); `gpu`: speculative vs plain decoding, the same tokens, tokens per step, speed |
 | `logits_test model [prompt]` | CPU path vs llama.cpp per position; `METALMOE_GPU=1`: Metal path (llama.cpp) |
 | `ref_prefill_test model file` | blocked prefill vs llama.cpp batched, last-token logits (llama.cpp) |
@@ -815,9 +877,9 @@ Environment variables:
 | `INK2_GPU=1` | `ink2_logits_test` checks the Inkling Metal path; `INK2_CHUNK=k`: in calls of k tokens, compared after each |
 | `INK2_BENCH_N=n` | `ink2_gpu_test bench` prefills n tokens (2048) before its 64 decode steps |
 | `INK2_DRAFT=n` | DSpark drafts per speculative step (1-7, default 3) |
-| `REF_CPU=1` | `logits_test` runs llama.cpp on the CPU; `vision_test` its image encoder (bf16 activations there: further from ours than its Metal one) |
+| `REF_CPU=1` | `logits_test` runs llama.cpp on the CPU; `vision_test` and `vit_test` its image encoder (rounded activations there: further from ours than its Metal one) |
 | `REF_EMB=1` | `vision_test` feeds llama.cpp's image rows to our language model, to separate the encoder from the M-RoPE path |
-| `METALMOE_IMG_MAX_TOKENS=n` | cells per image at most (1024; llama.cpp allows 4096, but the CPU encoder's attention grows as the square) |
+| `METALMOE_IMG_MAX_TOKENS=n` | cells per image at most. Qwen4: 1024 (llama.cpp allows 4096, but the CPU encoder's attention grows as the square). Inkling 2 and Muse Glimmer: 2048 (Glimmer was trained up to 4096). Mistral 5: fixed by its picture size |
 | `SPEC_DIFF=1` | `spec_test` prints the per-row logit difference between verify rows and plain decode |
 | `SPEC_TEMP=t` | `spec_test` samples at temperature t (seed 1, min-p 0.05) on both paths; `SPEC_TOPK` (20) and `SPEC_TOPP` (0.95) set top-k and top-p |
 | `METALMOE_EXPERT_CACHE_GB=n` | keep the routed experts in an n GB cache instead of wiring all 18.1 GB (see Expert cache); `auto`: sized at load to the memory left (GPU working set and reclaimable pages, less 6 GB); needs gate, up and down of the same size (not Q5_K_M's q6_K down). Mistral 5 always uses the cache, `auto` when not set |

@@ -17,7 +17,7 @@ static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
 static int gpu_main(const char *model, const char *mtp, int n_gen, const char *prompt) {
     int32_t toks[4096], ref[4096], got[4096 + 8];
     ink2 *m = ink2_load(model, 4096);
-    if (!m || ink2_gpu_init(m)) return 1;
+    if (!m || ink2_gpu_init(m, NULL)) return 1;
     ink2_dspark *d = ink2_dspark_load(m, mtp);
     int n = tok_encode(ink2_tok(m), prompt, strlen(prompt), toks, 2048, 1), V = ink2_n_vocab(m);
     if (!d || n <= 0 || n + n_gen + 8 > 4096) return 1;

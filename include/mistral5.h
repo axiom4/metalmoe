@@ -5,14 +5,16 @@
 // (src/models/nemochonk.cpp, tests/mi5_logits_test.c).
 #pragma once
 #include "tokenizer.h"
+#include "vit.h"
 #include <stdint.h>
 #include <stdio.h>
 
 typedef struct mi5 mi5;
 
 int mi5_is_model(const char *path);            // the GGUF's architecture is nemochonk
-// weights mapped, Metal ready; NULL on error. mtp: the GGUF of the MTP head, for mi5_spec_next, or NULL
-mi5 *mi5_load(const char *path, const char *mtp, int n_ctx);
+// weights mapped, Metal ready; NULL on error. mtp: the GGUF of the MTP head, for mi5_spec_next, or NULL; mmproj: that of the
+// image encoder, or NULL
+mi5 *mi5_load(const char *path, const char *mtp, const char *mmproj, int n_ctx);
 void mi5_reset(mi5 *m);                        // back to an empty context
 const tokenizer *mi5_tok(const mi5 *m);
 int mi5_n_vocab(const mi5 *m);
@@ -24,6 +26,8 @@ float *mi5_eval_gpu(mi5 *m, const int32_t *tok, int n);
 // error: the samples metalmoe_sample gives with the same settings, up to rounding in near ties.
 #define MI5_SPEC_MAX 4
 int mi5_spec_next(mi5 *m, int32_t tok, float temp, float min_p, int top_k, float top_p, uint64_t seed, int32_t *out);
+// The image encoder, NULL without one. A picture is ny rows of nx [IMG] tokens, [IMG_BREAK] between rows, [IMG_END] after the last.
+vit *mi5_vit(const mi5 *m);
 void mi5_prof_dump(void);                      // METALMOE_PROF=1: GPU time per stage since the last dump
 void mi5_cache_stats(const mi5 *m, uint64_t *hits, uint64_t *loads, int *slots);   // expert picks, those read from the file
 

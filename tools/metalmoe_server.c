@@ -11,9 +11,9 @@
 // differently, or a history changed after them. The last NSTASH long prefixes are kept with their K/V rows:
 // conversations left for another one (Claude Code's short side requests do not cost the main one its prefill) and
 // the system prompt with the tools, also on disk with -s (a new session, even after a restart, starts after it).
-// The model is Qwen4 (metalmoe), Muse Glimmer, Mistral 5 or Inkling 2 (inkling2_loop), told apart by the GGUF's architecture; Inkling has its
-// own template (render_ink) and output format (advance_ink), no images, and for speculative decoding its DSpark
-// drafter (Inkling-2-Mini's mtp.safetensors) in place of the MTP GGUF.
+// The model is Qwen4 (metalmoe), Muse Glimmer, Mistral 5 or Inkling 2 (inkling2_loop), told apart by the GGUF's
+// architecture; each has its own template and output format. For speculative decoding Inkling takes its DSpark drafter
+// (Inkling-2-Mini's mtp.safetensors) in place of the MTP GGUF; Glimmer takes no file (n-gram drafts).
 #include "metalmoe.h"
 #include "inkling2.h"
 #include "ink2_dspark.h"
@@ -49,9 +49,9 @@ enum { NSTASH = 3, STASH_MIN = 4096, PREFILL_CHUNK = 8192, NCK = 6, CK_GAP = 204
 // Template text is tokenized with control tokens recognized, message data without (a file that contains <|im_end|>
 // stays text). r.text keeps the whole prompt as text (the self-test compares it with the Jinja rendering).
 // sys_end: tokens before the messages; bnd[nb]: token counts at the end of each message
-// im[nim]: the images (-v), their pixels and the token where their image_pad cells start. Those cells hold keys < 0
-// instead of the image_pad id, one per cell and image content, so that the prompt cache tells images apart; eng_tokens
-// gives the engine's ids.
+// im[nim]: the images (-v), their pixels and the token where their cells start. The cells hold keys < 0 instead of the
+// image_pad id ([IMG] for Mistral 5), one per cell and image content, so that the prompt cache tells images apart;
+// eng_tokens gives the engine's ids.
 typedef struct { uint8_t *rgb; int w, h, nx, ny, at; } rimg;
 typedef struct { const tokenizer *t; sb text, pend; int special; int32_t *tok; int n, cap, sys_end, *bnd, nb; rimg *im; int nim; } rnd;
 
@@ -118,7 +118,8 @@ static void user_turn(rnd *r, sb *u, int *open) {
 
 // ---------- images (-v mmproj) ----------
 static const char *g_mmproj;   // set: image blocks go to the model (the front process only sizes them)
-static vision *g_vis;
+static vision *g_vis;          // Qwen4's encoder
+static vit *g_vit;             // that of the others, part of their engine
 static uint64_t fnv(const void *p, size_t n);
 static uint8_t *b64(const char *s, size_t n, size_t *out) {
     uint8_t *o = malloc(n / 4 * 3 + 3);
@@ -133,34 +134,53 @@ static uint8_t *b64(const char *s, size_t n, size_t *out) {
     *out = k;
     return o;
 }
-// An image block with a base64 source, as <|vision_start|>, one keyed cell per token of its grid, <|vision_end|>.
-// 0 if it is not one (or cannot be decoded): the caller names it in the text.
-static int image_tokens(rnd *r, const jv *blk) {
+static int g_ink;    // the model is Inkling 2
+static int g_glim;   // the model is Muse Glimmer
+static int g_mi5;    // the model is Mistral 5
+static const jv *b64_image(const jv *blk) {   // the data of an image block with a base64 source, else NULL
     const jv *src = jget(blk, "source"), *data = jget(src, "data");
-    const char *ty = jgets(src, "type");
-    if (!g_mmproj || !ty || strcmp(ty, "base64") || !data || data->t != J_STR) return 0;
+    const char *ty = jgets(blk, "type"), *st = jgets(src, "type");
+    return g_mmproj && ty && !strcmp(ty, "image") && st && !strcmp(st, "base64") && data && data->t == J_STR ? data : NULL;
+}
+// How the model's prompts hold a picture: what opens it, its cells, what is between two rows of them, what closes it
+typedef struct { const char *open, *cell, *row, *close; } marks;
+static marks image_marks(void) {
+    return g_mi5 ? (marks){ "", "[IMG]", "[IMG_BREAK]", "[IMG_END]" } : g_ink ? (marks){ "<|content_image|>", "<|unused_200054|>", NULL, "" } :
+           g_glim ? (marks){ "<|image_start|>", "<|patch|>", NULL, "<|image_end|>" } : (marks){ "<|vision_start|>", "<|image_pad|>", NULL, "<|vision_end|>" };
+}
+// Such a block between its marks, one keyed cell per token of its grid. 0 if it is not one (or cannot be decoded): the caller
+// names it in the text.
+static int image_tokens(rnd *r, const jv *blk) {
+    const jv *data = b64_image(blk);
+    const marks mk = image_marks();
+    if (!data) return 0;
+    if (!r->t) { ctl(r, mk.open); ctl(r, mk.cell); ctl(r, mk.close); return 1; }   // the self-tests of the templates: one cell
     size_t len; int w, h, rw, rh;
     uint8_t *bytes = b64(data->s, data->len, &len), *rgb = bytes ? vision_decode(bytes, len, &w, &h) : NULL;
     free(bytes);
     if (!rgb) return 0;
     vision_size(w, h, &rw, &rh);
     rimg im = { rgb, w, h, rw / 32, rh / 32, 0 };
+    if (g_mi5 || g_ink || g_glim) vit_size(g_mi5 ? VIT_MISTRAL5 : g_ink ? VIT_INKLING2 : VIT_GLIMMER, w, h, &im.nx, &im.ny);
     uint64_t key = fnv(data->s, data->len);
-    ctl(r, "<|vision_start|>");
+    ctl(r, mk.open);
     flush(r);
-    sb_puts(&r->text, "<|image_pad|>");
-    int n = im.nx * im.ny;
-    if (r->n + n + 1 > r->cap) { r->cap = 2 * (r->n + n + 1); if (!(r->tok = realloc(r->tok, r->cap * sizeof *r->tok))) abort(); }
+    sb_puts(&r->text, mk.cell);
+    int n = im.nx * im.ny, need = r->n + n + im.ny + 1;
+    if (need > r->cap) { r->cap = 2 * need; if (!(r->tok = realloc(r->tok, r->cap * sizeof *r->tok))) abort(); }
     im.at = r->n;
-    for (int i = 0; i < n; i++) r->tok[r->n++] = -1 - (int32_t)((key + (uint64_t)i * 0x9E3779B97F4A7C15ULL) >> 34);
-    ctl(r, "<|vision_end|>");
+    for (int i = 0; i < n; i++) {
+        r->tok[r->n++] = -1 - (int32_t)((key + (uint64_t)i * 0x9E3779B97F4A7C15ULL) >> 34);
+        if (mk.row && (i + 1) % im.nx == 0 && i + 1 < n) r->tok[r->n++] = tok_find(r->t, mk.row);
+    }
+    ctl(r, mk.close);
     if (!(r->im = realloc(r->im, (r->nim + 1) * sizeof *r->im))) abort();
     r->im[r->nim++] = im;
     return 1;
 }
-// the engine's tokens: keyed image cells -> <|image_pad|>
+// the engine's tokens: keyed image cells -> the token of a cell
 static int32_t *eng_tokens(const rnd *r) {
-    int32_t *e = malloc((r->n + 1) * sizeof *e), pad = tok_find(r->t, "<|image_pad|>");
+    int32_t *e = malloc((r->n + 1) * sizeof *e), pad = tok_find(r->t, image_marks().cell);
     if (!e) abort();
     for (int i = 0; i < r->n; i++) e[i] = r->tok[i] < 0 ? pad : r->tok[i];
     return e;
@@ -194,9 +214,6 @@ static const jv *web_tool(const jv *tools) {
     return NULL;
 }
 
-static int g_ink;    // the model is Inkling 2
-static int g_glim;   // the model is Muse Glimmer
-static int g_mi5;    // the model is Mistral 5
 static void render_ink(rnd *r, const jv *req, const char *effort);
 static void render_glim(rnd *r, const jv *req, const char *effort);
 static void render_mi5(rnd *r, const jv *req, const char *effort);
@@ -322,15 +339,19 @@ static const char *ink_tool_name(const jv *msgs, int upto, const char *id) {
     }
     return NULL;
 }
-// content parts of role: a string is one part, blocks one each (text; media the model cannot see named)
+// content parts of role: a string is one part, blocks one each (text, images; media the model cannot see named)
 static void ink_parts(rnd *r, const char *role, const char *name, const jv *c) {
     if (c && c->t == J_STR) { ink_part(r, role, name, "<|content_text|>", c->s, c->len); return; }
     for (int i = 0; c && c->t == J_ARR && i < c->n; i++) {
         const char *ty = jgets(&c->a[i], "type"), *s = NULL;
         if (!ty) continue;
         if (!strcmp(ty, "text")) s = jgets(&c->a[i], "text");
-        else if (!strcmp(ty, "image")) s = "[image omitted]";
-        else if (!strcmp(ty, "document")) s = "[document omitted]";
+        else if (!strcmp(ty, "image")) {
+            ctl(r, role);
+            if (name) dat(r, name, strlen(name));
+            if (!image_tokens(r, &c->a[i])) ctl(r, "<|content_text|>"), dat(r, "[image omitted]", 15);
+            ctl(r, "<|end_message|>");
+        } else if (!strcmp(ty, "document")) s = "[document omitted]";
         if (s) ink_part(r, role, name, "<|content_text|>", s, strlen(s));
     }
 }
@@ -438,7 +459,7 @@ static void glim_msg(rnd *r, const char *head, const char *s, size_t n, const ch
     ctl(r, "<|start|>"); dat(r, head, strlen(head)); ctl(r, "<|message|>"); dat(r, e.p ? e.p : "", e.n); ctl(r, end);
     free(e.p);
 }
-// content as one text: text blocks joined, media named (no image encoder)
+// content as one text: text blocks joined, media named
 static void glim_text(const jv *c, sb *o) {
     if (c && c->t == J_STR) { sb_put(o, c->s, c->len); return; }
     for (int i = 0; c && c->t == J_ARR && i < c->n; i++) {
@@ -449,6 +470,25 @@ static void glim_text(const jv *c, sb *o) {
         else if (!strcmp(ty, "document")) s = "[document omitted]";
         if (s) sb_puts(o, s);
     }
+}
+// a user message's content but for its tool results, or a tool result's: the text escaped, images in place
+static void glim_content(rnd *r, const jv *c) {
+    int whole = c && c->t == J_STR;
+    for (int b = 0; c && b < (whole ? 1 : c->t == J_ARR ? c->n : 0); b++) {
+        const char *ty = whole ? "text" : jgets(&c->a[b], "type");
+        if (!ty || !strcmp(ty, "tool_result") || (!whole && image_tokens(r, &c->a[b]))) continue;
+        jv one = { .t = J_ARR, .n = 1, .a = whole ? NULL : &c->a[b] };
+        sb s = {0}, e = {0};
+        glim_text(whole ? c : &one, &s); glim_esc(&e, s.p ? s.p : "", s.n); dat(r, e.p ? e.p : "", e.n);
+        free(s.p); free(e.p);
+    }
+}
+static int has_block(const jv *c, const char *type) {   // the content has a block of the type, or, NULL, one that is no tool result
+    for (int b = 0; c && c->t == J_ARR && b < c->n; b++) {
+        const char *ty = jgets(&c->a[b], "type"), *x = jgets(&c->a[b], "text");
+        if (ty && (type ? !strcmp(ty, type) : strcmp(ty, "tool_result") && (strcmp(ty, "text") || (x && *x)))) return 1;
+    }
+    return !type && c && c->t == J_STR && c->len;
 }
 static void glim_attr(sb *o, const char *s) {   // esc_attr
     for (; *s; s++)
@@ -523,25 +563,19 @@ static void render_glim(rnd *r, const jv *req, const char *effort) {
             if (u.n) glim_msg(r, "system", u.p, u.n, "<|eot|>");
             free(u.p);
         } else if (!strcmp(role, "user")) {   // tool_result blocks become tool messages, the rest one user message
-            sb u = {0};
             for (int b = 0; c && c->t == J_ARR && b < c->n; b++) {
                 const char *ty = jgets(&c->a[b], "type");
-                if (!ty || strcmp(ty, "tool_result")) { jv one = { .t = J_ARR, .n = 1, .a = &c->a[b] }; glim_text(&one, &u); continue; }
+                if (!ty || strcmp(ty, "tool_result")) continue;
                 const char *name = ink_tool_name(msgs, i, jgets(&c->a[b], "tool_use_id"));
-                sb h = {0}, body = {0}, e = {0};
+                sb h = {0}, t = {0};
                 sb_puts(&h, "tool "); sb_puts(&h, name ? name : "tool");
-                glim_text(jget(&c->a[b], "content"), &body);
-                glim_esc(&e, body.p ? body.p : "", body.n);
-                ctl(r, "<|start|>"); dat(r, h.p, h.n); ctl(r, "<|message|>");
-                sb t = {0}; sb_puts(&t, "<tool_output name=\""); glim_attr(&t, name ? name : "tool"); sb_puts(&t, "\">\n");
-                if (e.n) sb_put(&t, e.p, e.n);
-                sb_puts(&t, "\n</tool_output>");
-                dat(r, t.p, t.n); ctl(r, "<|eot|>");
-                free(h.p); free(body.p); free(e.p); free(t.p);
+                sb_puts(&t, "<tool_output name=\""); glim_attr(&t, name ? name : "tool"); sb_puts(&t, "\">\n");
+                ctl(r, "<|start|>"); dat(r, h.p, h.n); ctl(r, "<|message|>"); dat(r, t.p, t.n);
+                glim_content(r, jget(&c->a[b], "content"));
+                dat(r, "\n</tool_output>", 15); ctl(r, "<|eot|>");
+                free(h.p); free(t.p);
             }
-            if (c && c->t == J_STR) glim_text(c, &u);
-            if (u.n) glim_msg(r, "user", u.p, u.n, "<|eot|>");
-            free(u.p);
+            if (has_block(c, NULL)) { ctl(r, "<|start|>"); dat(r, "user", 4); ctl(r, "<|message|>"); glim_content(r, c); ctl(r, "<|eot|>"); }
         } else if (!strcmp(role, "assistant")) {
             // the turn ends with <|eot|> unless the next message is the assistant's too
             const char *next = i + 1 < msgs->n ? jgets(&msgs->a[i + 1], "role") : NULL, *end = next && !strcmp(next, "assistant") ? "<|eom|>" : "<|eot|>";
@@ -591,25 +625,34 @@ static void mi5_close(rnd *r, int *turn, int next) {
     *turn = next;
 }
 static void mi5_result(rnd *r, const char *s, size_t n) { ctl(r, "[TOOL_RESULTS]"); dat(r, s, n); ctl(r, "[/TOOL_RESULTS]"); }
-// a user turn's or a tool result's content, but for its tool_result blocks: text joined, a blank line before it if the turn has
-// some already (*text)
-static void mi5_content(rnd *r, const jv *c, int *text) {
+// a user turn's or a tool result's content, but for its tool_result blocks and the image front, written already: text joined, a blank
+// line before it if the turn has some already (*text) and no image since, images in place
+static void mi5_content(rnd *r, const jv *c, const jv *front, int *text) {
     int sep = *text, whole = c && c->t == J_STR;
     for (int b = 0; c && b < (whole ? 1 : c->t == J_ARR ? c->n : 0); b++) {
         const char *ty = whole ? "text" : jgets(&c->a[b], "type");
-        if (!ty || !strcmp(ty, "tool_result")) continue;
+        if (!ty || !strcmp(ty, "tool_result") || (front && &c->a[b] == front)) continue;
+        if (!whole && image_tokens(r, &c->a[b])) { sep = *text = 0; continue; }
         jv one = { .t = J_ARR, .n = 1, .a = whole ? NULL : &c->a[b] };
         sb s = {0}; glim_text(whole ? c : &one, &s);
         if (s.n) { if (sep) dat(r, "\n\n", 2); dat(r, s.p, s.n); sep = 0; *text = 1; }
         free(s.p);
     }
 }
-static int has_block(const jv *c, const char *type) {   // the content has a block of the type, or, NULL, one that is no tool result
-    for (int b = 0; c && c->t == J_ARR && b < c->n; b++) {
-        const char *ty = jgets(&c->a[b], "type"), *x = jgets(&c->a[b], "text");
-        if (ty && (type ? !strcmp(ty, type) : strcmp(ty, "tool_result") && (strcmp(ty, "text") || (x && *x)))) return 1;
+// the image that the template moves to the front of the user turn starting with message i: its only one, last, after some text
+static const jv *mi5_front(const jv *msgs, int i) {
+    const jv *im = NULL; int n = 0, text = 0;
+    for (int j = i; j < msgs->n; j++) {
+        const jv *c = jget(&msgs->a[j], "content"); const char *role = jgets(&msgs->a[j], "role");
+        if (!role) continue;
+        if (strcmp(role, "user") || (j > i && has_block(c, "tool_result"))) break;
+        if (c && c->t == J_STR && c->len) text = 1, im = NULL;
+        for (int b = 0; c && c->t == J_ARR && b < c->n; b++) {
+            jv one = { .t = J_ARR, .n = 1, .a = &c->a[b] };
+            if (b64_image(&c->a[b])) im = &c->a[b], n++; else if (has_block(&one, NULL)) text = 1, im = NULL;
+        }
     }
-    return !type && c && c->t == J_STR && c->len;
+    return n == 1 && text ? im : NULL;
 }
 static const char *mi5_id(const jv *blk, const char *type, const char *key) {   // of a tool_use or tool_result block, else NULL
     const char *ty = jgets(blk, "type");
@@ -630,7 +673,7 @@ static void mi5_results(rnd *r, const jv *c, const jv *msgs, int a0, int a1) {
                 }
                 if (!hit) continue;
                 int text = 0;
-                ctl(r, "[TOOL_RESULTS]"); mi5_content(r, jget(&c->a[b], "content"), &text); ctl(r, "[/TOOL_RESULTS]");
+                ctl(r, "[TOOL_RESULTS]"); mi5_content(r, jget(&c->a[b], "content"), NULL, &text); ctl(r, "[/TOOL_RESULTS]");
             }
         }
     }
@@ -654,7 +697,7 @@ static int mi5_run(const jv *msgs, int i, int *end) {
     return think ? -1 : strip;
 }
 static void render_mi5(rnd *r, const jv *req, const char *effort) {
-    const jv *tools = jget(req, "tools"), *msgs = jget(req, "messages"), *sys = jget(req, "system");
+    const jv *tools = jget(req, "tools"), *msgs = jget(req, "messages"), *sys = jget(req, "system"), *front = NULL;
     sb s = {0};
     ctl(r, "<s>");
     sys_text(sys, &s);
@@ -698,8 +741,12 @@ static void render_mi5(rnd *r, const jv *req, const char *effort) {
                 free(js.p);
                 if (!i) { flush(r); r->sys_end = r->n; }
             }
-            if (turn != 1) { mi5_close(r, &turn, 1); ctl(r, "[INST]"); sep = 0; }
-            mi5_content(r, c, &sep);
+            if (turn != 1) {
+                mi5_close(r, &turn, 1); ctl(r, "[INST]");
+                sep = 0; front = mi5_front(msgs, i);
+                if (front && !image_tokens(r, front)) front = NULL;
+            }
+            mi5_content(r, c, front, &sep);
         } else if (!strcmp(role, "assistant")) {
             sb think = {0};
             s.n = 0;
@@ -1487,14 +1534,16 @@ static void messages(int fd, const jv *req) {
     int reuse = plan(r.tok, n);
     et = eng_tokens(&r);
     if (M) metalmoe_clear_images(M);   // left by a request that ended before its image cells
-    for (int i = 0; i < r.nim; i++) {   // the images not in the reused prefix, encoded in order (metalmoe_add_image binds them so)
+    vit_clear(g_vit);
+    for (int i = 0; i < r.nim; i++) {   // the images not in the reused prefix, encoded in order (the engines bind them so)
         rimg *im = &r.im[i];
-        if (im->at < reuse) continue;
-        int nx, ny;
+        int nx, ny, done = 0;   // its cells in the prefix: some, if the request that evaluated them stopped among them
+        for (int p = im->at, k = 0; k < im->nx * im->ny; p++) if (r.tok[p] < 0) k++, done += p < reuse;
+        if (done == im->nx * im->ny || (M && done)) continue;   // metalmoe keeps the image of the cells it has
         double ti = now();
-        float *e = g_vis ? vision_encode(g_vis, im->rgb, im->w, im->h, &nx, &ny) : NULL;
-        if (!e || nx != im->nx || ny != im->ny || metalmoe_add_image(M, e, nx, ny)) {
-            reply_error(fd, 400, "invalid_request_error", g_vis ? "cannot encode an image" : "images need the encoder (-v mmproj.gguf)");
+        float *e = g_vit ? vit_encode(g_vit, im->rgb, im->w, im->h, &nx, &ny) : g_vis ? vision_encode(g_vis, im->rgb, im->w, im->h, &nx, &ny) : NULL;
+        if (!e || nx != im->nx || ny != im->ny || (g_vit ? vit_add(g_vit, e, done, nx * ny) : metalmoe_add_image(M, e, nx, ny))) {
+            reply_error(fd, 400, "invalid_request_error", g_vis || g_vit ? "cannot encode an image" : "images need the encoder (-v mmproj.gguf)");
             goto out;
         }
         fprintf(stderr, "image %dx%d: %d tokens in %.2f s\n", im->w, im->h, nx * ny, now() - ti);
@@ -2042,25 +2091,57 @@ static int selftest(void) {
         free(og.body.p); free(og.cur.p); free(gg.all.p);
         g_glim = 0;
     }
-    {   // Mistral 5's template, checked against Jinja: the calls of a run of assistant messages at its end, their results in the
-        // order of the calls
-        static const char q[] = "{\"messages\": [{\"role\": \"user\", \"content\": \"look\"}, "
+    {   // Mistral 5's template, checked against Jinja: images in place, but a user turn's only one, at its end, goes first; the
+        // calls of a run of assistant messages at its end, their results in the order of the calls
+        #define IMG "{\"type\": \"image\", \"source\": {\"type\": \"base64\", \"data\": \"AAAA\"}}"
+        static const char q[] = "{\"messages\": [{\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"look\"}, " IMG "]}, "
             "{\"role\": \"assistant\", \"content\": [{\"type\": \"text\", \"text\": \"one\"}, {\"type\": \"tool_use\", \"id\": \"1\", \"name\": \"T\", \"input\": {\"n\": 1}}]}, "
             "{\"role\": \"assistant\", \"content\": [{\"type\": \"text\", \"text\": \"two \"}, {\"type\": \"tool_use\", \"id\": \"2\", \"name\": \"T\", \"input\": {\"n\": 2}}]}, "
-            "{\"role\": \"user\", \"content\": [{\"type\": \"tool_result\", \"tool_use_id\": \"2\", \"content\": \"a\"}, "
-            "{\"type\": \"tool_result\", \"tool_use_id\": \"1\", \"content\": \"r\"}, {\"type\": \"text\", \"text\": \"b\"}, {\"type\": \"text\", \"text\": \"c\"}]}, "
+            "{\"role\": \"user\", \"content\": [{\"type\": \"tool_result\", \"tool_use_id\": \"2\", \"content\": [{\"type\": \"text\", \"text\": \"a\"}, " IMG "]}, "
+            "{\"type\": \"tool_result\", \"tool_use_id\": \"1\", \"content\": \"r\"}, {\"type\": \"text\", \"text\": \"b\"}, " IMG ", {\"type\": \"text\", \"text\": \"c\"}]}, "
             "{\"role\": \"user\", \"content\": \"d\"}]}";
-        static const char w[] = "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]look[/INST]one\n\ntwo[TOOL_CALLS]T[ARGS]{\"n\": 1}"
-            "[TOOL_CALLS]T[ARGS]{\"n\": 2}</s>[TOOL_RESULTS]r[/TOOL_RESULTS][TOOL_RESULTS]a[/TOOL_RESULTS][INST]bc\n\nd[/INST]";
-        g_mi5 = 1;
+        #undef IMG
+        static const char w[] = "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST][IMG][IMG_END]look[/INST]one\n\ntwo[TOOL_CALLS]T[ARGS]{\"n\": 1}"
+            "[TOOL_CALLS]T[ARGS]{\"n\": 2}</s>[TOOL_RESULTS]r[/TOOL_RESULTS][TOOL_RESULTS]a[IMG][IMG_END][/TOOL_RESULTS][INST]b[IMG][IMG_END]c\n\nd[/INST]";
+        g_mi5 = 1; g_mmproj = "-";
         jv j; rnd x = { .special = -1 };
         ok = !jparse_all(q, sizeof q - 1, &j);
         if (ok) { render(&x, &j, "low"); ok = !strcmp(x.text.p, w); jfree(&j); }
-        printf("mistral template: %s\n", ok ? "ok" : "WRONG");
+        printf("mistral images: %s\n", ok ? "ok" : "WRONG");
         if (!ok) printf("  %s\n", x.text.p ? x.text.p : "(none)");
         bad |= !ok;
         rnd_free(&x);
-        g_mi5 = 0;
+        g_mi5 = 0; g_mmproj = NULL;
+    }
+    {   // images in the templates of Inkling 2 and Muse Glimmer (after its system message), as their Jinja renders them
+        #define IMG "{\"type\": \"image\", \"source\": {\"type\": \"base64\", \"data\": \"AAAA\"}}"
+        static const char q[] = "{\"messages\": [{\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"look\"}, " IMG ", {\"type\": \"text\", \"text\": \"b <|x\"}]}, "
+            "{\"role\": \"assistant\", \"content\": [{\"type\": \"tool_use\", \"id\": \"1\", \"name\": \"T\", \"input\": {\"n\": 1}}]}, "
+            "{\"role\": \"user\", \"content\": [{\"type\": \"tool_result\", \"tool_use_id\": \"1\", \"content\": [{\"type\": \"text\", \"text\": \"a\"}, " IMG ", {\"type\": \"text\", \"text\": \"z\"}]}, " IMG "]}]}";
+        #undef IMG
+        static const char *w[2] = {
+            "<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|><|message_user|><|content_text|>look<|end_message|>"
+            "<|message_user|><|content_image|><|unused_200054|><|end_message|><|message_user|><|content_text|>b <|x<|end_message|>"
+            "<|message_model|>T<|content_invoke_tool_json|>{\"name\":\"T\",\"args\":{\"n\":1}}<|end_message|><|content_model_end_sampling|>"
+            "<|message_tool|>T<|content_text|>a<|end_message|><|message_tool|>T<|content_image|><|unused_200054|><|end_message|>"
+            "<|message_tool|>T<|content_text|>z<|end_message|><|message_user|><|content_image|><|unused_200054|><|end_message|><|message_model|>",
+            "<|start|>user<|message|>look<|image_start|><|patch|><|image_end|>b < |x<|eot|><|start|>assistant to=T<|message|><atem:function_calls>\n"
+            "<atem:invoke name=\"T\">\n<atem:parameter name=\"n\">1</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>"
+            "<|start|>tool T<|message|><tool_output name=\"T\">\na<|image_start|><|patch|><|image_end|>z\n</tool_output><|eot|>"
+            "<|start|>user<|message|><|image_start|><|patch|><|image_end|><|eot|><|start|>assistant" };
+        g_mmproj = "-";
+        for (int k = 0; k < 2; k++) {
+            g_ink = !k; g_glim = k;
+            jv j; rnd x = { .special = -1 };
+            const char *got = NULL;
+            if (!jparse_all(q, sizeof q - 1, &j)) { render(&x, &j, "low"); jfree(&j); got = k ? strstr(x.text.p, "<|eot|>") : x.text.p; if (k && got) got += 7; }
+            ok = got && !strcmp(got, w[k]);
+            printf("%s images: %s\n", k ? "glimmer" : "inkling", ok ? "ok" : "WRONG");
+            if (!ok) printf("  %s\n", got ? got : "(none)");
+            bad |= !ok;
+            rnd_free(&x);
+        }
+        g_glim = 0; g_mmproj = NULL;
     }
     {   // Mistral 5's output: two calls, the second cut short is text
         g_mi5 = 1;
@@ -2170,18 +2251,18 @@ static int is_inkling(const char *path) {
 static int engine_init(const char *path, const char *mtp) {
     // the front only renders and tokenizes (count_tokens): the model is mapped, the GPU is not set up
     g_ink = is_inkling(path); g_glim = glim_is_model(path); g_mi5 = mi5_is_model(path);
-    if ((g_ink || g_glim || g_mi5) && g_mmproj) { fprintf(stderr, "%s: no image encoder (-v)\n", g_ink ? "Inkling 2" : g_glim ? "Muse Glimmer" : "Mistral 5"); return 1; }
     if (g_glim && (mtp || g_nw)) { fprintf(stderr, "Muse Glimmer: no drafter file (n-gram drafts are built in) and no workers (-n) yet\n"); return 1; }
     if (g_mi5 && g_nw) { fprintf(stderr, "Mistral 5: no workers (-n) yet\n"); return 1; }
     // the sampling a model was released with (Qwen4's for the others); a request's own values win
     if (g_temp < 0) g_temp = g_mi5 ? 1 : 0.6f;
     g_minp = g_mi5 ? 0.005f : 0.05f; g_topp = g_mi5 ? 1 : 0.95f; g_topk = g_mi5 ? 0 : 20;
-    if (g_mi5 ? !(MI = mi5_load(path, mtp, g_ctx)) : g_glim ? !(GL = glim_load(path, g_nw ? 4096 : g_ctx)) : g_ink ? !(I2 = ink2_load(path, g_nw ? 4096 : g_ctx)) || (!g_nw && ink2_gpu_init(I2))
+    if (g_mi5 ? !(MI = mi5_load(path, mtp, g_mmproj, g_ctx)) : g_glim ? !(GL = glim_load(path, g_mmproj, g_nw ? 4096 : g_ctx)) : g_ink ? !(I2 = ink2_load(path, g_nw ? 4096 : g_ctx)) || (!g_nw && ink2_gpu_init(I2, g_mmproj))
               : !(M = metalmoe_load(path, g_nw ? 4096 : g_ctx)) || (!g_nw && ((mtp && metalmoe_load_mtp(M, mtp)) || metalmoe_gpu_init(M)))) {
         fprintf(stderr, "cannot load the model\n"); return 1;
     }
     if (g_ink && mtp && !g_nw && !(DS = ink2_dspark_load(I2, mtp))) { fprintf(stderr, "cannot load the drafter %s\n", mtp); return 1; }
-    if (g_mmproj && !g_nw && !(g_vis = vision_load(g_mmproj))) { fprintf(stderr, "cannot load %s\n", g_mmproj); return 1; }
+    g_vit = MI ? mi5_vit(MI) : GL ? glim_vit(GL) : I2 ? ink2_vit(I2) : NULL;
+    if (g_mmproj && M && !g_nw && !(g_vis = vision_load(g_mmproj))) { fprintf(stderr, "cannot load %s\n", g_mmproj); return 1; }
     struct stat st;   // disk snapshots belong to this model file
     if (g_snapdir && (stat(path, &st) || (mkdir(g_snapdir, 0700) && errno != EEXIST))) { perror(g_snapdir); return 1; }
     if (g_snapdir) { uint64_t k[4] = { (uint64_t)st.st_size, (uint64_t)st.st_mtime, (uint64_t)!!mtp, GL || MI ? 0 : I2 ? ink2_weights_key(I2) : metalmoe_weights_key(M) }; g_model_key = fnv(k, sizeof k); }

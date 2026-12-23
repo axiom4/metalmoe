@@ -4,21 +4,25 @@
 // Reference: llama.cpp src/models/muse-glimmer.cpp.
 #pragma once
 #include "tokenizer.h"
+#include "vit.h"
 #include <stdint.h>
 #include <stdio.h>
 
 typedef struct glim glim;
 
 int glim_is_model(const char *path);              // the GGUF's architecture is muse-glimmer
-glim *glim_load(const char *path, int n_ctx);     // weights mapped, Metal ready; NULL on error
+// weights mapped, Metal ready; NULL on error. mmproj: the GGUF of the image encoder, or NULL
+glim *glim_load(const char *path, const char *mmproj, int n_ctx);
 void glim_reset(glim *m);                         // back to an empty context
 const tokenizer *glim_tok(const glim *m);
 int glim_n_vocab(const glim *m);
 int glim_n_past(const glim *m);
+vit *glim_vit(const glim *m);                     // the image encoder, NULL without one; its cells are <|patch|> tokens
 float *glim_eval_gpu(glim *m, const int32_t *tok, int n);   // n tokens at glim_n_past; logits of the last, NULL on error
-// Speculative step with n-gram drafts (METALMOE_NO_NGRAM: none). h[0..n): every token so far, the last one chosen but not
-// evaluated (n == n_past + 1). Writes the 1 .. GLIM_SPEC_MAX tokens that follow to out, all but the last evaluated, and
-// returns their count (-1 on error): the samples metalmoe_sample gives with the same settings, up to rounding in near ties.
+// Speculative step with n-gram drafts (METALMOE_NO_NGRAM: none). h[0..n): every token so far (image cells: any id < 0), the
+// last one chosen but not evaluated (n == n_past + 1). Writes the 1 .. GLIM_SPEC_MAX tokens that follow to out, all but the
+// last evaluated, and returns their count (-1 on error): the samples metalmoe_sample gives with the same settings, up to
+// rounding in near ties.
 #define GLIM_SPEC_MAX 32
 int glim_spec_next(glim *m, const int32_t *h, int n, float temp, float min_p, int top_k, float top_p, uint64_t seed, int32_t *out);
 void glim_prof_dump(void);                                  // METALMOE_PROF=1: GPU time per stage since the last dump

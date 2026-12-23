@@ -24,7 +24,7 @@ static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
 // ours alone: 2048 tokens in one call, then 32 decode steps (MI5_BENCH_N=n: n tokens)
 static int bench(const char *path) {
     int n = getenv("MI5_BENCH_N") ? atoi(getenv("MI5_BENCH_N")) : 2048, ng = 32;
-    mi5 *m = mi5_load(path, NULL, n + ng + 1);
+    mi5 *m = mi5_load(path, NULL, NULL, n + ng + 1);
     int32_t *t = malloc(n * sizeof *t);
     if (!m || !t) return 1;
     for (int i = 0; i < n; i++) t[i] = 1000 + i * 7919 % 100000;
@@ -147,7 +147,7 @@ int main(int argc, char **argv) {
     llama_backend_free();
 
     const char *mtp = getenv("MI5_MTP");
-    mi5 *m = mi5_load(argv[1], mtp, n + 1 + (mtp ? 192 : 0));
+    mi5 *m = mi5_load(argv[1], mtp, NULL, n + 1 + (mtp ? 192 : 0));
     if (!m) return 1;
     if (mi5_n_vocab(m) != nv) { printf("vocab: ours %d, llama %d\n", mi5_n_vocab(m), nv); return 1; }
     int fails = 0; double tt = 0, worst = 1;

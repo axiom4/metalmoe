@@ -3,6 +3,7 @@
 // in inkling2.c, over blocks of up to INK_T tokens, one command buffer per block.
 // K/V cache in half: SWA slots keep a ring of n_swa + INK_T cells, full-attention slots one cell per position.
 #include "metal_gpu.h"
+#include "vit.h"
 #include "inkling2_internal.h"
 #include "quant.h"
 #include <stdio.h>
@@ -29,6 +30,7 @@ struct ink2_gpu {
              logits, part, blk[INK_MAXB], taps;   // o: [INK_T][E] (the final normed output), logits: [DS_BLK] rows
     // speculative verify: conv log (per slot [K-1 + DS_BLK] rows per stream, layout as cst), its start and length
     id<MTLBuffer> clog; uint32_t log_slot; int v_pos, v_n;
+    vit *vit;   // the image encoder and the rows of the next image cells, NULL: none
     struct ink2_dspark *dsd;   // the drafter, NULL when none; its GPU state:
     struct {
         id<MTLBuffer> A, S, KV, I;
@@ -305,7 +307,12 @@ static int eval_block(ink2 *m, const int32_t *tok, int T, int verify) {
     for (int t = 0; t < T; t++) dequant_row(m->tok_embd.type, (const uint8_t *)m->tok_embd.d + (size_t)tok[t] * erb, A + ig->cur + t * E, E);
     pass b = { .m = m, .ig = ig, .g = g, .A = g->act, .T = T, .pos0 = m->n_past, .verify = verify };
     b.cb = [g->cq commandBuffer]; b.e = [b.cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-    rmsn(&b, ig->cur, E, ig->cur, E, ig->tok_norm, m->eps, T);
+    // the embedding norm is of the tokens alone: over the runs of rows between the image cells
+    int cells = vit_take(ig->vit, tok, T, A + ig->cur, E), pad = cells ? tok_find(m->tok, "<|unused_200054|>") : -1;
+    for (int t = 0, u; t < T; t = u + 1) {
+        for (u = t; u < T && !(tok[u] == pad && cells-- > 0); ) u++;
+        if (u > t) rmsn(&b, ig->cur + t * E, E, ig->cur + t * E, E, ig->tok_norm, m->eps, u - t);
+    }
     uint32_t blocks[INK_MAXB], bank[INK_MAXB];
     int nb = 0, nstore = 0, nbank = 0, S0 = m->loop_start, S1 = m->loop_end, visit = 0;
 #define TAP() do { for (int k = 0; ig->dsd && k < 3; k++) if (m->tap_ids[k] == visit) copy(&b, ig->taps + k * INK_T * E, ig->cur); visit++; } while (0)
@@ -443,7 +450,7 @@ static void alloc_state(struct ink2_gpu *ig, ink2 *m) {
     }
 }
 
-int ink2_gpu_init(ink2 *m) {
+int ink2_gpu_init(ink2 *m, const char *mmproj) {
     int pushes = 0;   // residual streams stored per token: one per block start, loop passes included
     for (int ip = 0; ip < m->n_phys; ip++) pushes += ip % m->block == 0;
     for (int ip = m->loop_start; ip < m->loop_end; ip++) pushes += (m->n_pass - 1) * (ip % m->block == 0);
@@ -466,8 +473,9 @@ int ink2_gpu_init(ink2 *m) {
     alloc_scratch(ig, m);
     alloc_state(ig, m);
     m->gpu = ig;
-    return 0;
+    return mmproj && !(ig->vit = vit_load(g, mmproj, VIT_INKLING2, m->tok, m->E)) ? -1 : 0;
 }
+vit *ink2_vit(const ink2 *m) { return m->gpu ? m->gpu->vit : NULL; }
 
 // ---------------------------------------------------------------- snapshots (server prompt cache)
 // The state after n positions: the conv histories, the K/V rows of the last n_swa positions of the ring slots (later

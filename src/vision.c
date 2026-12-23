@@ -140,8 +140,10 @@ void vision_size(int w, int h, int *rw, int *rh) {
     *rw = wb; *rh = hb;
 }
 
-// Pillow's bicubic (a = -0.5) resampling with 22-bit fixed-point weights, horizontal then vertical (mtmd resize_pillow)
+// Pillow's bicubic (a = -0.5) or Lanczos resampling with 22-bit fixed-point weights, horizontal then vertical (mtmd resize_pillow)
 enum { PREC = 22 };
+static double sinc(double x) { return x == 0 ? 1 : sin(M_PI * x) / (M_PI * x); }
+static double lanczos3(double x) { return -3 <= x && x < 3 ? sinc(x) * sinc(x / 3) : 0; }
 static double cubic(double x) {
     const double a = -0.5;
     if (x < 0) x = -x;
@@ -149,8 +151,8 @@ static double cubic(double x) {
     if (x < 2) return (((x - 5) * x + 8) * x - 4) * a;
     return 0;
 }
-static int weights(int in, int out, int **bounds, int32_t **kk) {
-    double scale = (double)in / out, fs = scale < 1 ? 1 : scale, support = 2 * fs;
+static int weights(int in, int out, int lanczos, int **bounds, int32_t **kk) {
+    double scale = (double)in / out, fs = scale < 1 ? 1 : scale, support = (lanczos ? 3 : 2) * fs;
     int ks = (int)ceil(support) * 2 + 1;
     *bounds = malloc(out * 2 * sizeof(int)); *kk = calloc((size_t)out * ks, sizeof(int32_t));
     double *pw = malloc(ks * sizeof(double));
@@ -160,7 +162,7 @@ static int weights(int in, int out, int **bounds, int32_t **kk) {
         if (xmin < 0) xmin = 0;
         if (xmax > in) xmax = in;
         xmax -= xmin;
-        for (int x = 0; x < xmax; x++) ww += pw[x] = cubic((x + xmin - c + 0.5) / fs);
+        for (int x = 0; x < xmax; x++) ww += pw[x] = (lanczos ? lanczos3 : cubic)((x + xmin - c + 0.5) / fs);
         for (int x = 0; x < xmax; x++) {
             double q = ww != 0 ? pw[x] / ww : pw[x];
             (*kk)[(size_t)xx * ks + x] = (int32_t)(q * (1 << PREC) + (q < 0 ? -0.5 : 0.5));
@@ -171,10 +173,10 @@ static int weights(int in, int out, int **bounds, int32_t **kk) {
     return ks;
 }
 static uint8_t clip8(int v) { return v < 0 ? 0 : v > 255 ? 255 : (uint8_t)v; }
-static uint8_t *resample(const uint8_t *src, int W, int H, int ow, int oh) {
+uint8_t *vision_resample(const uint8_t *src, int W, int H, int ow, int oh, int lanczos) {
     uint8_t *cur = (uint8_t *)src, *tmp = NULL;
     if (ow != W) {
-        int *b; int32_t *k; int ks = weights(W, ow, &b, &k);
+        int *b; int32_t *k; int ks = weights(W, ow, lanczos, &b, &k);
         tmp = malloc((size_t)ow * H * 3);
         for (int y = 0; y < H; y++) for (int xx = 0; xx < ow; xx++) for (int c = 0; c < 3; c++) {
             int32_t s = 1 << (PREC - 1);
@@ -185,7 +187,7 @@ static uint8_t *resample(const uint8_t *src, int W, int H, int ow, int oh) {
     }
     uint8_t *out = malloc((size_t)W * oh * 3);
     if (oh != H) {
-        int *b; int32_t *k; int ks = weights(H, oh, &b, &k);
+        int *b; int32_t *k; int ks = weights(H, oh, lanczos, &b, &k);
         for (int yy = 0; yy < oh; yy++) for (int i = 0; i < W * 3; i++) {
             int32_t s = 1 << (PREC - 1);
             for (int y = 0; y < b[2 * yy + 1]; y++) s += cur[(size_t)(b[2 * yy] + y) * W * 3 + i] * k[(size_t)yy * ks + y];
@@ -244,7 +246,7 @@ static void gelu(float *x, size_t n) {   // tanh form, as ggml_gelu
 float *vision_encode(vision *v, const uint8_t *rgb, int w, int h, int *nxo, int *nyo) {
     int W, H;
     vision_size(w, h, &W, &H);
-    uint8_t *img = resample(rgb, w, h, W, H);
+    uint8_t *img = vision_resample(rgb, w, h, W, H, 0);
     int E = v->E, NH = v->NH, D = E / NH, PX = W / 16, PY = H / 16, N = PX * PY, MX = PX / 2, MY = PY / 2;
     float *x = malloc((size_t)N * E * 4), *t = malloc((size_t)N * E * 4), *qkv = malloc((size_t)N * 3 * E * 4);
     float *ff = malloc((size_t)N * v->FF * 4), *S = malloc((size_t)N * N * 4);

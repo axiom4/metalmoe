@@ -71,7 +71,7 @@ int main(int argc, char **argv) {
     llama_free(lc); llama_model_free(lm); llama_backend_free();
 
     ink2 *m = ink2_load(argv[1], n + 1);
-    if (!m || (gpu && ink2_gpu_init(m))) return 1;
+    if (!m || (gpu && ink2_gpu_init(m, NULL))) return 1;
     if (ink2_n_vocab(m) != nv) { printf("vocab: ours %d, llama %d\n", ink2_n_vocab(m), nv); return 1; }
     int fails = 0; double tt = 0, worst = 1;
     for (int c = 0; c < nc; c++) {

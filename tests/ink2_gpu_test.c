@@ -32,7 +32,7 @@ int main(int argc, char **argv) {
     if (argc > 2 && !strcmp(argv[2], "bench")) {
         int N = getenv("INK2_BENCH_N") ? atoi(getenv("INK2_BENCH_N")) : 2048;
         ink2 *m = ink2_load(argv[1], N + 128);
-        if (!m || ink2_gpu_init(m)) return 1;
+        if (!m || ink2_gpu_init(m, NULL)) return 1;
         int32_t *tk = malloc(sizeof(int32_t) * N);
         for (int i = 0; i < N; i++) tk[i] = 1000 + (i * 7919) % 50000;
         ink2_eval_gpu(m, tk, 16);   // warm up: page in the dense weights
@@ -51,7 +51,7 @@ int main(int argc, char **argv) {
     if (argc > 2 && !strcmp(argv[2], "attn")) {   // one prefill (ink_fa) vs prefill + decode step (ink_attn_dec)
         int N = 3000;   // past the SWA ring, several prefill blocks
         ink2 *m = ink2_load(argv[1], N + 64);
-        if (!m || ink2_gpu_init(m)) return 1;
+        if (!m || ink2_gpu_init(m, NULL)) return 1;
         int V = ink2_n_vocab(m);
         int32_t *tk = malloc(sizeof(int32_t) * (N + 1));
         for (int i = 0; i <= N; i++) tk[i] = 1000 + (i * 7919) % 50000;
@@ -68,7 +68,7 @@ int main(int argc, char **argv) {
     }
     if (argc > 2 && !strcmp(argv[2], "snap")) {
         ink2 *m = ink2_load(argv[1], 4096);
-        if (!m || ink2_gpu_init(m)) return 1;
+        if (!m || ink2_gpu_init(m, NULL)) return 1;
         int V = ink2_n_vocab(m), bad = 0;
         int32_t *tk = malloc(sizeof(int32_t) * 1400), a = 1234;
         for (int i = 0; i < 1400; i++) tk[i] = 1000 + (i * 7919) % 50000;
@@ -93,7 +93,7 @@ int main(int argc, char **argv) {
     int n_dec = argc > 2 ? atoi(argv[2]) : 8;
     const char *prompt = "<|message_user|>Write a short poem about the sea, then list three prime numbers.<|end_message|><|message_model|>";
     ink2 *cm = ink2_load(argv[1], 512), *gm = ink2_load(argv[1], 512);
-    if (!cm || !gm || ink2_gpu_init(gm)) { fprintf(stderr, "load failed\n"); return 1; }
+    if (!cm || !gm || ink2_gpu_init(gm, NULL)) { fprintf(stderr, "load failed\n"); return 1; }
     int32_t toks[512];
     int n = tok_encode(ink2_tok(cm), prompt, (int)strlen(prompt), toks, 256, 1), V = ink2_n_vocab(cm), bad = 0;
     float *c = NULL, *gl = malloc(sizeof(float) * V);

@@ -46,16 +46,19 @@ int engine_start(const char *name) {
     } else if (!strcmp(base, "inkling")) {
         model = xasprintf("%s/models/Inkling-2-Mini-UD-Q4_K_M.gguf", root);
         mtp = xasprintf("%s/models/Inkling-2-Mini-mtp.safetensors", root);   // DSpark drafter, optional
-        snap =xasprintf("%s/.cache/metalmoe-inkling", home);
+        mmproj = xasprintf("%s/models/mmproj-Inkling-2-Mini-BF16.gguf", root);
+        snap = xasprintf("%s/.cache/metalmoe-inkling", home);
         if (ablated) { char *a = xasprintf("%s/models/inkling-uncensored-edit.safetensors", root); setenv("METALMOE_ABLATE", a, 1); free(a); }
         if (!strcmp(C.model, "local")) { free(C.model); C.model = xstrdup("inkling"); }
     } else if (!strcmp(name, "glimmer")) {   // no drafter, no ablation edit
         model = xasprintf("%s/models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf", root);
+        mmproj = xasprintf("%s/models/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf", root);
         snap = xasprintf("%s/.cache/metalmoe-glimmer", home);
         if (!strcmp(C.model, "local")) { free(C.model); C.model = xstrdup("glimmer"); }
     } else if (!strcmp(name, "mistral")) {   // experts from the file through the cache; no ablation edit
         model = xasprintf("%s/models/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf", root);
-        mtp = xasprintf("%s/models/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf", root);   // optional
+        mtp = xasprintf("%s/models/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf", root);   // optional, as the image encoder
+        mmproj = xasprintf("%s/models/mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf", root);
         snap = xasprintf("%s/.cache/metalmoe-mistral", home);
         if (!strcmp(C.model, "local")) { free(C.model); C.model = xstrdup("mistral"); }
     } else if (strstr(name, ".gguf")) model = abs_path(name);   // any GGUF the engine reads, no MTP

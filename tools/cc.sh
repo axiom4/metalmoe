@@ -9,18 +9,18 @@ root=$(cd "$(dirname "$(realpath "$0")")/.." && pwd)   # the repo; claude runs i
 mode=${1:-}
 case "$mode" in
   qwen|qwen-ablated)
-    name=qwen4 abl=models/uncensored-edit.safetensors
+    name=qwen4 abl=models/uncensored-edit.safetensors vis=models/mmproj-Qwen4-35B-A3B-BF16.gguf
     srv=(./build/metalmoe_server models/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
          models/mtp-Qwen4-35B-A3B-Q8_0.gguf -s "$HOME/.cache/metalmoe")
     export METALMOE_EXPERT_CACHE_GB=8 ;;
   inkling|inkling-ablated)
-    name=inkling abl=models/inkling-uncensored-edit.safetensors
+    name=inkling abl=models/inkling-uncensored-edit.safetensors vis=models/mmproj-Inkling-2-Mini-BF16.gguf
     srv=(./build/metalmoe_server models/Inkling-2-Mini-UD-Q4_K_M.gguf -s "$HOME/.cache/metalmoe-inkling") ;;
   glimmer)
-    name=glimmer abl=
+    name=glimmer abl= vis=models/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf
     srv=(./build/metalmoe_server models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf -s "$HOME/.cache/metalmoe-glimmer") ;;
   mistral)   # the experts (48 GB) stay in the file, read through a cache sized at load
-    name=mistral abl=
+    name=mistral abl= vis=models/mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf
     srv=(./build/metalmoe_server models/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf -s "$HOME/.cache/metalmoe-mistral")
     mtp=models/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf   # optional
     [ -f "$root/$mtp" ] && srv+=("$mtp") ;;
@@ -28,6 +28,7 @@ case "$mode" in
   *)    echo "usage: $0 qwen|inkling|qwen-ablated|inkling-ablated|glimmer|mistral|stop [claude args...]" >&2; exit 2 ;;
 esac
 shift
+[ -f "$root/$vis" ] && srv+=(-v "$vis")   # the image encoder, optional: without it Claude Code's pictures are left out
 unset METALMOE_ABLATE
 [[ $mode == *-ablated ]] && export METALMOE_ABLATE=$abl
 port=8090 ctx=131072
