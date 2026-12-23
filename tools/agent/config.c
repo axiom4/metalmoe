@@ -782,40 +782,45 @@ static void first_prompt(const jv *msgs, char *out, size_t n) {
 void session_save(const jv *msgs, const jv *todos) {
     if (!msgs->n) return;
     char *d = session_dir(); mkdirs(d);
-    char *path = xasprintf("%s/%s.json", d, C.session_id), *tmp = xasprintf("%s.tmp", path);
+    chmod(C.home_dir, 0700);   // what the model read is in there
+    char *path = xasprintf("%s/%s.json", d, C.session_id);
     char title[120]; first_prompt(msgs, title, sizeof title);
     jv s = jobj();
     jset(&s, "id", jstrv(C.session_id)); jset(&s, "cwd", jstrv(C.cwd)); jset(&s, "title", jstrv(title));
     jset(&s, "updated", jnumv((double)time(NULL)));
     jset(&s, "messages", jcopy(msgs)); jset(&s, "todos", jcopy(todos));
     char *t = jdump(&s);
-    if (!write_file(tmp, t, strlen(t))) rename(tmp, path);
-    free(t); jfree(&s); free(tmp); free(path); free(d);
+    if (write_file(path, t, strlen(t))) tui_notice("The session was not saved: %s", strerror(errno));
+    free(t); jfree(&s); free(path); free(d);
 }
+static int newer(const void *a, const void *b) { double x = ((const session_info *)a)->mtime, y = ((const session_info *)b)->mtime; return (x < y) - (x > y); }
 int session_list(session_info **out) {
     *out = NULL;
-    char *d = session_dir(); DIR *dir = opendir(d); int n = 0;
+    char *d = session_dir(); DIR *dir = opendir(d); int n = 0, k = 0;
     if (!dir) { free(d); return 0; }
     for (struct dirent *e; (e = readdir(dir));) {
-        size_t l = strlen(e->d_name);
+        size_t l = strlen(e->d_name); struct stat st;
         if (l < 6 || strcmp(e->d_name + l - 5, ".json") || l - 5 >= sizeof (*out)->id) continue;
-        char *p = xasprintf("%s/%s", d, e->d_name), *t = read_file(p, NULL);
-        struct stat st; stat(p, &st); free(p);
-        jv *s = t ? jparse_str(t) : NULL; free(t);
-        if (!s) continue;
-        *out = realloc(*out, (n + 1) * sizeof **out);
+        *out = realloc(*out, (n + 1) * sizeof **out); if (!*out) abort();
         session_info *si = &(*out)[n++]; memset(si, 0, sizeof *si);
         memcpy(si->id, e->d_name, l - 5);
-        snprintf(si->title, sizeof si->title, "%s", jgets(s, "title") ? jgets(s, "title") : "");
-        si->mtime = st.st_mtime;
-        jv *m = jget(s, "messages"); si->nmsg = m ? m->n : 0;
+        if (!fstatat(dirfd(dir), e->d_name, &st, 0)) si->mtime = st.st_mtimespec.tv_sec + st.st_mtimespec.tv_nsec * 1e-9;
+    }
+    closedir(dir);
+    if (n) qsort(*out, n, sizeof **out, newer);
+    for (int i = 0; i < n && k < 10; i++) {   // the newest: /resume offers 9 and leaves out the one in use
+        session_info si = (*out)[i];
+        char *p = xasprintf("%s/%s.json", d, si.id), *t = read_file(p, NULL); free(p);
+        jv *s = t ? jparse_str(t) : NULL; free(t);
+        const char *cwd = jgets(s, "cwd"), *title = jgets(s, "title"); jv *m = jget(s, "messages");
+        if (s && (!cwd || !strcmp(cwd, C.cwd))) {   // my.app and my-app share a folder
+            snprintf(si.title, sizeof si.title, "%s", title ? title : ""); si.nmsg = m ? m->n : 0;
+            (*out)[k++] = si;
+        }
         jfree_p(s);
     }
-    closedir(dir); free(d);
-    for (int i = 1; i < n; i++) for (int j = i; j > 0 && (*out)[j - 1].mtime < (*out)[j].mtime; j--) {
-        session_info t = (*out)[j]; (*out)[j] = (*out)[j - 1]; (*out)[j - 1] = t;
-    }
-    return n;
+    free(d);
+    return k;
 }
 int session_load(const char *id, jv *msgs, jv *todos) {
     session_info *l = NULL; char want[40];

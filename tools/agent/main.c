@@ -946,6 +946,11 @@ static int selftest(void) {
     jset(&b, "command", jstrv("touch yes")); r = tool_run(&cv, "Bash", &b, 0); CHECK(!r.is_error, "a hook allows"); free(r.text);
     jset(&b, "command", jstrv("touch no")); r = tool_run(&cv, "Bash", &b, 0); CHECK(r.is_error && strstr(r.text, "denied"), "a hook and a deny rule"); free(r.text);
     set_rules(NULL, NULL); jset(&C.settings, "hooks", jobj());
+    // sessions of my.app and my-app, which share a folder
+    free(C.home_dir); C.home_dir = xasprintf("%s/home", real); jv sm = jarr(), none2 = jarr(); jappend(&sm, jstrv("x")); session_info *sl;
+    char *cw = C.cwd; C.cwd = "/x/my.app"; session_save(&sm, &none2); C.cwd = "/x/my-app"; CHECK(session_list(&sl) == 0, "another directory's session"); free(sl);
+    C.session_id[0] = 'z'; session_save(&sm, &none2); CHECK(session_list(&sl) == 1 && sl[0].id[0] == 'z' && sl[0].nmsg == 1, "this directory's session"); free(sl);
+    C.cwd = cw; jfree(&sm); CHECK(!stat(C.home_dir, &fs) && (fs.st_mode & 0777) == 0700, "sessions are private");
     jfree(&w); jfree(&e); jfree(&rd); jfree(&b); jfree(&g); jfree(&gr);
     char *rm = xasprintf("rm -rf '%s'", dir); if (system(rm)) {} free(rm); free(fp);
     fprintf(stderr, fails ? "%d FAILED\n" : "OK\n", fails);

@@ -312,9 +312,9 @@ metalmoe_agent -c                             # continue the last session here; 
   Built in: `/help /clear /compact /resume /model /mode /permissions /mcp /hooks /agents /memory /context /todos
   /init /loop /status /exit`.
 - **Sessions**: saved after each round of tool calls, so closing the window loses at most the last one, in
-  `~/.metalmoe/sessions/<directory>/<id>.json`. Near the window's end (window − output limit − 13k) the conversation is
-  summarized with the request the server recognizes as a compaction; when it is already too long for that, the largest
-  tool results are shortened first.
+  `~/.metalmoe/sessions/<directory>/<id>.json` (`~/.metalmoe` is readable only by its user). Near the window's end
+  (window − output limit − 13k) the conversation is summarized with the request the server recognizes as a compaction;
+  when it is already too long for that, the largest tool results are shortened first.
 - Not done: notebooks, restoring files on rewind, OAuth for MCP servers.
 
 ## Source map
@@ -892,7 +892,7 @@ model.
 | `sample_test` | `metalmoe_sample`: frequencies follow softmax(logits / t) (chi-square), determinism, min-p, top-k and top-p cuts, no model |
 | `snap_test model [mtp]` | snapshot restore without and with K/V rows and through a file: bit-identical logits; a truncated file is refused |
 | `metalmoe_server --selftest` | chat template rendering vs Jinja, images and PDF documents in the prompt, tool-call, thinking and stop-sequence stream parsing, domain filter, a client that leaves, no model |
-| `metalmoe_agent --selftest` | SSE parsing, permission rules and the commands they must find, sandbox, processes that hang, file tools, Bash directory, Glob, Grep, pictures (Read, attached to a prompt, from an MCP server, from a private clipboard), PDF pages, a blocking hook, no server |
+| `metalmoe_agent --selftest` | SSE parsing, permission rules and the commands they must find, sandbox, processes that hang, sessions, file tools, Bash directory, Glob, Grep, pictures (Read, attached to a prompt, from an MCP server, from a private clipboard), PDF pages, a blocking hook, no server |
 | `gpu_bench model [n]` | decode speed and GPU time per token |
 | `split_bench model file` | decode attention split-K settings at long context |
 | `tok_test model [files]` | tokenizer vs llama.cpp (llama.cpp) |
