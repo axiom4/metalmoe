@@ -4,6 +4,7 @@
 // pbcopy, a status line and modal choices. On a wide terminal the latest reasoning streams in a sidebar on the right.
 // Single-threaded: while the model or a tool runs, tui_pump() is called from the I/O loops.
 #include "agent.h"
+#include "../mac.h"
 #include <fcntl.h>
 #include <limits.h>
 #include <locale.h>
@@ -668,12 +669,29 @@ static void comp_update(void) {
     }
     if (comp_sel >= comp_n) comp_sel = 0;
 }
-static void comp_accept(void) {
+static void in_word(const char *s, int path) {   // s and a blank at the cursor; path: \ before what would end it (see attach_files)
     sb c = {0};
-    for (const char *s = comp_item[comp_sel]; *s; s++) { if (comp_at && strchr(" \t,;)\"'`\\", *s)) sb_puts(&c, "\\"); sb_put(&c, s, 1); }   // see attach_files
+    for (; *s; s++) { if (path && strchr(" \t,;)\"'`\\", *s)) sb_puts(&c, "\\"); sb_put(&c, s, 1); }
     sb_puts(&c, " ");
-    in_delete(comp_s, comp_e); cur = comp_s; in_insert(c.p, c.n); free(c.p);
+    in_insert(c.p, c.n); free(c.p);
+}
+static void comp_accept(void) {
+    in_delete(comp_s, comp_e); cur = comp_s;
+    in_word(comp_item[comp_sel], comp_at);
     comp_sel = 0;
+}
+// the picture in the clipboard (saved to a file), or the files copied in Finder, as @paths at the cursor
+static void paste_files(void) {
+    char *dir = xasprintf("%s/paste", C.home_dir); mkdirs(dir);
+    char *fs = clipboard_files(dir, NULL); free(dir);
+    if (!fs) { set_hint("No picture in the clipboard"); return; }
+    if (cur && !strchr(" \t\n(", in.p[cur - 1])) in_insert(" ", 1);
+    const char *home = getenv("HOME"); size_t h = strlen(home);
+    for (char *p = strtok(fs, "\n"); p; p = strtok(NULL, "\n")) {
+        char *at = !strncmp(p, home, h) && p[h] == '/' ? xasprintf("@~%s", p + h) : xasprintf("@%s", p);
+        in_word(at, 1); free(at);
+    }
+    free(fs);
 }
 
 // ---------------------------------------------------------------- terminal
@@ -1233,7 +1251,7 @@ static int mode_key(key *k) {
 static int edit_key(key *k) {
     switch (k->k) {
     case K_CHAR: in_insert(k->ch, k->chn); break;
-    case K_PASTE: { sb p = {0}; paste_norm(k, &p); if (p.p) in_insert(p.p, p.n); free(p.p); break; }
+    case K_PASTE: { sb p = {0}; paste_norm(k, &p); if (p.p) in_insert(p.p, p.n); else paste_files(); free(p.p); break; }   // empty: no text there
     case K_NEWLINE: in_insert("\n", 1); break;
     case K_ENTER:
         if (cur && in.p[cur - 1] == '\\' && cur == in.n) { in_delete(cur - 1, cur); in_insert("\n", 1); break; }
@@ -1280,6 +1298,7 @@ static int edit_key(key *k) {
         case 'u': in_delete(line_start(cur), cur); break;
         case 'w': { size_t e = cur; while (cur && in.p[cur - 1] == ' ') cur--; while (cur && in.p[cur - 1] != ' ' && in.p[cur - 1] != '\n') cur = prev_cp(cur); in_delete(cur, e); break; }
         case 'j': in_insert("\n", 1); break;
+        case 'v': paste_files(); break;
         case 'o': show_all = !show_all; break;
         case 't': side_off = !side_off; break;
         case 'l': { const char *s = "\x1b[2J"; out(s, strlen(s)); break; }

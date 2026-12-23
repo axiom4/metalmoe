@@ -69,7 +69,7 @@ $(B)/glim_logits_test: tests/glim_logits_test.c $(INK2_GPU) $(HEADERS)
 $(B)/mi5_logits_test: tests/mi5_logits_test.c $(INK2_GPU) $(HEADERS)
 	cc $(CFLAGS) $(INK2_GPU) $< $(REF) $(METAL) -o $@
 # Anthropic Messages API for Claude Code, Qwen4 or Inkling 2 (metalmoe_server --selftest: no model)
-# with macOS's own reader of PDF files
+# with macOS's own reader of PDF files and, for the agent, the clipboard
 MAC := tools/mac.m -framework AppKit -framework PDFKit
 $(B)/metalmoe_server: tools/metalmoe_server.c tools/mac.m tools/mac.h $(INK2_GPU) $(HEADERS)
 	cc $(CFLAGS) $(INK2_GPU) $< $(MAC) $(METAL) -o $@ -lcurl

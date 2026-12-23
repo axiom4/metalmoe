@@ -1,6 +1,7 @@
 #import <AppKit/AppKit.h>
 #import <PDFKit/PDFKit.h>
 #include "mac.h"
+#include <unistd.h>
 
 static NSData *png(NSData *tiff) {
     return [[NSBitmapImageRep imageRepWithData:tiff] representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
@@ -48,5 +49,35 @@ void pdf_sample(const char *path) {
             CGPDFContextEndPage(c);
         }
         CGPDFContextClose(c); CGContextRelease(c);
+    }
+}
+void clipboard_sample(const char *name, const char *file, const void *data, size_t n) {
+    @autoreleasepool {
+        NSPasteboard *pb = [NSPasteboard pasteboardWithName:@(name)];
+        [pb clearContents];
+        if (file) [pb writeObjects:@[[NSURL fileURLWithPath:@(file)]]];
+        else if (n) [pb setData:[NSBitmapImageRep imageRepWithData:[NSData dataWithBytes:data length:n]].TIFFRepresentation forType:NSPasteboardTypeTIFF];
+        else [pb releaseGlobally];
+    }
+}
+char *clipboard_files(const char *dir, const char *name) {
+    @autoreleasepool {
+        NSPasteboard *pb = name ? [NSPasteboard pasteboardWithName:@(name)] : NSPasteboard.generalPasteboard;
+        // files first: a file copied in Finder also has its icon there, as a picture
+        NSArray<NSURL *> *u = [pb readObjectsForClasses:@[NSURL.class] options:@{ NSPasteboardURLReadingFileURLsOnlyKey: @YES }];
+        if (u.count) return strdup([[u valueForKey:@"path"] componentsJoinedByString:@"\n"].UTF8String);
+        NSData *d = [pb dataForType:NSPasteboardTypePNG];
+        if (!d) d = png([pb dataForType:NSPasteboardTypeTIFF]);
+        if (!d) return NULL;
+        NSFileManager *fm = NSFileManager.defaultManager; NSString *in = @(dir);
+        for (NSString *f in [fm contentsOfDirectoryAtPath:in error:NULL]) {
+            NSString *p = [in stringByAppendingPathComponent:f];
+            if ([f hasSuffix:@".png"] && [fm attributesOfItemAtPath:p error:NULL].fileModificationDate.timeIntervalSinceNow < -7 * 86400.0) [fm removeItemAtPath:p error:NULL];
+        }
+        sb p = {0}; sb_printf(&p, "%s/XXXXXX.png", dir);
+        int fd = mkstemps(p.p, 4), ok = fd >= 0 && write(fd, d.bytes, d.length) == (ssize_t)d.length;
+        if (fd >= 0) close(fd);
+        if (!ok) { free(p.p); return NULL; }
+        return p.p;
     }
 }

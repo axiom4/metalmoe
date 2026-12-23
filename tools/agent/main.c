@@ -405,6 +405,7 @@ static int slash(const char *line) {   // 1: handled; 0: not a command; -1: exit
                     "Ctrl+O: expand tool results · Ctrl+T: reasoning sidebar (wheel over it scrolls) · PgUp/PgDn, wheel: scroll · Up/Down: history · Ctrl+C twice or Ctrl+D: quit\n"
                     "Ctrl+R: search the prompt history · Ctrl+F: find in the transcript · drag with the mouse: copy (pbcopy)\n"
                     "@ then a path: attach a file (Tab or Enter picks) · drop a picture or a PDF on the terminal, or @ its path: show it to the model\n"
+                    "Ctrl+V: attach the picture in the clipboard, or the files copied in Finder\n"
                     "Tab: complete a command · Esc Esc on an empty input: rewind\n"
                     "Typing while the model works queues the message (Up takes the last one back to edit).");
     } else if (!strcmp(name, "clear")) { new_session("clear"); tui_clear(); sb_puts(&o, "New conversation."); }
@@ -785,6 +786,13 @@ static int selftest(void) {
     C.no_images = "no encoder"; r = tool_run(&cv, "Read", &ps, 0); CHECK(!r.is_error && !r.images.n && strstr(r.text, "w3"), "a PDF without an encoder"); free(r.text);
     C.no_images = NULL; jset(&ps, "pages", jstrv("8")); r = tool_run(&cv, "Read", &ps, 0); CHECK(r.is_error && strstr(r.text, "only 7"), "no such page"); free(r.text);
     unlink(pdf); free(pdf);
+    // the clipboard: nothing, a picture, a file
+    char board[64]; snprintf(board, sizeof board, "metalmoe-selftest-%d", (int)getpid());
+    char *cl = clipboard_files(real, board); CHECK(!cl, "an empty clipboard");
+    clipboard_sample(board, NULL, png, np); cl = clipboard_files(real, board); body = cl ? read_file(cl, NULL) : NULL;
+    CHECK(body && !memcmp(body, "\x89PNG", 4), "a picture in the clipboard"); free(body); free(cl);
+    clipboard_sample(board, pic2, NULL, 0); cl = clipboard_files(real, board); CHECK(cl && strstr(cl, "/out side.png"), "a file in the clipboard"); free(cl);
+    clipboard_sample(board, NULL, NULL, 0);
     CHECK(is_command("/help") && is_command("/compact keep a/b") && !is_command("/Users/me/a.png what is it?"), "a dropped path is no command");
     char *sh = xasprintf("read a; echo '{\"id\": 1, \"result\": {}}'; read b; read c; echo '{\"id\": 2, \"result\": {\"tools\": [{\"name\": \"shot\"}]}}'; "
                          "read d; echo '{\"id\": 3, \"result\": {\"content\": [{\"type\": \"image\", \"mimeType\": \"image/png\", \"data\": \"%s\"}, "

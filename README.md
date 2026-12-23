@@ -229,13 +229,13 @@ metalmoe_agent -c                             # continue the last session here; 
   `~/.cache/metalmoe` (`-inkling`, `-glimmer`, `-mistral` for those models), web search with `METALMOE_SEARXNG=url`. It
   refuses to start while a `metalmoe_server` runs (two models do not fit in 36 GB). The engine's log lines go to
   `~/.metalmoe/logs/engine.log`. `--url http://127.0.0.1:8090` uses a running server instead.
-- **Screen**: the alternate screen with a scrollable transcript (PgUp/PgDn, mouse wheel), streamed markdown
-  (headings, nested and task lists, quotes, links, tables drawn with borders, fenced code highlighted for C-like
-  languages, Python, shell, JSON and diffs), Edit and Write shown as diffs with line numbers on green and red, long tool
-  results folded (Ctrl+O expands), the reasoning in a sidebar on the right (100+ columns; the wheel over it scrolls,
-  Ctrl+T hides it; narrower, its last 4 lines in the log), a spinner with the streamed tokens, the todo list, a multi-line input
-  (Alt+Enter, Ctrl+J or `\` at the end for a new line, bracketed paste) and a status line: mode, model, git branch,
-  context use, tok/s and the last turn's time.
+- **Screen**: the alternate screen with a scrollable transcript (PgUp/PgDn, mouse wheel), streamed markdown (headings,
+  nested and task lists, quotes, links, tables drawn with borders, fenced code highlighted for C-like languages, Python,
+  shell, JSON and diffs), Edit and Write shown as diffs with line numbers on green and red, long tool results folded
+  (Ctrl+O expands), the reasoning in a sidebar on the right (100+ columns; the wheel over it scrolls, Ctrl+T hides it;
+  narrower, its last 4 lines in the log), a spinner with the streamed tokens, the todo list, a multi-line input
+  (Alt+Enter, Ctrl+J or `\` at the end for a new line, bracketed paste, Ctrl+V for a picture) and a status line: mode,
+  model, git branch, context use, tok/s and the last turn's time.
 - **Keys**: Esc interrupts the reply or the tool. A message typed meanwhile is queued and shown above the input (Up on
   an empty input takes the last one back); the queue goes as one message when the turn ends. Up/Down and Ctrl+R search
   the prompt history (`~/.metalmoe/history.jsonl`, per directory). Ctrl+F finds text in the transcript (Enter/Up
@@ -256,10 +256,11 @@ metalmoe_agent -c                             # continue the last session here; 
   GIF, WebP, HEIC, whatever ImageIO decodes; the first frame of an animation), as WebFetch does with an image's URL and
   MCP tools with the images they return. In a prompt, also after `/loop` or a custom command, `@picture.png` attaches
   it, and so does a picture dropped on the terminal, which writes its absolute path (names with blanks escaped or
-  quoted). A picture or a PDF named by the user can be anywhere, and the model may read it again; otherwise its Read
-  stays inside the working directory. Sessions keep the pictures, so a resumed one still sees them. Without the
-  encoder's file, Read and the prompt say that the model cannot see the picture; with `--url` it is the server that
-  needs `-v`.
+  quoted). Ctrl+V attaches the picture in the clipboard, e.g. a screenshot taken with Ctrl+Shift+Cmd+4 (saved in
+  `~/.metalmoe/paste/`, where files older than a week are removed at the next paste), or the files copied in Finder. A
+  picture or a PDF named by the user can be anywhere, and the model may read it again; otherwise its Read stays inside
+  the working directory. Sessions keep the pictures, so a resumed one still sees them. Without the encoder's file, Read
+  and the prompt say that the model cannot see the picture; with `--url` it is the server that needs `-v`.
 - **PDF files**: Read gives the text of the pages (`pages`: "3" or "1-5"; the first 10 when not given, at most 10 at a
   time). When at most 5 pages are read, or a page has no text, as in a scan, the model also gets a picture of them.
   `@file.pdf` or a PDF dropped on the terminal attaches it. Without an encoder the text still arrives. A file that needs
@@ -293,7 +294,7 @@ metalmoe_agent -c                             # continue the last session here; 
   /init /loop /status /exit`.
 - **Sessions**: saved after each turn in `~/.metalmoe/sessions/<directory>/<id>.json`. Near the window's end
   (window − output limit − 13k) the conversation is summarized with the request the server recognizes as a compaction.
-- Not done: pasting a picture from the clipboard, notebooks, restoring files on rewind, OAuth for MCP servers.
+- Not done: notebooks, restoring files on rewind, OAuth for MCP servers.
 
 ## Source map
 
@@ -347,7 +348,7 @@ flowchart LR
 | [tools/ppl.c](tools/ppl.c) | perplexity of a text (prefill, then teacher-forced decode), speeds, expert cache counters |
 | [tools/metalmoe_server.c](tools/metalmoe_server.c) | Anthropic Messages API for Claude Code: chat template, tool calls, SSE, prompt cache |
 | [tools/agent/](tools/agent/) | metalmoe_agent: terminal UI, agent loop, tools, permissions, hooks, MCP, sessions |
-| [tools/mac.m](tools/mac.m) | PDF pages as text and pictures (PDFKit), for the server and the agent |
+| [tools/mac.m](tools/mac.m) | PDF pages as text and pictures (PDFKit), for the server and the agent; the clipboard's pictures and files |
 
 The kernels are concatenated into `build/kernels_src.h` at build time and compiled by Metal when the program starts.
 
@@ -862,7 +863,7 @@ Most tests take the first model shard; the ones marked llama.cpp need it install
 | `sample_test` | `metalmoe_sample`: frequencies follow softmax(logits / t) (chi-square), determinism, min-p, top-k and top-p cuts, no model |
 | `snap_test model [mtp]` | snapshot restore without and with K/V rows and through a file: bit-identical logits; a truncated file is refused |
 | `metalmoe_server --selftest` | chat template rendering vs Jinja, images and PDF documents in the prompt, tool-call, thinking and stop-sequence stream parsing, domain filter, no model |
-| `metalmoe_agent --selftest` | SSE parsing, permission rules, file tools, Bash directory, Glob, Grep, pictures (Read, attached to a prompt, from an MCP server), PDF pages, a blocking hook, no server |
+| `metalmoe_agent --selftest` | SSE parsing, permission rules, file tools, Bash directory, Glob, Grep, pictures (Read, attached to a prompt, from an MCP server, from a private clipboard), PDF pages, a blocking hook, no server |
 | `gpu_bench model [n]` | decode speed and GPU time per token |
 | `split_bench model file` | decode attention split-K settings at long context |
 | `tok_test model [files]` | tokenizer vs llama.cpp (llama.cpp) |
