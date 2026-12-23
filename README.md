@@ -298,7 +298,8 @@ metalmoe_agent -c                             # continue the last session here; 
   shell (`curl … | sh`, `bash <(…)`); git push --force/--delete, reset --hard, clean -f; kill -1, killall, pkill;
   launchctl, crontab, osascript, security, defaults, diskutil, mkfs, dd to a device, shutdown and the like; a fork
   bomb. The model gets the reason and looks for another way.
-- **One model at a time**: a second agent with the engine (or one beside a `metalmoe_server`) refuses to start.
+- **One model at a time**: a second agent with the engine (or one beside a `metalmoe_server`) refuses to start; one with
+  `--url` does not count.
 - **Settings**: its own, not Claude Code's: `~/.metalmoe/settings.json` (user), `.metalmoe/settings.json` and
   `.metalmoe/settings.local.json` (project): `permissions`, `hooks`, `env`, `mcpServers`. Nothing under `.claude/`,
   nor `.mcp.json`, is read. Project settings can run hooks and MCP servers: open only projects you trust.

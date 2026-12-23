@@ -78,21 +78,12 @@ int engine_start(const char *name) {
         proc_res_free(&r); return -1;
     }
     proc_res_free(&r);
-    // one model per machine: a lock held while this process lives, and agents started before the lock existed
+    // one model per machine: a lock held while this process lives
     mkdirs(C.home_dir);
     char *lf = xasprintf("%s/engine.lock", C.home_dir);
     int fd = open(lf, O_RDWR | O_CREAT, 0600);
     free(lf);
     if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB)) { snprintf(err, sizeof err, "another metalmoe_agent has the model loaded: close it first"); return -1; }
-    char *argv2[] = { "pgrep", "-f", "build/metalmoe_agent", NULL };
-    if (!proc_run(argv2, NULL, NULL, 5000, 0, 0, &r)) {
-        for (char *l = r.out.p; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL)
-            if (atoi(l) > 0 && atoi(l) != (int)getpid()) {
-                snprintf(err, sizeof err, "another metalmoe_agent is running (pid %d): close it first", atoi(l));
-                proc_res_free(&r); return -1;
-            }
-        proc_res_free(&r);
-    }
     pthread_t th;
     if (pthread_create(&th, NULL, loader, NULL)) { snprintf(err, sizeof err, "cannot start the loader"); return -1; }
     pthread_detach(th);
