@@ -631,11 +631,13 @@ curl -L -o models/Inkling-2-Mini-mtp.safetensors \
 ./build/ink2_dspark_test models/Inkling-2-Mini-UD-Q4_K_M.gguf models/Inkling-2-Mini-mtp.safetensors gpu 128
 ```
 
-Measured (M5 Max, Q4_K_M, code prompt, greedy): 3.2 tokens per step with 3 drafts, 14.4 vs 20.5 ms per token (1.42x)
-in `ink2_dspark_test`, 47 vs 58 tok/s in the server. More drafts are accepted (4.2 tokens per step with 7) but cost
-more than they give: each verify token reads its own 8 experts, so a block of 8 costs about 4 single-token steps.
-`INK2_DRAFT=n` (1-7, default 3) sets the drafts per step. Shortcut: snapshots do not hold the drafter's context; after a
-restore its first drafts read stale rows (fewer accepted, output unchanged) until decoding rewrites them.
+Each verify token reads its own 8 experts, so a step with n drafts costs about 1.1 + 0.5 n single-token steps, and drafts
+pay only when they are accepted. A step therefore verifies as many (0 to 3) as give the most tokens for that time at the
+acceptance of the last 16 checked, and when none pays it decodes 128 tokens plainly before trying again. Measured (M5
+Max, Q4_K_M, greedy, `ink2_dspark_test`): 1.17-1.45x on code, 0.97-1.00x on Italian and English prose, where 3 drafts at
+every step took twice the time (0.47x). `INK2_DRAFT=n` (1-7) verifies n at every step. Shortcut: snapshots do not hold
+the drafter's context; after a restore its first drafts read stale rows (fewer accepted, output unchanged) until decoding
+rewrites them.
 
 Uncensored: [OpenUncensored/Inkling-2-Mini-Uncensored](https://huggingface.co/OpenUncensored/Inkling-2-Mini-Uncensored)
 edits only the attention output projections of layers 4-23, `W' = W - s Q Qᵀ W` with one rank-2 `Q` (s = 4.0, and
@@ -889,7 +891,7 @@ Environment variables:
 | `METALMOE_GPU=1` | `logits_test` checks the Metal path |
 | `INK2_GPU=1` | `ink2_logits_test` checks the Inkling Metal path; `INK2_CHUNK=k`: in calls of k tokens, compared after each |
 | `INK2_BENCH_N=n` | `ink2_gpu_test bench` prefills n tokens (2048) before its 64 decode steps |
-| `INK2_DRAFT=n` | DSpark drafts per speculative step (1-7, default 3) |
+| `INK2_DRAFT=n` | DSpark drafts at every speculative step (1-7) instead of the number that pays (0-3) |
 | `REF_CPU=1` | `logits_test` runs llama.cpp on the CPU; `vision_test` and `vit_test` its image encoder (rounded activations there: further from ours than its Metal one) |
 | `REF_EMB=1` | `vision_test` feeds llama.cpp's image rows to our language model, to separate the encoder from the M-RoPE path |
 | `METALMOE_IMG_MAX_TOKENS=n` | cells per image at most. Qwen4: 1024 (llama.cpp allows 4096, but the CPU encoder's attention grows as the square). Inkling 2 and Muse Glimmer: 2048 (Glimmer was trained up to 4096). Mistral 5: fixed by its picture size |

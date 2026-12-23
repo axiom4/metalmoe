@@ -56,6 +56,7 @@ struct ink2_dspark {
     float *K[3], *V[3], *frnn;   // CPU path: per position [KV * D] per layer, the Markov state input [E]
     int n_ctx;
     float temp, min_p, top_p; int top_k; uint64_t seed;   // ink2_spec_next sampling (temp 0: greedy)
+    float acc; int pause, fixed;                           // how often a draft was right lately; plain steps to go; always n_draft drafts
     long n_steps, n_tok;                                   // verify steps, tokens they gave
 };
 int ink2_dspark_gpu_init(struct ink2_dspark *d);   // weights and context cache on the GPU; the target then feeds it

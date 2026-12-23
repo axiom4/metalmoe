@@ -10,7 +10,7 @@
 #define INK2_DSPARK_MAX 7
 typedef struct ink2_dspark ink2_dspark;
 // CPU: also makes ink2_step capture the taps the drafter reads. GPU (m after ink2_gpu_init): every ink2_eval_gpu then
-// feeds the drafter's context. Drafts per step: INK2_DRAFT (1-7, default 3). NULL on error.
+// feeds the drafter's context. Drafts per step: as many as pay, 0-3 (INK2_DRAFT=n: always n, 1-7). NULL on error.
 ink2_dspark *ink2_dspark_load(ink2 *m, const char *path);
 // CPU: after ink2_step evaluated the token at pos: its context K/V and Markov state, from the captured taps
 void ink2_dspark_ctx(ink2_dspark *d, int pos);

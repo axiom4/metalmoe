@@ -26,6 +26,8 @@
 #define NL 3
 #define BLK DS_BLK
 #define RANK DS_RANK
+#define ACC0 0.7f     // share of right drafts expected before any is checked
+#define PAUSE 128     // plain steps after drafts that did not pay, see drafts()
 static const int TAPS[4] = { 5, 23, 41, 48 };   // mtp_config.target_layer_ids: visit counts, 48 = the final norm output
 
 static void *xcalloc(size_t n) { void *p = calloc(n, 1); if (!p) { fprintf(stderr, "dspark: out of memory\n"); exit(1); } return p; }
@@ -106,8 +108,9 @@ ink2_dspark *ink2_dspark_load(ink2 *m, const char *path) {
     d->tok_norm = falloc(E); dequant_row(m->tok_norm.type, m->tok_norm.d, d->tok_norm, E);
     d->n_ctx = m->n_ctx;
     const char *nd = getenv("INK2_DRAFT");
-    // M5 Max, Inkling-2-Mini Q4_K_M: 3 drafts 1.42x, 7 drafts 0.89x (each verify token reads its own experts)
-    d->n_draft = nd && atoi(nd) >= 1 && atoi(nd) <= INK2_DSPARK_MAX ? atoi(nd) : 3;
+    d->fixed = nd && atoi(nd) >= 1 && atoi(nd) <= INK2_DSPARK_MAX;
+    d->n_draft = d->fixed ? atoi(nd) : 3;   // more never pay, see drafts()
+    d->acc = ACC0;
     m->n_taps = 4; memcpy(m->tap_ids, TAPS, sizeof TAPS);
     if (m->gpu) return ink2_dspark_gpu_init(d) ? NULL : d;   // shortcut: leaks d on this error path
     for (int l = 0; l < NL; l++) { d->K[l] = falloc((size_t)d->n_ctx * KD); d->V[l] = falloc((size_t)d->n_ctx * KD); }
@@ -235,9 +238,25 @@ static int32_t pick(ink2_dspark *d, const float *lg, int pos, float *buf) {
     return metalmoe_sample(buf, m->n_vocab, d->temp, d->min_p, d->top_k, d->top_p, d->seed, pos);
 }
 
+// How many drafts to try: the number that gives the most tokens for its time, if each is right with probability acc. A step with n
+// drafts takes about 1.1 + 0.5 n plain ones (M5 Max; each reads its own experts), so 60% must be right: on code about 80% are, on
+// English prose 50%, on Italian 20%. When none pays, PAUSE plain steps and another try.
+static int drafts(ink2_dspark *d) {
+    if (d->fixed) return d->n_draft;
+    if (d->pause) { d->pause--; return 0; }
+    int best = 0; float top = 1, sum = 1, q = 1;
+    for (int n = 1; n <= d->n_draft; n++) {
+        sum += q *= d->acc;
+        float gain = sum / (1.1f + 0.5f * n);
+        if (gain > top) top = gain, best = n;
+    }
+    if (!best) d->pause = PAUSE, d->acc = ACC0;
+    return best;
+}
 int ink2_spec_next(ink2_dspark *d, int32_t tok, int32_t out[INK2_DSPARK_MAX + 1]) {
     ink2 *m = d->m;
-    int P = m->n_past, n = d->n_draft < m->n_ctx - P - 1 ? d->n_draft : m->n_ctx - P - 1;
+    int P = m->n_past, n = drafts(d);
+    if (n > m->n_ctx - P - 1) n = m->n_ctx - P - 1;
     int32_t seq[BLK] = { tok };
     n = n > 0 ? ink2_dspark_draft(d, tok, P, n, seq + 1) : 0;
     const float *lg = ink2_verify_gpu(m, seq, n + 1);
@@ -247,10 +266,12 @@ int ink2_spec_next(ink2_dspark *d, int32_t tok, int32_t out[INK2_DSPARK_MAX + 1]
     do { out[k] = pick(d, lg + (size_t)k * m->n_vocab_pad, P + k + 1, buf); k++; } while (k <= n && out[k - 1] == seq[k]);
     free(buf);
     ink2_gpu_keep(m, P + k);
+    for (int i = 0; i < k && i < n; i++) d->acc += ((i < k - 1) - d->acc) / 16;   // the drafts checked: the wrong one is the last
     d->n_steps++; d->n_tok += k;
     return k;
 }
 void ink2_dspark_sampling(ink2_dspark *d, float temp, float min_p, int top_k, float top_p, uint64_t seed) {
     d->temp = temp; d->min_p = min_p; d->top_k = top_k; d->top_p = top_p; d->seed = seed;
+    d->acc = ACC0; d->pause = 0;   // another text
 }
 void ink2_dspark_stats(const ink2_dspark *d, long *steps, long *tokens) { *steps = d->n_steps; *tokens = d->n_tok; }
