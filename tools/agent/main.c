@@ -249,6 +249,7 @@ static int compact_at(void) { int left = C.ctx - C.max_out - 13000; return left 
 int conv_run(conv *cv) {
     int stop_hook_active = 0, cut = 0, shrunk = 0;
     for (;;) {
+        if (!cv->depth) session_save(&cv->msgs, &g_todos);   // each round: a closed window or a crash loses only the last one
         if (!cv->depth && cv->ctx_used > compact_at()) {
             tui_notice("The context is nearly full: compacting.");
             if (compact(cv, NULL, 1)) return -1;
@@ -963,6 +964,7 @@ static void usage(void) {
         "  --dangerously-skip-permissions   bypassPermissions\n"
         "  --selftest            run the built-in tests (no server)\n");
 }
+static void on_term(int s) { tools_cleanup(); tui_stop(); signal(s, SIG_DFL); raise(s); }   // a closed window, kill: no command stays behind
 int main(int argc, char **argv) {
     curl_global_init(CURL_GLOBAL_DEFAULT);
     config_load();
@@ -988,7 +990,7 @@ int main(int argc, char **argv) {
         prompt.n = 0; char t[65536]; size_t k;
         while ((k = fread(t, 1, sizeof t, stdin)) > 0) sb_put(&prompt, t, k);
     }
-    signal(SIGPIPE, SIG_IGN);
+    signal(SIGPIPE, SIG_IGN); signal(SIGTERM, on_term); signal(SIGHUP, on_term); signal(SIGINT, on_term);
     if (url) { free(C.base_url); C.base_url = xstrdup(url); }
     else {
         // the engine in this process; its log lines would draw over the screen: fd 2 goes to a file

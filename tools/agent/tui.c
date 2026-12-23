@@ -698,7 +698,6 @@ static void paste_files(void) {
 static void out(const char *s, size_t n) { while (n) { ssize_t k = write(1, s, n); if (k <= 0) return; s += k; n -= k; } }
 static void get_size(void) { struct winsize ws; if (!ioctl(1, TIOCGWINSZ, &ws) && ws.ws_col > 0) { W = ws.ws_col; H = ws.ws_row; } }
 static void on_winch(int s) { (void)s; winch = 1; }
-static void on_term(int s) { tui_stop(); signal(s, SIG_DFL); raise(s); }
 int tui_start(void) {
     if (!isatty(0) || !isatty(1)) return -1;
     setlocale(LC_CTYPE, "");
@@ -711,7 +710,7 @@ int tui_start(void) {
     // alternate screen, bracketed paste, mouse: buttons and drags (1002), SGR coordinates (1006)
     const char *s = "\x1b[?1049h\x1b[?2004h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[H\x1b[2J";
     out(s, strlen(s));
-    signal(SIGWINCH, on_winch); signal(SIGTERM, on_term); signal(SIGHUP, on_term);
+    signal(SIGWINCH, on_winch);
     get_size();
     tui_active = 1; todos_v = jarr();
     hist_load();

@@ -311,9 +311,10 @@ metalmoe_agent -c                             # continue the last session here; 
   `~/.metalmoe/commands/*.md` (`$ARGUMENTS`), subagents from `.metalmoe/agents/*.md` and `~/.metalmoe/agents/*.md`.
   Built in: `/help /clear /compact /resume /model /mode /permissions /mcp /hooks /agents /memory /context /todos
   /init /loop /status /exit`.
-- **Sessions**: saved after each turn in `~/.metalmoe/sessions/<directory>/<id>.json`. Near the window's end
-  (window − output limit − 13k) the conversation is summarized with the request the server recognizes as a compaction;
-  when it is already too long for that, the largest tool results are shortened first.
+- **Sessions**: saved after each round of tool calls, so closing the window loses at most the last one, in
+  `~/.metalmoe/sessions/<directory>/<id>.json`. Near the window's end (window − output limit − 13k) the conversation is
+  summarized with the request the server recognizes as a compaction; when it is already too long for that, the largest
+  tool results are shortened first.
 - Not done: notebooks, restoring files on rewind, OAuth for MCP servers.
 
 ## Source map

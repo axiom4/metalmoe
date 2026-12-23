@@ -177,6 +177,9 @@ int proc_spawn(pid_t *pid, char *const argv[], const char *cwd, char *const env[
     posix_spawn_file_actions_destroy(&fa); posix_spawnattr_destroy(&at);
     return e;
 }
+// the commands proc_run waits for: more than one when tui_pump, called from here, runs another
+static pid_t running[8]; static int nrunning;
+void proc_kill_all(void) { for (int i = 0; i < nrunning && i < 8; i++) kill(-running[i], SIGTERM); }
 int proc_run(char *const argv[], const char *cwd, const char *stdin_data, int timeout_ms, int merge_err, int want_fd3, proc_res *r) {
     memset(r, 0, sizeof *r);
     int pin[2], pout[2], perr[2], p3[2] = { -1, -1 };
@@ -191,6 +194,7 @@ int proc_run(char *const argv[], const char *cwd, const char *stdin_data, int ti
         sb_puts(merge_err ? &r->out : &r->err, strerror(e));
         return 0;
     }
+    running[nrunning++ & 7] = pid;
     signal(SIGPIPE, SIG_IGN);
     size_t nin = stdin_data ? strlen(stdin_data) : 0, sent = 0;
     if (nin) fcntl(pin[1], F_SETFL, O_NONBLOCK); else { close(pin[1]); pin[1] = -1; }
@@ -220,6 +224,7 @@ int proc_run(char *const argv[], const char *cwd, const char *stdin_data, int ti
         if (kill_at && !done && now_ms() > kill_at) { kill(-pid, SIGKILL); kill_at = now_ms() + 1e9; }
     }
     if (kill_at) kill(-pid, SIGKILL);   // what is left of its group
+    nrunning--;
     for (int i = 0; i < 4; i++) if (fds[i].fd >= 0) close(fds[i].fd);
     r->status = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
     for (int i = 0; i < 3; i++) if (!dst[i]->p) sb_put(dst[i], "", 0);

@@ -413,7 +413,8 @@ static tool_result t_kill(const jv *in, sb *disp) {
     sb_printf(disp, "Stopped %s", b->id);
     return ok(xasprintf("Shell %s stopped.", b->id));
 }
-void tools_cleanup(void) {
+void tools_cleanup(void) {   // also from a signal handler
+    proc_kill_all();
     for (int i = 0; i < NBG; i++) { bg_reap(&BG[i]); if (!BG[i].done) kill(-BG[i].pid, SIGTERM); unlink(BG[i].file); }
 }
 

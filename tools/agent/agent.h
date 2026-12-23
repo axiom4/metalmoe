@@ -39,6 +39,7 @@ typedef struct { int status, timed_out, interrupted; sb out, err, fd3; } proc_re
 int proc_spawn(pid_t *pid, char *const argv[], const char *cwd, char *const env[], int in, int out, int err, int f3);
 int proc_run(char *const argv[], const char *cwd, const char *stdin_data, int timeout_ms, int merge_err, int want_fd3, proc_res *r);
 void proc_res_free(proc_res *r);
+void proc_kill_all(void);   // the commands proc_run waits for (this process ends)
 
 // ---------- configuration ----------
 enum { MODE_DEFAULT, MODE_ACCEPT_EDITS, MODE_PLAN, MODE_BYPASS, NMODES };
