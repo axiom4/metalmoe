@@ -301,7 +301,8 @@ metalmoe_agent -c                             # continue the last session here; 
   nor `.mcp.json`, is read. Project settings can run hooks and MCP servers: open only projects you trust.
 - **Hooks**: PreToolUse, PostToolUse, UserPromptSubmit, Stop, SubagentStop, PreCompact, SessionStart, SessionEnd;
   commands get the event as JSON on stdin; exit 2 blocks (stderr goes to the model), and JSON output with
-  `decision`, `continue`, `hookSpecificOutput.permissionDecision` or `additionalContext` is honored.
+  `decision`, `continue`, `hookSpecificOutput.permissionDecision` or `additionalContext` is honored. A hook's `allow`
+  answers the question in the user's place; a `deny` rule stands.
 - **MCP**: stdio and streamable HTTP servers (no OAuth), from `mcpServers` in the settings; `/mcp` lists them.
 - **Memory and commands**: `AGENTS.md`, `CLAUDE.md` and `.metalmoe/AGENTS.md` from the root down to the working
   directory, and `~/.metalmoe/AGENTS.md`; custom slash commands from `.metalmoe/commands/*.md` and

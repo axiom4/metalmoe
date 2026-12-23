@@ -863,6 +863,13 @@ static int selftest(void) {
     jset(&hk, "PreToolUse", hl); jset(&C.settings, "hooks", hk);
     r = tool_run(&cv, "Write", &w, 0); CHECK(r.is_error && strstr(r.text, "no edits here"), "blocking hook"); free(r.text);
     r = tool_run(&cv, "Read", &rd, 0); CHECK(!r.is_error, "hook matcher"); free(r.text);
+    // a hook that allows answers the question, and leaves a deny rule standing
+    one = jobj(); jset(&one, "command", jstrv("echo '{\"hookSpecificOutput\": {\"permissionDecision\": \"allow\"}}'"));
+    hs = jarr(); jappend(&hs, one); grp = jobj(); jset(&grp, "hooks", hs); hl = jarr(); jappend(&hl, grp); hk = jobj(); jset(&hk, "PreToolUse", hl); jset(&C.settings, "hooks", hk);
+    C.mode = MODE_DEFAULT; set_rules(NULL, "Bash(touch no:*)");
+    jset(&b, "command", jstrv("touch yes")); r = tool_run(&cv, "Bash", &b, 0); CHECK(!r.is_error, "a hook allows"); free(r.text);
+    jset(&b, "command", jstrv("touch no")); r = tool_run(&cv, "Bash", &b, 0); CHECK(r.is_error && strstr(r.text, "denied"), "a hook and a deny rule"); free(r.text);
+    set_rules(NULL, NULL); jset(&C.settings, "hooks", jobj());
     jfree(&w); jfree(&e); jfree(&rd); jfree(&b); jfree(&g); jfree(&gr);
     char *rm = xasprintf("rm -rf '%s'", dir); if (system(rm)) {} free(rm); free(fp);
     fprintf(stderr, fails ? "%d FAILED\n" : "OK\n", fails);

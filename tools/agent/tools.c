@@ -649,7 +649,7 @@ tool_result tool_run(conv *cv, const char *name, const jv *input, int depth) {
     jfree(&hin);
     char why[256];
     int perm = perm_check(name, input, why, sizeof why);
-    if (h.decision && !strcmp(h.decision, "allow")) perm = PERM_ALLOW;
+    if (h.decision && !strcmp(h.decision, "allow") && perm == PERM_ASK) perm = PERM_ALLOW;   // it answers for the user; a deny rule stands
     if (h.decision && !strcmp(h.decision, "ask") && perm == PERM_ALLOW) perm = PERM_ASK;
     if (h.block || (h.decision && !strcmp(h.decision, "deny"))) {
         r = fail("Blocked by a PreToolUse hook: %s", h.reason ? h.reason : "no reason given");
