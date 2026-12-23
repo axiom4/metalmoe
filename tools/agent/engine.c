@@ -52,8 +52,12 @@ int engine_start(const char *name) {
         model = xasprintf("%s/models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf", root);
         snap = xasprintf("%s/.cache/metalmoe-glimmer", home);
         if (!strcmp(C.model, "local")) { free(C.model); C.model = xstrdup("glimmer"); }
+    } else if (!strcmp(name, "mistral")) {   // experts from the file through the cache; no drafter, no ablation edit
+        model = xasprintf("%s/models/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf", root);
+        snap = xasprintf("%s/.cache/metalmoe-mistral", home);
+        if (!strcmp(C.model, "local")) { free(C.model); C.model = xstrdup("mistral"); }
     } else if (strstr(name, ".gguf")) model = abs_path(name);   // any GGUF the engine reads, no MTP
-    else { snprintf(err, sizeof err, "unknown model %s: qwen, inkling, qwen-ablated, inkling-ablated, glimmer or a .gguf path", name); free(root); return -1; }
+    else { snprintf(err, sizeof err, "unknown model %s: qwen, inkling, qwen-ablated, inkling-ablated, glimmer, mistral or a .gguf path", name); free(root); return -1; }
     free(root);
     struct stat st;
     if (stat(model, &st)) { snprintf(err, sizeof err, "model file not found: %s", model); return -1; }

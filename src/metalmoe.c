@@ -199,18 +199,8 @@ static void load_loop(metalmoe *m) {
 
 metalmoe *metalmoe_load(const char *path, int n_ctx) {
     metalmoe *m = calloc(1, sizeof *m);
-    if (gguf_open(&m->shard[0], path)) { fprintf(stderr, "cannot open %s\n", path); return NULL; }
-    m->n_shards = 1;
-    const gkv *sc = gguf_find(&m->shard[0], "split.count");
+    if (!(m->n_shards = gguf_open_all(m->shard, MAX_SHARDS, path))) return NULL;
     need(n_ctx > 0, "n_ctx");
-    if (sc && sc->v.u > 1) {                       // …-00001-of-0000N.gguf -> open siblings
-        const char *p = strstr(path, "-00001-of-");
-        if (!p) { fprintf(stderr, "split model: pass the -00001-of- shard\n"); return NULL; }
-        for (int i = 2; i <= (int)sc->v.u && i <= MAX_SHARDS; i++) {
-            char sp[1024]; snprintf(sp, sizeof sp, "%.*s-%05d%s", (int)(p - path), path, i, p + 6);
-            if (gguf_open(&m->shard[m->n_shards++], sp)) { fprintf(stderr, "cannot open %s\n", sp); return NULL; }
-        }
-    }
     #define A "qwen4exp."
     m->n_layer = kv_u(m, A "block_count"); m->n_embd = kv_u(m, A "embedding_length");
     m->n_head = kv_u(m, A "attention.head_count"); m->n_head_kv = kv_u(m, A "attention.head_count_kv");

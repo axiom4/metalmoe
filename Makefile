@@ -12,12 +12,12 @@ HEADERS := $(wildcard include/*.h) $(B)/kernels_src.h
 # #line keeps compiler errors pointing at the original file.
 KERNELS := src/kernels/common.metal include/gpu_params.h src/kernels/matmul.metal src/kernels/norm_hc.metal \
            src/kernels/deltanet.metal src/kernels/attention.metal src/kernels/indexer.metal src/kernels/moe.metal \
-           src/kernels/ple.metal src/kernels/mtp.metal src/kernels/inkling2.metal src/kernels/dspark.metal
+           src/kernels/ple.metal src/kernels/mtp.metal src/kernels/inkling2.metal src/kernels/dspark.metal src/kernels/mistral5.metal
 
 # engine tests: GPU vs CPU, blocked vs token-by-token, small blocks, long-context decode, sparse vs masked attention
 ENGINE_TESTS := gpu_test gpu_bench prefill_test block_test decode_long sparse_cmp split_bench mtp_test spec_test ctx_test recover_test qsa_test sample_test ecache_test snap_test
 # tests against llama.cpp
-REF_TESTS := tok_test logits_test ref_prefill_test vision_test ink2_logits_test glim_logits_test
+REF_TESTS := tok_test logits_test ref_prefill_test vision_test ink2_logits_test glim_logits_test mi5_logits_test
 
 all: $(B)/gguf_dump $(B)/expert_stats $(B)/ppl $(B)/metalmoe_server $(B)/metalmoe_agent $(B)/gguf_test $(B)/attn_kernel_test $(B)/quant_test $(B)/ink2_gpu_test $(addprefix $(B)/,$(ENGINE_TESTS) $(REF_TESTS))
 
@@ -56,7 +56,7 @@ $(B)/logits_test $(B)/ref_prefill_test: $(B)/%: tests/%.c $(ENGINE) $(HEADERS)
 # Inkling 2: CPU reference vs llama.cpp (tokens and logits)
 INK2 := src/gguf.c src/tokenizer.c src/quant.c src/inkling2.c
 # Inkling 2 needs the Qwen4 engine files for the shared pipelines and matmul helpers of its Metal path
-INK2_GPU := $(ENGINE) src/inkling2.c src/inkling2_metal.m src/ink2_dspark.c src/glimmer.m
+INK2_GPU := $(ENGINE) src/inkling2.c src/inkling2_metal.m src/ink2_dspark.c src/glimmer.m src/mistral5.m
 $(B)/ink2_logits_test: tests/ink2_logits_test.c $(INK2_GPU) $(HEADERS)
 	cc $(CFLAGS) $(INK2_GPU) $< $(REF) $(METAL) -o $@
 # Inkling 2 Metal path vs its CPU reference
@@ -64,6 +64,9 @@ $(B)/ink2_gpu_test: tests/ink2_gpu_test.c $(INK2_GPU) $(HEADERS)
 	cc $(CFLAGS) $(INK2_GPU) $< $(METAL) -o $@
 # Muse Glimmer Metal path vs llama.cpp (tokens and logits)
 $(B)/glim_logits_test: tests/glim_logits_test.c $(INK2_GPU) $(HEADERS)
+	cc $(CFLAGS) $(INK2_GPU) $< $(REF) $(METAL) -o $@
+# Mistral 5 Metal path vs llama.cpp (tokens and logits); needs a llama.cpp that knows nemochonk
+$(B)/mi5_logits_test: tests/mi5_logits_test.c $(INK2_GPU) $(HEADERS)
 	cc $(CFLAGS) $(INK2_GPU) $< $(REF) $(METAL) -o $@
 # Anthropic Messages API for Claude Code, Qwen4 or Inkling 2 (metalmoe_server --selftest: no model)
 $(B)/metalmoe_server: tools/metalmoe_server.c $(INK2_GPU) $(HEADERS)

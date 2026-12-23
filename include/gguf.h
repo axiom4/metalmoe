@@ -28,6 +28,9 @@ typedef struct {
 } gguf;
 
 int gguf_open(gguf *g, const char *path);
+// the file at path into g[0] and, for a split model (path is its ...-00001-of-0000N.gguf), the others after it; returns
+// how many, 0 on error (printed)
+int gguf_open_all(gguf *g, int max, const char *path);
 const gkv *gguf_find(const gguf *g, const char *key);
 const gtensor *gguf_tensor(const gguf *g, const char *name);
 uint64_t gguf_tensor_nbytes(const gtensor *t);

@@ -68,6 +68,7 @@ MVG_KERNEL(mvg_q6_K, chunk_q6_K, (p.n_in / 256) * 210)
 MVG_KERNEL(mvg_bf16, chunk_bf16, p.n_in * 2)
 MVG_KERNEL(mvg_f32, chunk_f32, p.n_in * 4)
 MVG_KERNEL(mvg_nvfp4, chunk_nvfp4, (p.n_in / 64) * 36)
+MVG_KERNEL(mvg_mxfp4, chunk_mxfp4, (p.n_in / 32) * 17)
 MV_KERNEL(mv_q8_0, chunk_q8_0, (p.n_in / 32) * 34, 4)
 MV_KERNEL(mv8_q8_0, chunk_q8_0, (p.n_in / 32) * 34, MV_MAX_T)
 MV_KERNEL(mv_q4_K, chunk_q4_K, (p.n_in / 256) * 144, 4)
@@ -86,6 +87,8 @@ MV_KERNEL(mv_f32, chunk_f32, p.n_in * 4, 4)
 MV_KERNEL(mv8_f32, chunk_f32, p.n_in * 4, MV_MAX_T)
 MV_KERNEL(mv_nvfp4, chunk_nvfp4, (p.n_in / 64) * 36, 4)
 MV_KERNEL(mv8_nvfp4, chunk_nvfp4, (p.n_in / 64) * 36, MV_MAX_T)
+MV_KERNEL(mv_mxfp4, chunk_mxfp4, (p.n_in / 32) * 17, 4)
+MV_KERNEL(mv8_mxfp4, chunk_mxfp4, (p.n_in / 32) * 17, MV_MAX_T)
 
 // scales and mins of chunks 2k and 2k + 1 of the superblock whose first 16 bytes are h; returns (d, dmin) (as q4k_scale)
 static inline float2 q4k_scales(uint4 h, uint k, thread float2 &s, thread float2 &m) {
@@ -194,6 +197,7 @@ MM_KERNEL(mm_q6_K, dq_q6_K)
 MM_KERNEL(mm_bf16, dq_bf16)
 MM_KERNEL(mm_f32,  dq_f32)
 MM_KERNEL(mm_nvfp4, dq_nvfp4)
+MM_KERNEL(mm_mxfp4, dq_mxfp4)
 
 // ---------------------------------------------------------------- matmul, half activations read from device (Metal 4 matmul2d)
 // X: half rows of n_in, packed: dense row t = column t; list mode: expert e's entries are rows I[offs_off + e] + c.
@@ -233,6 +237,7 @@ kernel void mh(device const uchar *W [[buffer(0)]], device float *A [[buffer(1)]
             else if (QT == 13) dq_q5_K(row, k0 / 32, ah, y);
             else if (QT == 14) dq_q6_K(row, k0 / 32, ah, y);
             else if (QT == 30) dq_bf16(row, k0 / 32, ah, y);
+            else if (QT == 39) dq_mxfp4(row, k0 / 32, ah, y);
             else if (QT == 40) dq_nvfp4(row, k0 / 32, ah, y);
             else dq_f32(row, k0 / 32, ah, y);
         }
@@ -254,7 +259,7 @@ MH(64, 10, "mh64_q2_K") MH(128, 10, "mh128_q2_K") MH(64, 11, "mh64_q3_K") MH(64,
 MH(128, 11, "mh128_q3_K") MH(128, 13, "mh128_q5_K") MH(128, 14, "mh128_q6_K")
 MH(64, 8, "mh64_q8_0")  MH(64, 12, "mh64_q4_K")  MH(64, 30, "mh64_bf16")  MH(64, 0, "mh64_f32")
 MH(128, 8, "mh128_q8_0") MH(128, 12, "mh128_q4_K") MH(128, 30, "mh128_bf16") MH(128, 0, "mh128_f32")
-MH(64, 40, "mh64_nvfp4") MH(128, 40, "mh128_nvfp4")
+MH(64, 40, "mh64_nvfp4") MH(128, 40, "mh128_nvfp4") MH(64, 39, "mh64_mxfp4") MH(128, 39, "mh128_mxfp4")
 
 // mh for dense q4_K weights (Muse Glimmer): 64 x 64 weight tiles, each thread using both nibbles of the 16 bytes it
 // reads, so half the loads and barriers. The cost hardly depends on the columns up to 32 (dequantizing dominates).

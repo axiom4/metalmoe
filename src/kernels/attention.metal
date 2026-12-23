@@ -5,6 +5,8 @@ static inline bool qsa_keep(constant ATT &p, device const uint *srow, uint pos, 
     uint nv = (pos + 1) / p.kpool, j = k / p.kpool;
     return !p.use_sel || nv <= p.top_pools || j >= nv || ((srow[j >> 5] >> (j & 31)) & 1);
 }
+// the output gate of element i of att (gate_off ~0u: none)
+static inline float att_gate(device const float *A, constant ATT &p, ulong i) { return p.gate_off == ~0u ? 1.0f : sigm(A[p.gate_off + i]); }
 // Bits of word w (pools 32w .. 32w+31) for pools j < n.
 static inline uint bits_lt(uint w, uint n) { return n <= 32 * w ? 0u : n >= 32 * w + 32 ? ~0u : (1u << (n - 32 * w)) - 1; }
 // K/V cache rows [NKV * D] per position: half, or (Q8, METALMOE_KV=q8) q8_0 blocks of 32 values (half scale, 32 int8).
@@ -157,7 +159,7 @@ kernel void attn_t(device float *A [[buffer(0)]], device const uchar *kc [[buffe
     if (p.n_split == 1)
         for (uint i = 0; i < per; i++) {
             uint d = lane + 32 * i;
-            A[p.att_off + t * QD + h * D + d] = acc[i] / l * sigm(A[p.gate_off + t * QD + h * D + d]);
+            A[p.att_off + t * QD + h * D + d] = acc[i] / l * att_gate(A, p, t * QD + h * D + d);
         }
     else {   // partial [t][h][split][D + 2]: acc, then m and l
         device float *o = A + p.part_off + ((ulong)(t * p.NH + h) * p.n_split + s_id) * (D + 2);
@@ -208,7 +210,7 @@ kernel void attn_merge(device float *A [[buffer(0)]], constant ATT &p [[buffer(3
         o += w * q[d]; l += w * q[D + 1];
     }
     ulong i = (ulong)t * p.NH * D + h * D + d;
-    A[p.att_off + i] = o / l * sigm(A[p.gate_off + i]);
+    A[p.att_off + i] = o / l * att_gate(A, p, i);
 }
 
 // Flash attention on the tensor units (prefill). Threadgroup g: kv head kh = g % NKV, FA_BQ rows = QT tokens x G q heads.
@@ -218,7 +220,7 @@ kernel void attn_merge(device float *A [[buffer(0)]], constant ATT &p [[buffer(3
 #define FA_BK 32
 // SP = false: every key up to the last token of the group, K/V tiles read straight from the cache.
 // SP = true (QSA past top_k): only the pools any of the group's tokens selected (or sees densely, or has in its tail),
-// 8 pools = 32 keys per tile, their K then V rows gathered into threadgroup memory; each row still masks its own selection.
+// 32 keys per tile (8 pools of 4), their K then V rows gathered into threadgroup memory; each row still masks its own selection.
 // Q8: the K/V tiles are gathered (dequantized) into threadgroup memory as in SP.
 // D: head dim. n_swa > 0: keys from the window start of the group's first token, each row masks its own window.
 template <bool SP, bool Q8, int D>
@@ -303,7 +305,7 @@ kernel void fa_t(device float *A [[buffer(0)]], device const uchar *kc [[buffer(
         for (uint k0 = p.n_swa && p.pos0 + t0 + 1 > p.n_swa ? p.pos0 + t0 + 1 - p.n_swa : 0; k0 < n_max; k0 += FA_BK) tile(k0, (int)min((uint)FA_BK, n_max - k0));
     } else {
         // union of the pools the group's tokens attend, walked in pool order, 8 pools per tile
-        uint kp = p.kpool, npool = (n_max + kp - 1) / kp, pend[8], np = 0;
+        uint kp = p.kpool, npool = (n_max + kp - 1) / kp, pend[FA_BK], np = 0, full = FA_BK / kp;   // pools per tile
         auto flush = [&](uint n) {
             if (tid < n * kp) kpos[tid] = pend[tid / kp] * kp + tid % kp;
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -318,7 +320,7 @@ kernel void fa_t(device float *A [[buffer(0)]], device const uchar *kc [[buffer(
             }
             while (u) {
                 pend[np++] = 32 * w + ctz(u); u &= u - 1;
-                if (np == 8) { flush(8); np = 0; }
+                if (np == full) { flush(np); np = 0; }
             }
         }
         if (np) flush(np);
@@ -331,7 +333,7 @@ kernel void fa_t(device float *A [[buffer(0)]], device const uchar *kc [[buffer(
         uint d = id[0], row = id[1];
         if (row >= rows) continue;
         ulong o = (ulong)(t0 + row / G) * QD + (kh * G + row % G) * D + d;
-        A[p.att_off + o] = cO[i] * rs[row] * sigm(A[p.gate_off + o]);
+        A[p.att_off + o] = cO[i] * rs[row] * att_gate(A, p, o);
     }
 }
 #define FA(SP, Q8, D, NAME) template [[host_name(NAME)]] kernel void fa_t<SP, Q8, D>(device float *, device const uchar *, \

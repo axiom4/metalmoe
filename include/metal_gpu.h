@@ -16,10 +16,12 @@ extern int att_split_keys, att_split_max;   // about this many keys per split, a
     X(router_topk) X(moe_lists) X(moe_offs) X(swiglu) X(moe_sum) X(ple_gate) X(ple_conv) \
     X(embed_q8_0) X(mtp_concat) X(argmax_row) X(attn_prep_q8) X(attn_q8) X(fa_q8) X(fa_sparse_q8) X(fa_d128) X(mv1_q4_K) X(mvg1_q4_K) X(mq32_q4_K) X(mq64_q4_K) X(mq128_q4_K) X(attn1) X(glim_post) \
     X(ink_rms) X(ink_mix) X(ink_ctrl) X(ink_conv) X(ink_qk) X(ink_attn) X(ink_attn_dec) X(ink_attn_comb) X(ink_fa) X(ink_resid) X(ink_copy) X(ink_router) X(ink_situ) X(ink_moe_sum) \
-    X(ds_mix) X(ds_kv) X(ds_qk) X(ds_attn) X(ds_comb) X(ds_silu) X(ds_joint) X(ds_gru) X(ds_z)
+    X(ds_mix) X(ds_kv) X(ds_qk) X(ds_attn) X(ds_comb) X(ds_silu) X(ds_joint) X(ds_gru) X(ds_z) \
+    X(m5_res) X(m5_ln) X(m5_act) X(m5_kv) X(m5_ikey) X(m5_score) X(m5_score1) X(m5_select) X(m5_router) X(m5_moe_sum) X(m5_gdp_in) X(m5_gdp_rule) X(m5_gdp_prep) X(m5_gdp_chunk) X(m5_gdp_norm)
 
-enum { WT_Q8_0, WT_Q4_K, WT_BF16, WT_F32, WT_Q3_K, WT_Q5_K, WT_Q6_K, WT_Q2_K, WT_NVFP4, WT_N };   // weight types with GPU matmuls: index into the pipeline arrays
+enum { WT_Q8_0, WT_Q4_K, WT_BF16, WT_F32, WT_Q3_K, WT_Q5_K, WT_Q6_K, WT_Q2_K, WT_NVFP4, WT_MXFP4, WT_N };   // weight types with GPU matmuls: index into the pipeline arrays
 
+#define PAGE 16384ULL
 typedef id<MTLComputePipelineState> kpipe;
 typedef struct { id<MTLBuffer> buf; const uint8_t *base; size_t len; } wchunk;   // no-copy window of the GGUF mmap
 // offsets (floats) of one layer's small f32 weights in S
@@ -36,7 +38,7 @@ typedef struct {
     int kv_q8; size_t kv_rb;  // K/V cache rows: q8_0 (METALMOE_KV=q8) or half; bytes per position
 
     // weights
-    wchunk ch[64]; int nch;   // the big ones, read in place from the mmap
+    wchunk ch[256]; int nch;   // the big ones, read in place from the mmap
     id<MTLBuffer> S;          // small f32 ones (norms, conv kernels, dt, A), copied; so[] and s_out_norm index it
     soffs so[MAX_LAYERS]; uint32_t s_out_norm, s_enorm, s_hnorm, s_head_norm;   // the last three: MTP
 
@@ -89,5 +91,18 @@ typedef struct ecache ecache;
 size_t ecache_bytes(void);                         // METALMOE_EXPERT_CACHE_GB, 0: off
 int ecache_is_expert(const metalmoe *m, const void *d);   // a routed-expert tensor of a main layer
 void ecache_init(gpu *g, metalmoe *m);                // after the I buffer exists
+// The cache of any model: n_layer MoE layers of NE experts, nm <= 3 matrices of mb bytes each, tensor k of layer il at
+// off[il][k] of file fd[il][k]. bytes 1: sized to the free memory. scan: prefill blocks that go through more experts
+// than fit evict the slots used last instead of first, so part of the experts stays cached from block to block.
+// pending: bytes of the weights and buffers whose memory is not taken yet, left out of the automatic size. nocache: the
+// reads bypass the page cache (experts much larger than the memory would only push everything else out of it).
+typedef struct { int n_layer, NE, nm, scan, nocache; size_t mb, pending; int fd[MAX_LAYERS][3]; int64_t off[MAX_LAYERS][3]; } ecache_src;
+void ecache_start(gpu *g, const ecache_src *s, size_t bytes);
+// matrix mat of layer il's experts: its byte offset in a slot of g->pool, and the bytes from slot to slot
+uint64_t ecache_at(const gpu *g, int il, int mat, uint64_t *stride);
+// ecache_handshake in two halves: the loader thread starts at the signal, the GPU goes on until the wait
+uint64_t ecache_signal(gpu *g, id<MTLCommandBuffer> cb, int il, int n, int pf);
+void ecache_wait(gpu *g, id<MTLCommandBuffer> cb, uint64_t r);
 id<MTLComputeCommandEncoder> ecache_handshake(gpu *g, id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> e, int il, int n, int pf);
 void ecache_release(gpu *g);
+void ecache_stats(const gpu *g, uint64_t *hits, uint64_t *loads, int *slots);

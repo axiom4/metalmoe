@@ -19,6 +19,7 @@ size_t row_bytes(uint32_t t, int64_t n) {
     case T_Q4_K: return n / 256 * 144;
     case T_Q5_K: return n / 256 * 176;
     case T_Q6_K: return n / 256 * 210;
+    case T_MXFP4: return n / 32 * 17;
     case T_NVFP4: return n / 64 * 36;
     }
     return 0;
@@ -47,6 +48,12 @@ void dequant_row(uint32_t t, const void *src, float *y, int64_t n) {
         for (int64_t b = 0; b < n / 32; b++, p += 34) {
             float d = f16(p); const int8_t *q = (const int8_t *)(p + 2);
             for (int j = 0; j < 32; j++) *y++ = d * q[j];
+        }
+        return;
+    case T_MXFP4:   // 32 values: a power-of-two scale (E8M0, halved: the table is doubled), then 16 bytes of E2M1 pairs (j, j + 16)
+        for (int64_t b = 0; b < n / 32; b++, p += 17, y += 32) {
+            float d = ldexpf(1.0f, p[0] - 128);
+            for (int j = 0; j < 16; j++) { y[j] = d * FP4[p[1 + j] & 15]; y[j + 16] = d * FP4[p[1 + j] >> 4]; }
         }
         return;
     case T_NVFP4:   // 64 values: 4 E4M3 scales (one per 16), then 32 bytes of E2M1 pairs (j, j + 8) per 16
@@ -162,7 +169,7 @@ float dot_row(uint32_t t, const void *row, const float *x, int64_t n) {
         }
         return s;
     default: {
-        float tmp[256];   // f16 / bf16 / iq4_nl / nvfp4 / q2_K-q6_K: dequant in 256-element chunks (rows are whole blocks)
+        float tmp[256];   // f16 / bf16 / iq4_nl / mxfp4 / nvfp4 / q2_K-q6_K: dequant in 256-element chunks (rows are whole blocks)
         for (int64_t i = 0; i < n; i += 256) {
             int64_t c = n - i < 256 ? n - i : 256;
             dequant_row(t, p + row_bytes(t, i), tmp, c);

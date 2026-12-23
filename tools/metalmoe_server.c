@@ -11,13 +11,14 @@
 // differently, or a history changed after them. The last NSTASH long prefixes are kept with their K/V rows:
 // conversations left for another one (Claude Code's short side requests do not cost the main one its prefill) and
 // the system prompt with the tools, also on disk with -s (a new session, even after a restart, starts after it).
-// The model is Qwen4 (metalmoe) or Inkling 2 (inkling2_loop), told apart by the GGUF's architecture; Inkling has its
+// The model is Qwen4 (metalmoe), Muse Glimmer, Mistral 5 or Inkling 2 (inkling2_loop), told apart by the GGUF's architecture; Inkling has its
 // own template (render_ink) and output format (advance_ink), no images, and for speculative decoding its DSpark
 // drafter (Inkling-2-Mini's mtp.safetensors) in place of the MTP GGUF.
 #include "metalmoe.h"
 #include "inkling2.h"
 #include "ink2_dspark.h"
 #include "glimmer.h"
+#include "mistral5.h"
 #include "gpu_params.h"
 #include "vision.h"
 #include "json.h"
@@ -195,11 +196,14 @@ static const jv *web_tool(const jv *tools) {
 
 static int g_ink;    // the model is Inkling 2
 static int g_glim;   // the model is Muse Glimmer
+static int g_mi5;    // the model is Mistral 5
 static void render_ink(rnd *r, const jv *req, const char *effort);
 static void render_glim(rnd *r, const jv *req, const char *effort);
+static void render_mi5(rnd *r, const jv *req, const char *effort);
 static void render(rnd *r, const jv *req, const char *effort) {
     if (g_ink) { render_ink(r, req, effort); return; }
     if (g_glim) { render_glim(r, req, effort); return; }
+    if (g_mi5) { render_mi5(r, req, effort); return; }
     const jv *tools = jget(req, "tools"), *msgs = jget(req, "messages"), *sys = jget(req, "system");
     ctl(r, "<|im_start|>system\nReasoning effort is set to "); ctl(r, effort); ctl(r, ".");
     int nt = 0;
@@ -580,6 +584,154 @@ static void render_glim(rnd *r, const jv *req, const char *effort) {
     flush(r);
 }
 
+// ---------- Mistral 5: the GGUF's chat template ([INST] user [/INST] [THINK] reasoning [/THINK] text [TOOL_CALLS] ... </s>) ----------
+// [/INST] and </s> are written when the turn's run of messages is over: messages in a row of one role are one turn.
+static void mi5_close(rnd *r, int *turn, int next) {
+    if (*turn && *turn != next) ctl(r, *turn == 1 ? "[/INST]" : "</s>");
+    *turn = next;
+}
+static void mi5_result(rnd *r, const char *s, size_t n) { ctl(r, "[TOOL_RESULTS]"); dat(r, s, n); ctl(r, "[/TOOL_RESULTS]"); }
+// a user turn's or a tool result's content, but for its tool_result blocks: text joined, a blank line before it if the turn has
+// some already (*text)
+static void mi5_content(rnd *r, const jv *c, int *text) {
+    int sep = *text, whole = c && c->t == J_STR;
+    for (int b = 0; c && b < (whole ? 1 : c->t == J_ARR ? c->n : 0); b++) {
+        const char *ty = whole ? "text" : jgets(&c->a[b], "type");
+        if (!ty || !strcmp(ty, "tool_result")) continue;
+        jv one = { .t = J_ARR, .n = 1, .a = whole ? NULL : &c->a[b] };
+        sb s = {0}; glim_text(whole ? c : &one, &s);
+        if (s.n) { if (sep) dat(r, "\n\n", 2); dat(r, s.p, s.n); sep = 0; *text = 1; }
+        free(s.p);
+    }
+}
+static int has_block(const jv *c, const char *type) {   // the content has a block of the type, or, NULL, one that is no tool result
+    for (int b = 0; c && c->t == J_ARR && b < c->n; b++) {
+        const char *ty = jgets(&c->a[b], "type"), *x = jgets(&c->a[b], "text");
+        if (ty && (type ? !strcmp(ty, type) : strcmp(ty, "tool_result") && (strcmp(ty, "text") || (x && *x)))) return 1;
+    }
+    return !type && c && c->t == J_STR && c->len;
+}
+static const char *mi5_id(const jv *blk, const char *type, const char *key) {   // of a tool_use or tool_result block, else NULL
+    const char *ty = jgets(blk, "type");
+    return ty && !strcmp(ty, type) ? jgets(blk, key) : NULL;
+}
+// the tool results of a message, in the order of the calls of messages a0 .. a1, then those of no call
+static void mi5_results(rnd *r, const jv *c, const jv *msgs, int a0, int a1) {
+    for (int j = a0; j <= a1 + 1; j++) {
+        const jv *calls = j <= a1 ? jget(&msgs->a[j], "content") : NULL;
+        for (int k = 0; k < (j > a1 ? 1 : calls && calls->t == J_ARR ? calls->n : 0); k++) {
+            const char *id = j <= a1 ? mi5_id(&calls->a[k], "tool_use", "id") : NULL;
+            for (int b = 0; (id || j > a1) && b < c->n; b++) {
+                const char *ty = jgets(&c->a[b], "type"), *tid = mi5_id(&c->a[b], "tool_result", "tool_use_id");
+                int hit = id ? tid && !strcmp(tid, id) : ty && !strcmp(ty, "tool_result");
+                for (int m = a0; hit && !id && tid && m <= a1; m++) {
+                    const jv *mc = jget(&msgs->a[m], "content");
+                    for (int q = 0; mc && mc->t == J_ARR && q < mc->n; q++) { const char *x = mi5_id(&mc->a[q], "tool_use", "id"); hit &= !x || strcmp(x, tid); }
+                }
+                if (!hit) continue;
+                int text = 0;
+                ctl(r, "[TOOL_RESULTS]"); mi5_content(r, jget(&c->a[b], "content"), &text); ctl(r, "[/TOOL_RESULTS]");
+            }
+        }
+    }
+}
+// the run of assistant messages from i on: *end, its last one; returns the last with text if none thinks (that text loses its
+// trailing spaces), else -1
+static int mi5_run(const jv *msgs, int i, int *end) {
+    int strip = -1, think = 0;
+    for (*end = i; i < msgs->n; i++) {
+        const jv *c = jget(&msgs->a[i], "content"); const char *role = jgets(&msgs->a[i], "role");
+        if (!role) continue;
+        if (strcmp(role, "assistant")) break;
+        *end = i;
+        if (c && c->t == J_STR && c->len) strip = i;
+        for (int b = 0; c && c->t == J_ARR && b < c->n; b++) {
+            const char *x = jgets(&c->a[b], "text"), *th = jgets(&c->a[b], "thinking");
+            think |= th && *th;
+            if (x && *x) strip = i;
+        }
+    }
+    return think ? -1 : strip;
+}
+static void render_mi5(rnd *r, const jv *req, const char *effort) {
+    const jv *tools = jget(req, "tools"), *msgs = jget(req, "messages"), *sys = jget(req, "system");
+    sb s = {0};
+    ctl(r, "<s>");
+    sys_text(sys, &s);
+    if (s.n) { ctl(r, "[SYSTEM_PROMPT]"); dat(r, s.p, s.n); ctl(r, "[/SYSTEM_PROMPT]"); }
+    flush(r); r->sys_end = r->n;
+    int turn = 0, sep = 0, first = 1;   // turn: 1 user, 2 assistant; sep: the turn already has text
+    int a0 = 0, a1 = -1, strip = -1;    // the last run of assistant messages, see mi5_run
+    for (int i = 0; msgs && msgs->t == J_ARR && i < msgs->n; i++) {
+        if (i) { flush(r); if (!(r->bnd = realloc(r->bnd, (r->nb + 1) * sizeof *r->bnd))) abort(); r->bnd[r->nb++] = r->n; }
+        const jv *msg = &msgs->a[i], *c = jget(msg, "content");
+        const char *role = jgets(msg, "role");
+        if (!role) continue;
+        if (!strcmp(role, "system") || !strcmp(role, "developer")) {   // Claude Code's hook and budget notes
+            s.n = 0; content_text(c, &s);
+            if (s.n) { mi5_close(r, &turn, 0); ctl(r, "[SYSTEM_PROMPT]"); dat(r, s.p, s.n); ctl(r, "[/SYSTEM_PROMPT]"); }
+        } else if (!strcmp(role, "user")) {   // tool results first, in the order of the calls, then the text
+            if (has_block(c, "tool_result")) {
+                mi5_close(r, &turn, 0);
+                mi5_results(r, c, msgs, a0, a1);
+            }
+            if (!has_block(c, NULL)) continue;
+            if (first) {   // the tools and the settings go before the first user turn
+                first = 0;
+                mi5_close(r, &turn, 0);
+                sb js = {0};
+                for (int k = 0; tools && tools->t == J_ARR && k < tools->n; k++) {
+                    const jv *t = &tools->a[k], *schema = jget(t, "input_schema");
+                    const char *name = jgets(t, "name"), *desc = jgets(t, "description");
+                    if (!name || (!schema && t != web_tool(tools))) continue;   // other server tools: not here
+                    if (!schema && (!desc || !*desc)) desc = "Search the web. Returns the title, URL and a snippet of the top results.";
+                    sb_puts(&js, js.n ? ", " : "["); sb_puts(&js, "{\"type\": \"function\", \"function\": {\"name\": "); jw_str(&js, name, strlen(name));
+                    sb_puts(&js, ", \"description\": "); jw_str(&js, desc ? desc : "", desc ? strlen(desc) : 0); sb_puts(&js, ", \"parameters\": ");
+                    if (schema) jw(&js, schema);
+                    else sb_puts(&js, "{\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}}, \"required\": [\"query\"]}");
+                    sb_puts(&js, "}}");
+                }
+                if (js.n) { sb_puts(&js, "]"); ctl(r, "[AVAILABLE_TOOLS]"); dat(r, js.p, js.n); ctl(r, "[/AVAILABLE_TOOLS]"); }
+                js.n = 0;   // efforts: low, high, max
+                sb_puts(&js, "{\"reasoning_effort\": \""); sb_puts(&js, !strcmp(effort, "xhigh") ? "max" : !strcmp(effort, "off") || !strcmp(effort, "low") ? "low" : "high"); sb_puts(&js, "\"}");
+                ctl(r, "[MODEL_SETTINGS]"); dat(r, js.p, js.n); ctl(r, "[/MODEL_SETTINGS]");
+                free(js.p);
+                if (!i) { flush(r); r->sys_end = r->n; }
+            }
+            if (turn != 1) { mi5_close(r, &turn, 1); ctl(r, "[INST]"); sep = 0; }
+            mi5_content(r, c, &sep);
+        } else if (!strcmp(role, "assistant")) {
+            sb think = {0};
+            s.n = 0;
+            if (c && c->t == J_STR) sb_put(&s, c->s, c->len);
+            for (int b = 0; c && c->t == J_ARR && b < c->n; b++) {
+                const char *ty = jgets(&c->a[b], "type"), *th = ty && !strcmp(ty, "thinking") ? jgets(&c->a[b], "thinking") : NULL;
+                if (th && *th) { if (think.n) sb_puts(&think, "\n\n"); sb_puts(&think, th); }
+                if (ty && !strcmp(ty, "text")) { const char *x = jgets(&c->a[b], "text"); if (x) sb_puts(&s, x); }
+            }
+            if (turn != 2) sep = 0;
+            if (turn != 2 || i > a1) a0 = i, strip = mi5_run(msgs, i, &a1);   // i > a1: after a message that wrote nothing
+            mi5_close(r, &turn, 2);
+            if (think.n) { ctl(r, "[THINK]"); dat(r, think.p, think.n); ctl(r, "[/THINK]"); sep = 0; }
+            else while (i == strip && s.n && s.p[s.n - 1] == ' ') s.n--;
+            if (s.n) { if (sep) dat(r, "\n\n", 2); dat(r, s.p, s.n); sep = 1; }
+            free(think.p);
+            for (int j = a0; i == a1 && j <= a1; j++) for (int b = 0; (c = jget(&msgs->a[j], "content")) && c->t == J_ARR && b < c->n; b++) {   // the run's calls, at its end
+                const jv *in = jget(&c->a[b], "input");
+                const char *name = mi5_id(&c->a[b], "tool_use", "name");
+                if (!name) continue;
+                ctl(r, "[TOOL_CALLS]"); dat(r, name, strlen(name)); ctl(r, "[ARGS]");
+                sb a = {0};
+                if (in && in->t == J_OBJ) jw(&a, in); else sb_puts(&a, "{}");
+                dat(r, a.p, a.n); free(a.p);
+            }
+        }
+    }
+    mi5_close(r, &turn, 0);   // no generation prompt: the model opens [THINK] itself
+    free(s.p);
+    flush(r);
+}
+
 // ---------- tool calls in the model's output ----------
 // A parameter's value is JSON unless the tool's schema says string (the template writes non-strings as JSON).
 static void call_input(const jv *tools, const char *name, const char *k, const char *v, size_t n, sb *out) {
@@ -806,9 +958,9 @@ typedef struct {
     int nthink;   // tokens generated in the thinking part
     const jv *tools;   // Muse Glimmer: parameter types of the calls
 } gen_t;
-static int thinking(const gen_t *g) { return g_ink || g_glim ? g->ip == 1 : g->phase == 0; }
+static int thinking(const gen_t *g) { return g_ink || g_glim || g_mi5 ? g->ip == 1 : g->phase == 0; }
 static gen_t gen_new(const char *effort, const jv *stops) {
-    return (gen_t){ .phase = strcmp(effort, "off") ? 0 : 1, .stops = stops, .ip = 3 };   // Inkling: after <|message_model|>
+    return (gen_t){ .phase = strcmp(effort, "off") ? 0 : 1, .stops = stops, .ip = g_mi5 ? 2 : 3 };   // Inkling: after <|message_model|>
 }
 
 static size_t holdback(const char *s, size_t n, const char *tag) {
@@ -973,9 +1125,61 @@ static void advance_glim(gen_t *g, out_t *o, int final) {
         if (!f) return;
     }
 }
+// Mistral 5: [THINK]..[/THINK], text, then [TOOL_CALLS]NAME[ARGS]{json} repeated. ip: 1 thinking, 2 text, 4 a call (taken
+// whole: at the next one, or at the end of generation)
+static void advance_mi5(gen_t *g, out_t *o, int final) {
+    for (;;) {
+        const char *s = g->all.p + g->sent, *tag = g->ip == 1 ? "[/THINK]" : "[TOOL_CALLS]";
+        size_t n = g->all.n - g->sent, tl = strlen(tag);
+        const char *f = n ? memmem(s, n, tag, tl) : NULL;
+        if (g->ip == 4) {
+            if (!f && !final) return;
+            size_t len = f ? (size_t)(f - s) : n;
+            const char *a = len ? memmem(s, len, "[ARGS]", 6) : NULL;
+            jv x;
+            if (a && a > s && a - s < 256 && g->nic < MAX_CALLS && !jparse_all(a + 6, s + len - a - 6, &x)) {
+                if (x.t == J_OBJ) {
+                    call *c = &g->ic[g->nic++];
+                    snprintf(c->name, sizeof c->name, "%.*s", (int)(a - s), s);
+                    memset(&c->input, 0, sizeof c->input);
+                    jw(&c->input, &x);
+                } else a = NULL;
+                jfree(&x);
+            } else a = NULL;
+            if (!a && len) { blk_text(o, 1, s, len); blk_close(o); }   // cut short, or not a call: shown as text
+            g->sent += len + (f ? tl : 0);
+            if (!f) { g->ip = 2; return; }
+            continue;
+        }
+        int kind = g->ip == 1 ? 2 : 1, next = g->ip == 1 ? 2 : 4;   // out_t: 2 thinking, 1 text
+        size_t h = holdback(s, n, tag);
+        const char *stop = NULL; size_t sl = 0;
+        if (g->ip == 2) {
+            const char *th = n ? memmem(s, f ? (size_t)(f - s) : n, "[THINK]", 7) : NULL;
+            size_t ht = holdback(s, n, "[THINK]");
+            if (th) f = th, tl = 7, next = 1;
+            if (ht > h) h = ht;
+            for (int i = 0; g->stops && g->stops->t == J_ARR && i < g->stops->n; i++) {
+                const jv *x = &g->stops->a[i];
+                if (x->t != J_STR || !x->len) continue;
+                const char *e = n ? memmem(s, f ? (size_t)(f - s) : n, x->s, x->len) : NULL;
+                if (e && (!stop || e < stop)) stop = e, sl = x->len, g->stop = x->s;
+                size_t hx = holdback(s, n, x->s);
+                if (hx > h) h = hx;
+            }
+        }
+        if (stop) { blk_text(o, kind, s, stop - s); blk_close(o); g->sent += stop - s + sl; g->phase = 3; return; }
+        if (f) { if (f > s) blk_text(o, kind, s, f - s); blk_close(o); g->sent += f - s + tl; g->ip = next; continue; }
+        size_t k = final ? n : n - h;
+        if (k) blk_text(o, kind, s, k);
+        g->sent += k;
+        return;
+    }
+}
 static void advance(gen_t *g, out_t *o, int final) {
     if (g_ink) { advance_ink(g, o, final); return; }
     if (g_glim) { advance_glim(g, o, final); return; }
+    if (g_mi5) { advance_mi5(g, o, final); return; }
     while (g->phase < 2) {
         const char *tag = g->phase ? "<tool_call>" : "</think>", *s = g->all.p + g->sent;
         size_t n = g->all.n - g->sent, tl = strlen(tag);
@@ -1005,22 +1209,22 @@ static void advance(gen_t *g, out_t *o, int final) {
 }
 
 // ---------- prompt cache ----------
-// ---------- engine: Qwen4 (M) or Inkling 2 (I2) ----------
-static metalmoe *M; static ink2 *I2; static ink2_dspark *DS; static glim *GL;
+// ---------- engine: Qwen4 (M), Inkling 2 (I2), Muse Glimmer (GL) or Mistral 5 (MI) ----------
+static metalmoe *M; static ink2 *I2; static ink2_dspark *DS; static glim *GL; static mi5 *MI;
 #define SPEC_CAP GLIM_SPEC_MAX   // tokens per speculative step at most (Qwen4: METALMOE_SPEC_MAX, Inkling 2: INK2_DSPARK_MAX + 1)
-typedef void snap_t;   // metalmoe_snap, ink2_snap or glim_snap
-static const tokenizer *e_tok(void) { return GL ? glim_tok(GL) : I2 ? ink2_tok(I2) : metalmoe_tok(M); }
-static int e_n_vocab(void) { return GL ? glim_n_vocab(GL) : I2 ? ink2_n_vocab(I2) : metalmoe_n_vocab(M); }
-static int e_n_past(void) { return GL ? glim_n_past(GL) : I2 ? ink2_n_past(I2) : metalmoe_n_past(M); }
-static void e_reset(void) { if (GL) glim_reset(GL); else if (I2) ink2_reset(I2); else metalmoe_gpu_reset(M); }
-static float *e_eval(const int32_t *t, int n) { return GL ? glim_eval_gpu(GL, t, n) : I2 ? ink2_eval_gpu(I2, t, n) : metalmoe_eval_gpu(M, t, n); }
-static float *e_step(int32_t t) { return GL ? glim_eval_gpu(GL, &t, 1) : I2 ? ink2_eval_gpu(I2, &t, 1) : metalmoe_step_gpu(M, t); }
-static snap_t *e_snap(int kv) { return GL ? (snap_t *)glim_gpu_snap(GL, kv) : I2 ? (snap_t *)ink2_gpu_snap(I2, kv) : (snap_t *)metalmoe_gpu_snap(M, kv); }
-static int e_restore(const snap_t *s) { return GL ? glim_gpu_restore(GL, s) : I2 ? ink2_gpu_restore(I2, s) : metalmoe_gpu_restore(M, s); }
-static void e_snap_free(snap_t *s) { if (GL) glim_snap_free(s); else if (I2) ink2_snap_free(s); else metalmoe_snap_free(s); }
-static int e_snap_n(const snap_t *s) { return GL ? glim_snap_n(s) : I2 ? ink2_snap_n(s) : metalmoe_snap_n(s, NULL); }
-static int e_snap_write(const snap_t *s, FILE *f) { return GL ? glim_snap_write(s, f) : I2 ? ink2_snap_write(s, f) : metalmoe_snap_write(s, f); }
-static snap_t *e_snap_read(FILE *f) { return GL ? (snap_t *)glim_snap_read(GL, f) : I2 ? (snap_t *)ink2_snap_read(I2, f) : (snap_t *)metalmoe_snap_read(M, f); }
+typedef void snap_t;   // metalmoe_snap, ink2_snap, glim_snap or mi5_snap
+static const tokenizer *e_tok(void) { return MI ? mi5_tok(MI) : GL ? glim_tok(GL) : I2 ? ink2_tok(I2) : metalmoe_tok(M); }
+static int e_n_vocab(void) { return MI ? mi5_n_vocab(MI) : GL ? glim_n_vocab(GL) : I2 ? ink2_n_vocab(I2) : metalmoe_n_vocab(M); }
+static int e_n_past(void) { return MI ? mi5_n_past(MI) : GL ? glim_n_past(GL) : I2 ? ink2_n_past(I2) : metalmoe_n_past(M); }
+static void e_reset(void) { if (MI) mi5_reset(MI); else if (GL) glim_reset(GL); else if (I2) ink2_reset(I2); else metalmoe_gpu_reset(M); }
+static float *e_eval(const int32_t *t, int n) { return MI ? mi5_eval_gpu(MI, t, n) : GL ? glim_eval_gpu(GL, t, n) : I2 ? ink2_eval_gpu(I2, t, n) : metalmoe_eval_gpu(M, t, n); }
+static float *e_step(int32_t t) { return MI ? mi5_eval_gpu(MI, &t, 1) : GL ? glim_eval_gpu(GL, &t, 1) : I2 ? ink2_eval_gpu(I2, &t, 1) : metalmoe_step_gpu(M, t); }
+static snap_t *e_snap(int kv) { return MI ? (snap_t *)mi5_gpu_snap(MI, kv) : GL ? (snap_t *)glim_gpu_snap(GL, kv) : I2 ? (snap_t *)ink2_gpu_snap(I2, kv) : (snap_t *)metalmoe_gpu_snap(M, kv); }
+static int e_restore(const snap_t *s) { return MI ? mi5_gpu_restore(MI, s) : GL ? glim_gpu_restore(GL, s) : I2 ? ink2_gpu_restore(I2, s) : metalmoe_gpu_restore(M, s); }
+static void e_snap_free(snap_t *s) { if (MI) mi5_snap_free(s); else if (GL) glim_snap_free(s); else if (I2) ink2_snap_free(s); else metalmoe_snap_free(s); }
+static int e_snap_n(const snap_t *s) { return MI ? mi5_snap_n(s) : GL ? glim_snap_n(s) : I2 ? ink2_snap_n(s) : metalmoe_snap_n(s, NULL); }
+static int e_snap_write(const snap_t *s, FILE *f) { return MI ? mi5_snap_write(s, f) : GL ? glim_snap_write(s, f) : I2 ? ink2_snap_write(s, f) : metalmoe_snap_write(s, f); }
+static snap_t *e_snap_read(FILE *f) { return MI ? (snap_t *)mi5_snap_read(MI, f) : GL ? (snap_t *)glim_snap_read(GL, f) : I2 ? (snap_t *)ink2_snap_read(I2, f) : (snap_t *)metalmoe_snap_read(M, f); }
 
 typedef struct { snap_t *s; int32_t *t; int n; } slot;
 static int32_t *hist; static int nh, hcap;   // the engine's token history (e_n_past tokens)
@@ -1198,7 +1402,7 @@ static int plan(const int32_t *R, int n) {
 // ---------- requests ----------
 static const char *g_key;   // -k: the API key requests must carry
 // sampling defaults: Qwen's for thinking (temperature 0.6, top-k 20, top-p 0.95), with min-p 0.05
-static float g_temp = 0.6f, g_minp = 0.05f, g_topp = 0.95f; static int g_topk = 20, g_ctx = 65536, g_mtp;
+static float g_temp = -1, g_minp, g_topp; static int g_topk, g_ctx = 65536, g_mtp;   // sampling: see engine_init; -1: no -t
 static const char *g_effort = "high";
 
 static void reply(int fd, int code, const char *type, const sb *body) {
@@ -1279,7 +1483,7 @@ static void messages(int fd, const jv *req) {
     double t0 = now();
     t_snap = 0;
     uint64_t ld0 = 0, ld1 = 0, ld2 = 0, hh; int ns = 0;   // expert cache loads (misses) at t0, t1, t2: the log's "loads"
-    if (M) metalmoe_gpu_expert_cache_stats(M, &hh, &ld0, &ns, NULL, NULL);
+    if (M) metalmoe_gpu_expert_cache_stats(M, &hh, &ld0, &ns, NULL, NULL); else if (MI) mi5_cache_stats(MI, &hh, &ld0, &ns);
     int reuse = plan(r.tok, n);
     et = eng_tokens(&r);
     if (M) metalmoe_clear_images(M);   // left by a request that ended before its image cells
@@ -1328,7 +1532,7 @@ static void messages(int fd, const jv *req) {
     if (!(lg = e_eval(et + n - 1, 1))) goto fail;
     hist_push(r.tok + n - 1, 1);
     double t1 = now();
-    if (M) metalmoe_gpu_expert_cache_stats(M, &hh, &ld1, &ns, NULL, NULL);
+    if (M) metalmoe_gpu_expert_cache_stats(M, &hh, &ld1, &ns, NULL, NULL); else if (MI) mi5_cache_stats(MI, &hh, &ld1, &ns);
 
     // decode: speculative with the MTP layer, else one token per step; the same samples either way. A reply that
     // calls the web search goes on after the results, in a new round, until it answers or max_uses is passed.
@@ -1344,7 +1548,7 @@ static void messages(int fd, const jv *req) {
     int keep = max / 4 < 4096 ? max / 4 : 4096, budget = max - keep;
     if (bj && bj->t == J_NUM && atoi(bj->s) > 0 && atoi(bj->s) < budget) budget = atoi(bj->s);
     if (compaction(req)) budget = 0;   // its <analysis> is the reasoning; the effort stays, so does the cached prompt
-    int32_t think_end = tok_find(t, g_ink ? "<|end_message|>" : g_glim ? "<|eom|>" : "</think>");
+    int32_t think_end = tok_find(t, g_ink ? "<|end_message|>" : g_glim ? "<|eom|>" : g_mi5 ? "[/THINK]" : "</think>");
     for (;;) {
         int32_t pend[SPEC_CAP] = { metalmoe_sample(lg, V, temp, g_minp, top_k, top_p, seed, e_n_past()) };
         int np = 1, eog = 0;   // the end token: 1 met, 2 met and already evaluated (an accepted draft)
@@ -1379,12 +1583,13 @@ static void messages(int fd, const jv *req) {
         advance(&g, &o, 1);
         if (g.stop) stop = "stop_sequence";
         call calls[MAX_CALLS];
-        int nc = g_ink || g_glim ? g.nic : g.phase == 2 ? parse_calls(g.all.p + g.calls, tools, calls, MAX_CALLS) : 0, searched = 0;
-        if (g_ink || g_glim) memcpy(calls, g.ic, nc * sizeof *calls), g.nic = 0;
+        int nc = g_ink || g_glim || g_mi5 ? g.nic : g.phase == 2 ? parse_calls(g.all.p + g.calls, tools, calls, MAX_CALLS) : 0, searched = 0;
+        if (g_ink || g_glim || g_mi5) memcpy(calls, g.ic, nc * sizeof *calls), g.nic = 0;
         else if (g.phase == 2 && !nc) blk_text(&o, 1, g.all.p + g.calls, g.all.n - g.calls);   // not a call after all: shown as text
         rnd c = { .t = t, .special = -1 };   // the next round's prompt: the results as tool turns
         if (g_ink) ctl(&c, eog == 2 ? "" : "<|content_model_end_sampling|>");
         else if (g_glim) ctl(&c, eog == 2 ? "" : "<|eot|>");
+        else if (g_mi5) ctl(&c, "</s>");
         else ctl(&c, eog == 2 ? "\n" : "<|im_end|>\n");
         for (int i = 0; i < nc; i++) {
             char id[32];
@@ -1411,6 +1616,7 @@ static void messages(int fd, const jv *req) {
                     ctl(&c, "<|start|>"); dat(&c, h.p, h.n); ctl(&c, "<|message|>"); dat(&c, e.p, e.n); ctl(&c, "<|eot|>");
                     free(h.p); free(e.p);
                 }
+                else if (g_mi5) mi5_result(&c, text.p, text.n);
                 else { ctl(&c, "<|im_start|>tool\n"); dat(&c, text.p, text.n); ctl(&c, "\n<|im_end|>\n"); }
                 fprintf(stderr, "web search \"%s\": %s\n", q ? q : "", err ? err : "ok");
                 searched++;
@@ -1420,7 +1626,7 @@ static void messages(int fd, const jv *req) {
         }
         if (g_ink) ctl(&c, "<|message_model|>");
         else if (g_glim) ctl(&c, "<|start|>assistant");
-        else {
+        else if (!g_mi5) {
             ctl(&c, "<|im_start|>assistant\n<think>");
             if (!strcmp(effort, "off")) ctl(&c, "</think>");
         }
@@ -1457,7 +1663,7 @@ static void messages(int fd, const jv *req) {
     }
     free(sq.p);
     double t2 = now();
-    if (M) metalmoe_gpu_expert_cache_stats(M, &hh, &ld2, &ns, NULL, NULL);
+    if (M) metalmoe_gpu_expert_cache_stats(M, &hh, &ld2, &ns, NULL, NULL); else if (MI) mi5_cache_stats(MI, &hh, &ld2, &ns);
     fprintf(stderr, "%d prompt tokens (%d cached), prefill %.1f s (cache %.1f s, snapshots %.1f s), %d tokens at %.1f tok/s, %s%s",
             n, reuse, t1 - t0, tp, t_snap, nout, nout / (t2 - t1 + 1e-9), stop, o.err ? " (client gone)" : "");
     if (ns) fprintf(stderr, ", expert loads %llu prefill + %llu decode", (unsigned long long)(ld1 - ld0), (unsigned long long)(ld2 - ld1));
@@ -1799,20 +2005,22 @@ static int selftest(void) {
         "<|message_model|>";
     // Muse Glimmer: GLIM_WANT=file holds the GGUF's Jinja rendered on this conversation (reasoning_effort low, no
     // current_date); then its output format
-    if (getenv("GLIM_WANT")) {
-        FILE *f = fopen(getenv("GLIM_WANT"), "rb"); sb w = {0}; char buf[4096]; size_t k;
+    for (int m5 = 0; m5 < 2; m5++) {   // MI5_WANT=file: the same for Mistral 5
+        const char *wf = getenv(m5 ? "MI5_WANT" : "GLIM_WANT"), *nm = m5 ? "mistral" : "glimmer";
+        if (!wf) continue;
+        FILE *f = fopen(wf, "rb"); sb w = {0}; char buf[4096]; size_t k;
         while (f && (k = fread(buf, 1, sizeof buf, f))) sb_put(&w, buf, k);
         if (f) fclose(f);
-        g_glim = 1;
+        g_glim = !m5; g_mi5 = m5;
         rnd xg = { .special = -1 };
         render(&xg, &r, "low");
         if (!w.p || strcmp(xg.text.p, w.p)) {
             size_t i = 0; while (w.p && xg.text.p[i] == w.p[i]) i++;
-            printf("glimmer render: DIFFERENT at byte %zu:\n got  ...%.80s\n want ...%.80s\n", i, xg.text.p + i, w.p ? w.p + i : "");
+            printf("%s render: DIFFERENT at byte %zu:\n got  ...%.80s\n want ...%.80s\n", nm, i, xg.text.p + i, w.p ? w.p + i : "");
             bad = 1;
-        } else printf("glimmer render: matches the template\n");
+        } else printf("%s render: matches the template\n", nm);
         rnd_free(&xg); free(w.p);
-        g_glim = 0;
+        g_glim = g_mi5 = 0;
     }
     {
         g_glim = 1;
@@ -1833,6 +2041,43 @@ static int selftest(void) {
         for (int i = 0; i < gg.nic; i++) free(gg.ic[i].input.p);
         free(og.body.p); free(og.cur.p); free(gg.all.p);
         g_glim = 0;
+    }
+    {   // Mistral 5's template, checked against Jinja: the calls of a run of assistant messages at its end, their results in the
+        // order of the calls
+        static const char q[] = "{\"messages\": [{\"role\": \"user\", \"content\": \"look\"}, "
+            "{\"role\": \"assistant\", \"content\": [{\"type\": \"text\", \"text\": \"one\"}, {\"type\": \"tool_use\", \"id\": \"1\", \"name\": \"T\", \"input\": {\"n\": 1}}]}, "
+            "{\"role\": \"assistant\", \"content\": [{\"type\": \"text\", \"text\": \"two \"}, {\"type\": \"tool_use\", \"id\": \"2\", \"name\": \"T\", \"input\": {\"n\": 2}}]}, "
+            "{\"role\": \"user\", \"content\": [{\"type\": \"tool_result\", \"tool_use_id\": \"2\", \"content\": \"a\"}, "
+            "{\"type\": \"tool_result\", \"tool_use_id\": \"1\", \"content\": \"r\"}, {\"type\": \"text\", \"text\": \"b\"}, {\"type\": \"text\", \"text\": \"c\"}]}, "
+            "{\"role\": \"user\", \"content\": \"d\"}]}";
+        static const char w[] = "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]look[/INST]one\n\ntwo[TOOL_CALLS]T[ARGS]{\"n\": 1}"
+            "[TOOL_CALLS]T[ARGS]{\"n\": 2}</s>[TOOL_RESULTS]r[/TOOL_RESULTS][TOOL_RESULTS]a[/TOOL_RESULTS][INST]bc\n\nd[/INST]";
+        g_mi5 = 1;
+        jv j; rnd x = { .special = -1 };
+        ok = !jparse_all(q, sizeof q - 1, &j);
+        if (ok) { render(&x, &j, "low"); ok = !strcmp(x.text.p, w); jfree(&j); }
+        printf("mistral template: %s\n", ok ? "ok" : "WRONG");
+        if (!ok) printf("  %s\n", x.text.p ? x.text.p : "(none)");
+        bad |= !ok;
+        rnd_free(&x);
+        g_mi5 = 0;
+    }
+    {   // Mistral 5's output: two calls, the second cut short is text
+        g_mi5 = 1;
+        out_t og = { .fd = -1 };
+        gen_t gg = gen_new("high", NULL);
+        const char *gp[] = { "[THI", "NK]Let me", " think.[/TH", "INK]Sure.[TOOL_", "CALLS]Bash[ARGS]{\"command\": \"ls\"}[TOOL_CALLS]Bash[ARGS]{\"comm" };
+        for (int i = 0; i < 5; i++) { sb_puts(&gg.all, gp[i]); advance(&gg, &og, i == 4); ok = i != 1 || thinking(&gg); bad |= !ok; }
+        blk_close(&og);
+        ok = og.body.p && !strcmp(og.body.p, "{\"type\": \"thinking\", \"thinking\": \"Let me think.\", \"signature\": \"\"}, "
+                                             "{\"type\": \"text\", \"text\": \"Sure.\"}, {\"type\": \"text\", \"text\": \"Bash[ARGS]{\\\"comm\"}") &&
+             gg.nic == 1 && !strcmp(gg.ic[0].name, "Bash") && !strcmp(gg.ic[0].input.p, "{\"command\": \"ls\"}");
+        printf("mistral output: %s\n", ok ? "ok" : "WRONG");
+        if (!ok) printf("  %s | %d %s\n", og.body.p ? og.body.p : "(none)", gg.nic, gg.nic ? gg.ic[0].input.p : "");
+        bad |= !ok;
+        for (int i = 0; i < gg.nic; i++) free(gg.ic[i].input.p);
+        free(og.body.p); free(og.cur.p); free(gg.all.p);
+        g_mi5 = 0;
     }
     g_ink = 1;
     rnd xi = { .special = -1 };
@@ -1924,10 +2169,14 @@ static int is_inkling(const char *path) {
 // the model, its GPU state, the image encoder and the disk snapshots' key; 0 ok
 static int engine_init(const char *path, const char *mtp) {
     // the front only renders and tokenizes (count_tokens): the model is mapped, the GPU is not set up
-    g_ink = is_inkling(path); g_glim = glim_is_model(path);
-    if ((g_ink || g_glim) && g_mmproj) { fprintf(stderr, "%s: no image encoder (-v)\n", g_ink ? "Inkling 2" : "Muse Glimmer"); return 1; }
+    g_ink = is_inkling(path); g_glim = glim_is_model(path); g_mi5 = mi5_is_model(path);
+    if ((g_ink || g_glim || g_mi5) && g_mmproj) { fprintf(stderr, "%s: no image encoder (-v)\n", g_ink ? "Inkling 2" : g_glim ? "Muse Glimmer" : "Mistral 5"); return 1; }
     if (g_glim && (mtp || g_nw)) { fprintf(stderr, "Muse Glimmer: no drafter file (n-gram drafts are built in) and no workers (-n) yet\n"); return 1; }
-    if (g_glim ? !(GL = glim_load(path, g_nw ? 4096 : g_ctx)) : g_ink ? !(I2 = ink2_load(path, g_nw ? 4096 : g_ctx)) || (!g_nw && ink2_gpu_init(I2))
+    if (g_mi5 && (mtp || g_nw)) { fprintf(stderr, "Mistral 5: no drafter file and no workers (-n) yet\n"); return 1; }
+    // the sampling a model was released with (Qwen4's for the others); a request's own values win
+    if (g_temp < 0) g_temp = g_mi5 ? 1 : 0.6f;
+    g_minp = g_mi5 ? 0.005f : 0.05f; g_topp = g_mi5 ? 1 : 0.95f; g_topk = g_mi5 ? 0 : 20;
+    if (g_mi5 ? !(MI = mi5_load(path, g_ctx)) : g_glim ? !(GL = glim_load(path, g_nw ? 4096 : g_ctx)) : g_ink ? !(I2 = ink2_load(path, g_nw ? 4096 : g_ctx)) || (!g_nw && ink2_gpu_init(I2))
               : !(M = metalmoe_load(path, g_nw ? 4096 : g_ctx)) || (!g_nw && ((mtp && metalmoe_load_mtp(M, mtp)) || metalmoe_gpu_init(M)))) {
         fprintf(stderr, "cannot load the model\n"); return 1;
     }
@@ -1935,7 +2184,7 @@ static int engine_init(const char *path, const char *mtp) {
     if (g_mmproj && !g_nw && !(g_vis = vision_load(g_mmproj))) { fprintf(stderr, "cannot load %s\n", g_mmproj); return 1; }
     struct stat st;   // disk snapshots belong to this model file
     if (g_snapdir && (stat(path, &st) || (mkdir(g_snapdir, 0700) && errno != EEXIST))) { perror(g_snapdir); return 1; }
-    if (g_snapdir) { uint64_t k[4] = { (uint64_t)st.st_size, (uint64_t)st.st_mtime, (uint64_t)!!mtp, GL ? 0 : I2 ? ink2_weights_key(I2) : metalmoe_weights_key(M) }; g_model_key = fnv(k, sizeof k); }
+    if (g_snapdir) { uint64_t k[4] = { (uint64_t)st.st_size, (uint64_t)st.st_mtime, (uint64_t)!!mtp, GL || MI ? 0 : I2 ? ink2_weights_key(I2) : metalmoe_weights_key(M) }; g_model_key = fnv(k, sizeof k); }
     signal(SIGPIPE, SIG_IGN);
     return 0;
 }
@@ -1994,8 +2243,8 @@ int main(int argc, char **argv) {
     struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     if (s < 0 || bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 16)) { perror("listen"); return 1; }
-    fprintf(stderr, "listening on http://127.0.0.1:%d (n_ctx %d, temp %.2f, top-k %d, top-p %.2f, effort: %s, workers: %d)\n",
-            port, g_ctx, g_temp, g_topk, g_topp, g_effort, g_nw ? g_nw : 1);
+    fprintf(stderr, "listening on http://127.0.0.1:%d (n_ctx %d, temp %.2f, top-k %d, top-p %.2f, min-p %.3f, effort: %s, workers: %d)\n",
+            port, g_ctx, g_temp, g_topk, g_topp, g_minp, g_effort, g_nw ? g_nw : 1);
     for (;;) {
         int c = accept(s, NULL, NULL);
         if (c < 0) continue;

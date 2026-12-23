@@ -94,7 +94,7 @@ ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen4 CLAUDE_CODE_MAX_CONTEXT_TOKENS=131072 CLAUDE
 API_TIMEOUT_MS=1800000 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 claude
 ```
 
-[tools/cc.sh](tools/cc.sh) `qwen|inkling[-ablated]|glimmer [claude args]` does both (`-ablated`: with the uncensored edit, `METALMOE_ABLATE`): it starts the server in the background (port 8090
+[tools/cc.sh](tools/cc.sh) `qwen|inkling[-ablated]|glimmer|mistral [claude args]` does both (`-ablated`: with the uncensored edit, `METALMOE_ABLATE`): it starts the server in the background (port 8090
 for both, log in `~/.cache/metalmoe-<mode>.log`) unless it already listens, refuses while another server runs (other model
 or mode, or one it did not start), and starts Claude Code with the settings below in the current directory (link it into the `PATH`, e.g.
 `ln -s "$PWD/tools/cc.sh" ~/.local/bin/cc.sh`, to run it from a project). The key is `$METALMOE_KEY`, else one kept in
@@ -116,7 +116,7 @@ Recommended settings, on a 36 GB machine:
 |---|---|---|
 | `-p port` | 8090 | |
 | `-c n_ctx` | 65536 | context; give Claude Code the same value in `CLAUDE_CODE_MAX_CONTEXT_TOKENS` so it compacts in time (K/V and indexer: about 27 KB per position) |
-| `-t temp` | 0.6 | sampling temperature when the request gives none (0: greedy); with top-k 20 and top-p 0.95 (Qwen's settings for thinking, the request's `top_k` / `top_p` replace them) and min-p 0.05 |
+| `-t temp` | 0.6 | sampling temperature when the request gives none (0: greedy); with top-k 20 and top-p 0.95 (Qwen's settings for thinking, the request's `top_k` / `top_p` replace them) and min-p 0.05. Mistral 5: 1, with min-p 0.005 and no top-k or top-p cut, as its model card recommends |
 | `-e effort` | high | `off`, `low`, `high` or `xhigh`: the model reasons first, streamed as thinking blocks, when the request asks for thinking, or says nothing and offers tools with a model name other than a haiku (Claude Code's agent turns, not its titles and summaries); `off` never |
 | `-w url` | none | SearXNG instance for the web search server tool (Claude Code's WebSearch); without it the tool is not offered |
 | `-s dir` | none | keeps the system-prompt prefixes on disk (about 0.54 GB each, the 4 most recently used), so a new session after a restart starts after them |
@@ -209,17 +209,17 @@ session prefills in about 5 s.
 
 ```sh
 cd ~/my-project && ~/Developer/Inference/build/metalmoe_agent             # Qwen4, interactive, full screen
-metalmoe_agent -m inkling                     # or qwen-ablated, inkling-ablated, a .gguf path
+metalmoe_agent -m inkling                     # or qwen-ablated, inkling-ablated, glimmer, mistral, a .gguf path
 metalmoe_agent -p "what does main.c do?"      # one answer on stdout
 metalmoe_agent -c                             # continue the last session here;  -r [id]: resume one
 ```
 
-- **Model**: `-m`, else `$METALMOE_AGENT_MODEL`, else qwen (with the MTP file and `METALMOE_EXPERT_CACHE_GB=auto`);
-  the context is `CLAUDE_CODE_MAX_CONTEXT_TOKENS` (131072), the output limit `CLAUDE_CODE_MAX_OUTPUT_TOKENS`
-  (32000; compaction starts at window − limit − 13k, about 86k), snapshots in `~/.cache/metalmoe` or
-  `~/.cache/metalmoe-inkling`, web search with `METALMOE_SEARXNG=url`.
-  It refuses to start while a `metalmoe_server` runs (two models do not fit in 36 GB). The engine's log lines go to
-  `~/.metalmoe/logs/engine.log`. `--url http://127.0.0.1:8090` uses a running server instead.
+- **Model**: `-m`, else `$METALMOE_AGENT_MODEL`, else qwen (with the MTP file and `METALMOE_EXPERT_CACHE_GB=auto`); the
+  context is `CLAUDE_CODE_MAX_CONTEXT_TOKENS` (131072), the output limit `CLAUDE_CODE_MAX_OUTPUT_TOKENS` (32000;
+  compaction starts at window − limit − 13k, about 86k), snapshots in `~/.cache/metalmoe` (`-inkling`, `-glimmer`,
+  `-mistral` for those models), web search with `METALMOE_SEARXNG=url`. It refuses to start while a `metalmoe_server`
+  runs (two models do not fit in 36 GB). The engine's log lines go to `~/.metalmoe/logs/engine.log`.
+  `--url http://127.0.0.1:8090` uses a running server instead.
 - **Screen**: the alternate screen with a scrollable transcript (PgUp/PgDn, mouse wheel), streamed markdown
   (headings, nested and task lists, quotes, links, tables drawn with borders, fenced code highlighted for C-like
   languages, Python, shell, JSON and diffs), Edit and Write shown as diffs with line numbers on green and red, long tool
@@ -307,7 +307,7 @@ flowchart LR
 |---|---|
 | [src/gguf.c](src/gguf.c) | maps a GGUF file, reads keys and tensor descriptors, bounds-checks all of it |
 | [src/tokenizer.c](src/tokenizer.c) | Qwen pre-tokenizer regex and BPE merges, special tokens |
-| [src/quant.c](src/quant.c) | row dequantization and CPU dot products (f32, f16, bf16, q8_0, q2_K, q3_K, q4_K, q5_K, q6_K, iq4_nl) |
+| [src/quant.c](src/quant.c) | row dequantization and CPU dot products (f32, f16, bf16, q8_0, q2_K, q3_K, q4_K, q5_K, q6_K, iq4_nl, nvfp4, mxfp4) |
 | [src/metalmoe.c](src/metalmoe.c) | model loading and validation, MTP loading, `METALMOE_ABLATE` edit, CPU reference forward (with the QSA indexer), sampler |
 | [src/metal_setup.m](src/metal_setup.m) | compiles the kernels at runtime, wraps weights, allocates scratch and state |
 | [src/metalmoe_metal.m](src/metalmoe_metal.m) | encodes a block of tokens as one command buffer; prefill, decode, MTP, speculative step |
@@ -320,6 +320,7 @@ flowchart LR
 | [src/inkling2_metal.m](src/inkling2_metal.m), [src/kernels/inkling2.metal](src/kernels/inkling2.metal) | Inkling 2 Metal path: host (blocks of 512 tokens, shared matmuls and expert lists) and kernels (depth mix, loop control, short conv, relative-bias attention and its flash-attention prefill, sigmoid router, SITU) |
 | [src/ink2_dspark.c](src/ink2_dspark.c), [src/kernels/dspark.metal](src/kernels/dspark.metal) | Inkling 2 DSpark drafter: safetensors loading, CPU reference, `ink2_spec_next`; its kernels (context from the taps, block attention, Markov head) |
 | [src/glimmer.m](src/glimmer.m) | Muse Glimmer: loading, Metal blocks (shared matmul and attention kernels), K/V snapshots |
+| [src/mistral5.m](src/mistral5.m), [src/kernels/mistral5.metal](src/kernels/mistral5.metal) | Mistral 5: loading, Metal blocks, snapshots; kernels (residual streams, Gated DeltaProduct, attention indexer, router) |
 | [tools/ppl.c](tools/ppl.c) | perplexity of a text (prefill, then teacher-forced decode), speeds, expert cache counters |
 | [tools/metalmoe_server.c](tools/metalmoe_server.c) | Anthropic Messages API for Claude Code: chat template, tool calls, SSE, prompt cache |
 | [tools/agent/](tools/agent/) | metalmoe_agent: terminal UI, agent loop, tools, permissions, hooks, MCP, sessions |
@@ -453,6 +454,15 @@ decode with a 0.6 GB cache from 94 to 82 ms per token. At 8 GB decode does not c
 either way): of 10 guesses per token 6.7 are picked, but one layer of lead (~0.5 ms) is shorter than a read, and
 guessing 2 or 3 layers ahead was less precise and no faster. Reads go through the page cache, which macOS reclaims under pressure, unlike
 the wired buffers. `tools/expert_stats` measures usage on your own text.
+
+Mistral 5, whose experts are larger than the memory, changes two things: a prefill block that goes through more experts
+than fit evicts the ones used last, not first (in layer order LRU would drop each layer just before its next use), and
+the reads skip the page cache. For that `F_NOCACHE` needs whole pages of the file read into whole pages of memory, so
+each matrix starts in its slot as far into a page as in the file. With unaligned reads 11 GB of experts stayed in the
+page cache a second time, and macOS swapped other memory out to keep them: 29 of the 40 layers with a 12 GB pool went
+from 29-73 to 23-25 ms per token with aligned reads. Metal aborts a command buffer that waits about 5 s on one event
+(measured: one 6 s wait fails, 28 waits of 1.6 s pass). A wait covers the misses of one layer, at most 1.7 GB for Nano,
+so only a disk slower than 350 MB/s gets there; the request then fails and the next one starts from the last snapshot.
 
 ### Shadow experts
 
@@ -628,6 +638,62 @@ the up to 31 tokens that followed them are verified in one block. The block cost
 load: rewriting a file 10 -> 59 tok/s, a list of edits to a file 13 -> 24, prose unchanged. Verify blocks use half activations and
 one-token steps f32, so a near tie can pick another token than plain decoding.
 
+## Mistral 5
+
+`Mistral 5 Nano` (NemoChonk Nano 95B-A7B Preview; GGUF architecture `nemochonk`, MXFP4 weights, one 53 GB file, Metal
+only) is larger than the machine's memory: its 14336 experts (47.9 GB) stay in the file and always go through the
+[expert cache](#expert-cache). The server, `metalmoe_agent -m mistral` and `tools/cc.sh mistral` run it.
+
+```sh
+curl -L -o models/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF/resolve/main/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf
+tools/cc.sh mistral
+```
+
+What differs from the other models ([src/mistral5.m](src/mistral5.m)): three residual streams, which every block reads,
+mixes and writes with learned weights; 32 of the 40 layers are recurrent (Gated DeltaProduct: a matrix per head instead
+of K/V rows), 8 are attention with one K/V head and no positions, where a small indexer picks the 2048 cells each token
+attends to; 28 layers have 512 experts, 10 per token, working in a latent space of 768. The router reads the streams
+before the layer's recurrent or attention block, so the file reads run while the GPU does that block.
+
+Memory: 4.6 GB of weights, 1.7 GB of scratch, 12 KB per position (1.6 GB at 131072), and the expert pool, which `auto`
+(the default here) sizes to what is left: 9 to 15 GB with other apps open, 18-31% of the experts. A prompt-cache
+snapshot takes 32 MB without its K/V rows. A prefill block goes through about 75% of all the experts whatever its
+length, so blocks are 4096 tokens long, and the experts are read past the page cache, which would only hold a second
+copy of the pool (see Expert cache).
+
+Checked against llama.cpp (`mi5_logits_test`; Homebrew's did not know `nemochonk` yet, so build its main branch and pass
+`REF="-I… -L… -lllama -Wl,-rpath,…"` to `make build/mi5_logits_test`). Its CPU path rounds activations to 8 bits, which
+costs more than our half-precision prefill, so the truth here is llama.cpp with its dot products patched to f32. On the
+42-token prompt our f32 kernels (`METALMOE_MM=simd`) match it exactly (corr 1.00000 at all 9 positions), the default
+ones at 0.9977 or better, stock llama.cpp at 0.9899 or better. On 3274 tokens (numbered lines, continued in the reply)
+the top token is the same at all 9 positions, at 0.9978 or better (stock llama.cpp: 0.9946). On 71045 tokens a small
+random model with Nano's shapes gives 0.9999.
+
+Router near ties (see [Known limits](#known-limits)) matter more here, because a different expert changes the recurrent
+state for good: over 2159 tokens and 11 MoE layers 0.6% of the routings differed, and the first differences were between
+experts about 1e-6 apart. Inside the user's turn, where an instruct model is not trained to predict, the top token can
+then be another one; in the reply, where it writes, it was not. So the test compares positions in the reply.
+
+Speed on the M5 Max, source code as the text, 14-15 GB in the pool:
+
+| | |
+|---|---|
+| prefill, first 4096 tokens | 720-760 tok/s |
+| prefill, the next ones up to 21000 | 780-1060 tok/s |
+| decode, up to 21000 tokens in context | 32-41 ms per token (24-31 tok/s) |
+
+A decoded token uses 280 experts and reads 25-70 of them from the file (3.3 MB each); that, not the GPU, is what a
+larger pool improves. With 8 GB decode takes 36-45 ms, and other apps on the GPU take prefill down to 400-680 tok/s.
+
+The server renders the GGUF's own template (checked against Jinja in `--selftest`; effort off and low become `low`,
+xhigh `max`, the rest `high`), streams `[THINK]` as thinking and turns `[TOOL_CALLS]` into `tool_use` blocks. It samples
+as the model card recommends when a request does not say: temperature 1, min-p 0.005, no top-k, no top-p.
+
+Not done: MTP drafts, images, the ablation edit, more than one worker, contexts past 21000 tokens with Nano's own
+weights. Mistral 5 Flash (422B-A24B, 233 GB in three files) uses the same code: its split files, shapes and kernels are
+checked on a small random model against llama.cpp; its real weights never ran.
+
 ## Speculative decoding with MTP
 
 The MTP layer is one extra transformer layer (attention + MoE) with its own caches. From the target's residual streams
@@ -708,6 +774,7 @@ Most tests take the first model shard; the ones marked llama.cpp need it install
 | `ink2_logits_test model [prompt]` | Inkling 2: tokens vs `llama_tokenize`, CPU path vs llama.cpp per position; `INK2_GPU=1`: Metal path on a 2610-token prompt, one block call then 8 decode steps (llama.cpp) |
 | `ink2_gpu_test model [n]` | Inkling 2: Metal vs CPU path, prompt block then n decode steps; `bench`: GPU only, 2048-token prefill and 64 decode steps; `attn`: one 3001-token prefill vs 3000 + a decode step (prefill and decode attention kernels, rel err under 1e-3); `snap`: snapshot restores (after the SWA ring wrapped, after another sequence, through a file) give bit-identical logits |
 | `glim_logits_test model [prompt]` | Muse Glimmer: tokens vs `llama_tokenize`, Metal logits vs llama.cpp on a prompt longer than the sliding window (one block call, then 8 decode steps), and a snapshot restore gives bit-identical logits; `GLIM_CHUNK=k`: in calls of k tokens; `bench`: ours alone, `GLIM_BENCH_N` (2048) tokens then 32 decode steps; `spec`: greedy n-gram drafts vs plain decoding, same tokens and speed (llama.cpp) |
+| `mi5_logits_test model [prompt]` | Mistral 5: tokens vs `llama_tokenize`, Metal logits vs llama.cpp (one block call, then 8 decode steps), and a snapshot restore gives bit-identical logits. `MI5_REF=file` keeps llama.cpp's logits for the next run, `MI5_CHUNK=k`: in calls of k tokens, `MI5_LINES=n`: prompt length; `bench`: ours alone. Needs a llama.cpp that knows `nemochonk` (see Mistral 5). [tests/gen_mi5_tiny.py](tests/gen_mi5_tiny.py) writes small random models with the shapes of Nano and Flash, and MTP heads for them; compare those with `MI5_REF_GPU=1` |
 | `ink2_dspark_test model mtp [gpu] [n] [prompt]` | Inkling 2 DSpark drafter: CPU, drafts against greedy decoding (accepted per depth); `gpu`: speculative vs plain decoding, the same tokens, tokens per step, speed |
 | `logits_test model [prompt]` | CPU path vs llama.cpp per position; `METALMOE_GPU=1`: Metal path (llama.cpp) |
 | `ref_prefill_test model file` | blocked prefill vs llama.cpp batched, last-token logits (llama.cpp) |
@@ -729,7 +796,7 @@ Environment variables:
 | `METALMOE_IMG_MAX_TOKENS=n` | cells per image at most (1024; llama.cpp allows 4096, but the CPU encoder's attention grows as the square) |
 | `SPEC_DIFF=1` | `spec_test` prints the per-row logit difference between verify rows and plain decode |
 | `SPEC_TEMP=t` | `spec_test` samples at temperature t (seed 1, min-p 0.05) on both paths; `SPEC_TOPK` (20) and `SPEC_TOPP` (0.95) set top-k and top-p |
-| `METALMOE_EXPERT_CACHE_GB=n` | keep the routed experts in an n GB cache instead of wiring all 18.1 GB (see Expert cache); `auto`: sized at load to the memory left (GPU working set and reclaimable pages, less 6 GB); needs gate, up and down of the same size (not Q5_K_M's q6_K down) |
+| `METALMOE_EXPERT_CACHE_GB=n` | keep the routed experts in an n GB cache instead of wiring all 18.1 GB (see Expert cache); `auto`: sized at load to the memory left (GPU working set and reclaimable pages, less 6 GB); needs gate, up and down of the same size (not Q5_K_M's q6_K down). Mistral 5 always uses the cache, `auto` when not set |
 | `METALMOE_SHADOW=file` | with the cache: run cache misses on a low-bit copy of the experts instead of waiting for the disk (see Shadow experts); `self` for the test |
 | `METALMOE_ABLATE=file` | apply a directional-ablation edit to the block outputs: Qwen4 `edit.safetensors` (see Uncensored edit), Inkling 2 via `tools/ink2_edit.py` (see Inkling 2) |
 | `METALMOE_LOOP=a:b:n` | Qwen4 as a looped transformer: blocks a..b run n times in all (shared weights, own caches and states, no PLE on repeats; 63 visits at most). Experimental, the model was not trained so: perplexity over 1024 tokens rose 0.3-3% for 4..7, 8..11, 4..11 and 2..13 twice, and decoding slowed 10-40% |

@@ -92,7 +92,7 @@ int http_get(const char *url, sb *body, char *ctype, size_t nctype, char *err, s
 extern volatile int g_interrupt;
 // the engine in this process (unless --url): metalmoe_server built with METALMOE_EMBED, see engine.c
 void metalmoe_engine_request(int fd, const char *body, size_t n);
-int engine_start(const char *model);   // qwen, inkling, qwen-ablated, inkling-ablated or a .gguf; loads on a thread
+int engine_start(const char *model);   // qwen, inkling, qwen-ablated, inkling-ablated, glimmer, mistral or a .gguf; loads on a thread
 int engine_wait(void);                 // 1 ready, -1 failed; shows a spinner while loading
 const char *engine_error(void);
 extern FILE *g_errf;                   // the terminal's stderr (fd 2 goes to the engine log)   // set by Esc: the request or tool in progress stops

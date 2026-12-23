@@ -13,6 +13,7 @@
 #include "metal_gpu.h"
 #include "quant.h"
 #include <dispatch/dispatch.h>
+#include <fcntl.h>
 #include <mach/mach.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -26,8 +27,9 @@ enum { PF_LOADING = 1, PF_READY = 2, PF_MISS = 3 };   // PF_MISS: a shadow-mode 
 
 struct ecache {
     id<MTLSharedEvent> ev;
-    int n_slot, NE, L;
+    int n_slot, NE, L, nm, scan;        // nm: matrices per expert; scan: see ecache_src
     size_t mb;                          // bytes of one expert matrix (gate, up and down are the same size)
+    size_t st;                          // from one matrix to the next in the pool: mb, nocache: a page more (see load)
     int32_t *tbl;                       // I + i_tbl, what the GPU reads: [layer * NE + e] -> slot, -1 absent (or loading)
     int32_t *map;                       // the same with the slots still loading
     int shadow;                         // misses run from the shadow experts
@@ -38,7 +40,7 @@ struct ecache {
     dispatch_queue_t pf_queue;
     int32_t *owner; uint64_t *used, tick;
     uint8_t *pool;
-    int fd[MAX_LAYERS][3]; off_t off[MAX_LAYERS][3];   // gate, up, down tensors: file and offset (read, not mmap:
+    int fd[MAX_LAYERS][3]; int64_t off[MAX_LAYERS][3];   // gate, up, down tensors: file and offset (read, not mmap:
                                                        // faulting 16 KB pages one by one ran ~4 ms per expert)
     struct { int il, n, pf; } req[RING];
     uint64_t issued, served;            // handshake r waits for event 2r + 1, released at 2r + 2
@@ -53,9 +55,9 @@ size_t ecache_bytes(void) {
 }
 
 // METALMOE_EXPERT_CACHE_GB=auto: what is free once every other buffer exists, the smaller of the GPU working set left
-// and the pages macOS can hand out (free, inactive, purgeable, speculative), minus a reserve for the page cache the
+// and the pages macOS can hand out without swapping (free, of files, purgeable), minus a reserve for the page cache the
 // misses are read through, the prompt snapshots and other apps
-static size_t ecache_auto_bytes(gpu *g) {
+static size_t ecache_auto_bytes(gpu *g, size_t pending) {
     const size_t reserve = 6000000000ull;
     size_t gpu_left = g->dev.recommendedMaxWorkingSetSize > g->dev.currentAllocatedSize
                     ? g->dev.recommendedMaxWorkingSetSize - g->dev.currentAllocatedSize : 0;
@@ -63,7 +65,8 @@ static size_t ecache_auto_bytes(gpu *g) {
     size_t sys = gpu_left;
     if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&v, &n) == KERN_SUCCESS &&
         host_page_size(mach_host_self(), &page) == KERN_SUCCESS)
-        sys = (size_t)(v.free_count + v.inactive_count + v.purgeable_count + v.speculative_count) * page;
+        sys = (size_t)(v.free_count + v.external_page_count + v.purgeable_count) * page;
+    sys = sys > pending ? sys - pending : 0;
     size_t avail = gpu_left < sys ? gpu_left : sys, bytes = avail > reserve ? avail - reserve : 0;
     fprintf(stderr, "expert cache auto: GPU working set left %.1f GB, reclaimable memory %.1f GB, reserve %.1f GB\n",
             gpu_left / 1e9, sys / 1e9, reserve / 1e9);
@@ -78,23 +81,31 @@ int ecache_is_expert(const metalmoe *m, const void *d) {
     return 0;
 }
 
-static void load(ecache *c, int il, int e, int slot) {
-    for (int mat = 0; mat < 3; mat++) {
-        uint8_t *dst = c->pool + (3 * (size_t)slot + mat) * c->mb;
-        off_t at = c->off[il][mat] + (off_t)e * c->mb;
-        for (size_t got = 0; got < c->mb;) {
-            ssize_t r = pread(c->fd[il][mat], dst + got, c->mb - got, at + got);
-            if (r <= 0) { perror("expert cache: pread"); exit(1); }   // the file was validated: only I/O errors land here
-            got += r;
-        }
+// nocache: macOS reads past its page cache only whole pages of the file into whole pages of memory, so the matrix starts
+// in its slot as far into a page as in the file (mb is a multiple of the page: the same for every expert of a tensor)
+static size_t lead(const ecache *c, int il, int mat) { return c->st > c->mb ? (size_t)c->off[il][mat] % PAGE : 0; }
+uint64_t ecache_at(const gpu *g, int il, int mat, uint64_t *stride) {
+    const ecache *c = g->ec;
+    *stride = c->nm * c->st;
+    return mat * c->st + lead(c, il, mat);
+}
+static void load_mat(ecache *c, int il, int e, int slot, int mat) {
+    size_t skip = lead(c, il, mat), len = skip ? c->st : c->mb;   // the last page may end with the file
+    uint8_t *dst = c->pool + (c->nm * (size_t)slot + mat) * c->st;
+    off_t at = c->off[il][mat] + (off_t)e * c->mb - skip;
+    for (size_t got = 0; got < skip + c->mb;) {
+        ssize_t r = pread(c->fd[il][mat], dst + got, len - got, at + got);
+        if (r <= 0) { perror("expert cache: pread"); exit(1); }   // the file was validated: only I/O errors land here
+        got += r;
     }
 }
+static void load(ecache *c, int il, int e, int slot) { for (int mat = 0; mat < c->nm; mat++) load_mat(c, il, e, slot, mat); }
 
 // Give the missing experts among n picks of layer il slots: least recently used, not picked in this tick (those
 // the GPU reads now or next). Returns how many got one (all, unless the slots run out); their experts and slots in
 // miss / slot, the table already updated.
 static int place(ecache *c, int il, const int32_t *ids, int n, int *miss, int *slot, int must) {
-    int NE = c->NE, nm = 0;
+    int NE = c->NE, nm = 0, last = c->scan && n > NE;   // last: a prefill block, the slots used last go first
     int32_t *t = c->map + (size_t)il * NE;
     for (int i = 0; i < n; i++) {
         int e = ids[i];
@@ -103,8 +114,12 @@ static int place(ecache *c, int il, const int32_t *ids, int n, int *miss, int *s
     }
     for (int k = 0; k < nm; k++) {
         int v = -1;
-        for (int s = 0; s < c->n_slot; s++)   // a slot still being prefetched into is not free (shadow: waited for)
-            if (c->used[s] < c->tick && (c->shadow || c->pref[s] != PF_LOADING) && (v < 0 || c->used[s] < c->used[v])) v = s;
+        uint64_t best = UINT64_MAX;
+        for (int s = 0; s < c->n_slot; s++) {   // a slot still being prefetched into is not free (shadow: waited for)
+            if (c->used[s] >= c->tick || (!c->shadow && c->pref[s] == PF_LOADING)) continue;
+            uint64_t key = c->owner[s] < 0 ? 0 : last ? UINT64_MAX - 1 - c->used[s] : c->used[s];
+            if (key < best) best = key, v = s;
+        }
         if (v < 0 && must) { __builtin_arm_yield(); k--; continue; }   // the rest are prefetch loads in flight: one ends
         if (v < 0) {   // a prefetch keeps what fits
             for (int j = k; j < nm; j++) t[miss[j]] = -1;
@@ -120,7 +135,7 @@ static int place(ecache *c, int il, const int32_t *ids, int n, int *miss, int *s
 
 // handshake r: load the experts its layer picked and release the GPU; then prefetch the next layer's guesses
 static void serve(ecache *c, uint64_t r) {
-    int il = c->req[r % RING].il, n = c->req[r % RING].n, miss[256], slot[256], NE = c->NE;
+    int il = c->req[r % RING].il, n = c->req[r % RING].n, miss[1024], slot[1024], NE = c->NE;   // at most NE distinct picks
     c->tick++;
     int32_t *t = c->map + (size_t)il * NE;
     for (int i = 0; i < n; i++) {   // picks a prefetch got right: wait for that load only
@@ -133,7 +148,8 @@ static void serve(ecache *c, uint64_t r) {
     int nm = place(c, il, c->ids, n, miss, slot, 1);
     c->hits += n; c->loads += nm;
     const int *ms = miss, *sl = slot;   // blocks capture pointers
-    if (!bg) dispatch_apply((size_t)nm, DISPATCH_APPLY_AUTO, ^(size_t k) { load(c, il, ms[k], sl[k]); });
+    size_t mats = c->nm;   // an expert's matrices together: 0.49 instead of 0.63 ms for one of Mistral 5's
+    if (!bg) dispatch_apply(nm * mats, DISPATCH_APPLY_AUTO, ^(size_t k) { load_mat(c, il, ms[k / mats], sl[k / mats], (int)(k % mats)); });
     else for (int k = 0; k < nm; k++) {
         int e = miss[k], s = slot[k];
         c->pref[s] = PF_MISS; c->ready[s] = c->tick + c->lag;
@@ -150,7 +166,7 @@ static void serve(ecache *c, uint64_t r) {
     c->ev.signaledValue = 2 * r + 2;
     if (!c->req[r % RING].pf || bg) return;   // a decode prefetch's timing would pick the copy
     // guesses: slots of this tick are protected, the GPU is now reading this layer's experts
-    int pm[256], ps[256], np = place(c, il + 1, c->pred, n, pm, ps, 0);
+    int pm[1024], ps[1024], np = place(c, il + 1, c->pred, n, pm, ps, 0);
     c->pre += np;
     for (int k = 0; k < np; k++) {
         int e = pm[k], s = ps[k], l1 = il + 1;
@@ -174,39 +190,29 @@ static void *service(void *arg) {
     return NULL;
 }
 
-void ecache_init(gpu *g, metalmoe *m) {
-    size_t bytes = ecache_bytes();
-    if (!bytes) return;
+void ecache_start(gpu *g, const ecache_src *src, size_t bytes) {
     ecache *c = calloc(1, sizeof *c);
-    c->NE = m->n_expert; c->L = m->n_layer;
-    c->mb = row_bytes(m->L[0].gate_exps.type, m->n_embd) * m->n_ff_exp;
-    for (int il = 0; il < m->n_layer; il++) {
-        const layer *l = &m->L[il];
-        if (row_bytes(l->gate_exps.type, m->n_embd) * m->n_ff_exp != c->mb || row_bytes(l->up_exps.type, m->n_embd) * m->n_ff_exp != c->mb ||
-            row_bytes(l->down_exps.type, m->n_ff_exp) * m->n_embd != c->mb) {
-            fprintf(stderr, "expert cache: expert matrices of different sizes, cache off\n"); free(c); return;
-        }
-        const void *src[3] = { l->gate_exps.d, l->up_exps.d, l->down_exps.d };
-        for (int k = 0; k < 3; k++)
-            for (int s = 0; s < m->n_shards; s++) {
-                const gguf *f = &m->shard[s];
-                if ((const uint8_t *)src[k] >= f->map && (const uint8_t *)src[k] < f->map + f->size)
-                    c->fd[il][k] = f->fd, c->off[il][k] = (const uint8_t *)src[k] - f->map;
-            }
+    c->NE = src->NE; c->L = src->n_layer; c->nm = src->nm; c->mb = src->mb; c->scan = src->scan;
+    memcpy(c->fd, src->fd, sizeof c->fd); memcpy(c->off, src->off, sizeof c->off);
+    c->st = c->mb;
+    if (src->nocache && c->mb % PAGE == 0) {
+        c->st += PAGE;
+        for (int il = 0; il < c->L; il++) for (int k = 0; k < c->nm; k++) fcntl(c->fd[il][k], F_NOCACHE, 1);
     }
-    int all = m->n_layer * m->n_expert;
-    if (bytes == 1) bytes = ecache_auto_bytes(g);   // auto: clamped below to one layer .. every expert
-    c->n_slot = (int)(bytes / (3 * c->mb));
-    if (c->n_slot < m->n_expert) c->n_slot = m->n_expert;   // one layer's picks must fit at once
-    if (c->n_slot > all) c->n_slot = all;
-    g->pool = [g->dev newBufferWithLength:3 * c->mb * c->n_slot options:MTLResourceStorageModeShared];
+    if (c->NE > 1024) { fprintf(stderr, "expert cache: more than 1024 experts per layer\n"); exit(1); }
+    int all = c->L * c->NE;
+    if (bytes == 1) bytes = ecache_auto_bytes(g, src->pending);   // auto: clamped below to one layer .. every expert
+    size_t eb = c->nm * c->st, slots = bytes / eb;
+    c->n_slot = slots > (size_t)all ? all : (int)slots;
+    if (c->n_slot < c->NE) c->n_slot = c->NE;   // one layer's picks must fit at once
+    g->pool = [g->dev newBufferWithLength:eb * c->n_slot options:MTLResourceStorageModeShared];
     if (!g->pool) { fprintf(stderr, "expert cache: no pool of %d slots\n", c->n_slot); exit(1); }
     c->pool = g->pool.contents;
     c->tbl = (int32_t *)g->I.contents + g->i_tbl; c->ids = (const int32_t *)g->I.contents + g->i_ids;
     c->pred = (const int32_t *)g->I.contents + g->i_pred; c->pref = calloc(c->n_slot, 1);
     c->pf_queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
     c->map = malloc(sizeof *c->map * all); c->shadow = g->shadow;
-    c->ready = calloc(c->n_slot, sizeof *c->ready); c->lag = 2 * m->n_layer;
+    c->ready = calloc(c->n_slot, sizeof *c->ready); c->lag = 2 * c->L;
     for (int i = 0; i < all; i++) c->tbl[i] = c->map[i] = -1;
     c->owner = malloc(sizeof *c->owner * c->n_slot); c->used = calloc(c->n_slot, sizeof *c->used);
     for (int s = 0; s < c->n_slot; s++) c->owner[s] = -1;
@@ -216,13 +222,38 @@ void ecache_init(gpu *g, metalmoe *m) {
     pthread_create(&th, NULL, service, c);
     pthread_detach(th);
     g->ec = c;
-    fprintf(stderr, "expert cache: %d of %d experts (%.1f GB)\n", c->n_slot, all, 3.0 * c->mb * c->n_slot / 1e9);
+    fprintf(stderr, "expert cache: %d of %d experts (%.1f GB)\n", c->n_slot, all, (double)eb * c->n_slot / 1e9);
+}
+
+void ecache_init(gpu *g, metalmoe *m) {
+    size_t bytes = ecache_bytes();
+    if (!bytes) return;
+    ecache_src c = { .n_layer = m->n_layer, .NE = m->n_expert, .nm = 3, .mb = row_bytes(m->L[0].gate_exps.type, m->n_embd) * m->n_ff_exp };
+    for (int il = 0; il < m->n_layer; il++) {
+        const layer *l = &m->L[il];
+        if (row_bytes(l->gate_exps.type, m->n_embd) * m->n_ff_exp != c.mb || row_bytes(l->up_exps.type, m->n_embd) * m->n_ff_exp != c.mb ||
+            row_bytes(l->down_exps.type, m->n_ff_exp) * m->n_embd != c.mb) {
+            fprintf(stderr, "expert cache: expert matrices of different sizes, cache off\n"); return;
+        }
+        const void *src[3] = { l->gate_exps.d, l->up_exps.d, l->down_exps.d };
+        for (int k = 0; k < 3; k++)
+            for (int s = 0; s < m->n_shards; s++) {
+                const gguf *f = &m->shard[s];
+                if ((const uint8_t *)src[k] >= f->map && (const uint8_t *)src[k] < f->map + f->size)
+                    c.fd[il][k] = f->fd, c.off[il][k] = (const uint8_t *)src[k] - f->map;
+            }
+    }
+    ecache_start(g, &c, bytes);
 }
 
 // Encode the handshake of layer il, whose router picked n entries: end the encoder, signal, wait, open a new encoder.
 id<MTLComputeCommandEncoder> ecache_handshake(gpu *g, id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> e, int il, int n, int pf) {
-    ecache *c = g->ec;
     [e endEncoding];
+    ecache_wait(g, cb, ecache_signal(g, cb, il, n, pf));
+    return [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+}
+uint64_t ecache_signal(gpu *g, id<MTLCommandBuffer> cb, int il, int n, int pf) {
+    ecache *c = g->ec;
     pthread_mutex_lock(&c->mu);
     while (c->issued - c->served >= RING) { pthread_mutex_unlock(&c->mu); __builtin_arm_yield(); pthread_mutex_lock(&c->mu); }
     uint64_t r = c->issued++;
@@ -230,9 +261,9 @@ id<MTLComputeCommandEncoder> ecache_handshake(gpu *g, id<MTLCommandBuffer> cb, i
     pthread_cond_signal(&c->cv);
     pthread_mutex_unlock(&c->mu);
     [cb encodeSignalEvent:c->ev value:2 * r + 1];
-    [cb encodeWaitForEvent:c->ev value:2 * r + 2];
-    return [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    return r;
 }
+void ecache_wait(gpu *g, id<MTLCommandBuffer> cb, uint64_t r) { [cb encodeWaitForEvent:g->ec->ev value:2 * r + 2]; }
 
 // After a failed command buffer its handshakes never signal: drop them and release any waiter.
 void ecache_release(gpu *g) {
@@ -244,11 +275,15 @@ void ecache_release(gpu *g) {
     pthread_mutex_unlock(&c->mu);
 }
 
+void ecache_stats(const gpu *g, uint64_t *hits, uint64_t *loads, int *slots) {
+    const ecache *c = g ? g->ec : NULL;
+    *hits = c ? c->hits : 0; *loads = c ? c->loads : 0; *slots = c ? c->n_slot : 0;
+}
 uint64_t metalmoe_gpu_expert_shadowed(const metalmoe *m) { gpu *g = m->gpu; return g && g->ec ? g->ec->shadowed : 0; }
 
 void metalmoe_gpu_expert_cache_stats(const metalmoe *m, uint64_t *hits, uint64_t *loads, int *slots, uint64_t *pre, uint64_t *pre_used) {
     gpu *g = m->gpu; ecache *c = g ? g->ec : NULL;
-    *hits = c ? c->hits : 0; *loads = c ? c->loads : 0; *slots = c ? c->n_slot : 0;
+    ecache_stats(g, hits, loads, slots);
     if (pre) *pre = c ? c->pre : 0;
     if (pre_used) *pre_used = c ? c->pre_used : 0;
 }

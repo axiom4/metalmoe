@@ -211,6 +211,21 @@ template <typename TY> static inline void dq_nvfp4(device const uchar *row, uint
     float d = ue4m3(b[s]); device const uchar *q = b + 4 + 8 * s;
     for (int j = 0; j < 8; j++) { y[j] = TY(d * FP4_T[q[j] & 15]); y[j + 8] = TY(d * FP4_T[q[j] >> 4]); }
 }
+// mxfp4: blocks of 32 values, 17 bytes: the scale's exponent (E8M0, halved as in ggml: 2^(e - 128)), then 16 bytes of
+// E2M1 pairs (value j low nibble, value j + 16 high)
+static inline void chunk_mxfp4(device const uchar *row, uint c, thread float4 *w) {
+    device const uchar *b = row + c * 17;
+    float d = ldexp(1.0f, int(b[0]) - 113);   // * 2^15, the scale of e2m1_h2
+    for (int j = 0; j < 4; j++) {
+        uint q = as_type<uint>(uchar4(*(device const packed_uchar4 *)(b + 1 + 4 * j)));   // unaligned: read as bytes
+        w[j] = e2m1_lo4(q) * d; w[4 + j] = e2m1_lo4(q >> 4) * d;
+    }
+}
+template <typename TY> static inline void dq_mxfp4(device const uchar *row, uint c, uint h, threadgroup TY *y) {
+    device const uchar *b = row + c * 17;
+    float d = ldexp(1.0f, int(b[0]) - 128);
+    for (int j = 0; j < 16; j++) y[j] = TY(d * FP4_T[(b[1 + j] >> (4 * h)) & 15]);
+}
 // Interleaved M-RoPE (rope sections 11/11/10 over 32 pairs): pair i turns by the cell's t (i % 3 == 0), h (1) or w (2)
 // position; mp[cell] = (t, h, w, 0). Text cells have t = h = w: plain rope at t.
 static inline float mrope_pos(device const uint4 *mp, uint cell, uint i) {

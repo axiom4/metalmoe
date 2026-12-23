@@ -70,6 +70,7 @@ int wtype(int t) {
     case T_Q6_K: return WT_Q6_K;
     case T_Q2_K: return WT_Q2_K;
     case T_NVFP4: return WT_NVFP4;
+    case T_MXFP4: return WT_MXFP4;
     }
     fprintf(stderr, "no GPU matmul for type %d\n", t); exit(1);
 }

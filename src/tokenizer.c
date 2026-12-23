@@ -14,6 +14,7 @@ struct tokenizer {
     int32_t *special; int n_special;              // control + user-defined ids, longest first
     int32_t eos, im_end, endoftext;
     int gpt4o;                                    // tokenizer.ggml.pre "inkling2": GPT-4o pre-tokenizer, whole pre-tokens first
+    int tekken;                                   // "tekken-num3" (Mistral 5): the same with gpt4o set, but for the differences below
     uint32_t byte2cp[256];
     int16_t cp2byte[512];                         // mapped codepoints are all < 512
 };
@@ -109,6 +110,8 @@ tokenizer *tok_load(const gguf *g) {
     t->eos = ke ? (int32_t)ke->v.u : -1;
     const gkv *kp = gguf_find(g, "tokenizer.ggml.pre");
     t->gpt4o = kp && kp->type == GT_STR && kp->v.s.n == 8 && !memcmp(kp->v.s.s, "inkling2", 8);
+    t->tekken = kp && kp->type == GT_STR && kp->v.s.n == 11 && !memcmp(kp->v.s.s, "tekken-num3", 11);
+    t->gpt4o |= t->tekken;
     t->im_end = tok_find(t, "<|im_end|>");
     if (t->im_end < 0) t->im_end = tok_find(t, "<|eot|>");   // Muse Glimmer's end of turn (its eos is <|end_of_text|>)
     t->endoftext = tok_find(t, "<|endoftext|>");
@@ -211,6 +214,18 @@ static int contraction(const uint32_t *c, int n, int j) {
     if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l')) return j + 3;
     return j;
 }
+// Tekken: the exact classes (U = letters and marks but Ll, W = but Lu and Lt), no contractions, digits in groups of 3
+// from the right
+static int is_TU(uint32_t c) { return c < 128 ? c >= 'A' && c <= 'Z' : is_LM(c) && !in_tab(UNI_LL, NT(UNI_LL), c); }
+static int is_TW(uint32_t c) { return c < 128 ? c >= 'a' && c <= 'z' : is_LM(c) && !in_tab(UNI_LUT, NT(UNI_LUT), c); }
+static int letters_tekken(const uint32_t *c, int n, int s, int alt) {
+    int a = s; while (a < n && is_TU(c[a])) a++;
+    int k = a;
+    if (alt == 2) { if (a == s) return -1; }
+    else { while (k >= s && !(k < n && is_TW(c[k]))) k--; if (k < s) return -1; }
+    while (k < n && is_TW(c[k])) k++;
+    return k;
+}
 static int letters(const uint32_t *c, int n, int s, int alt) {   // one of the two letter alternatives at s, or -1
     int a = s; while (a < n && is_U(c[a])) a++;                   // U run [s, a)
     if (alt == 2) { if (a == s) return -1; while (a < n && is_W(c[a])) a++; return contraction(c, n, a); }
@@ -219,13 +234,15 @@ static int letters(const uint32_t *c, int n, int s, int alt) {   // one of the t
     }
     return -1;
 }
-static int pre_match_gpt4o(const uint32_t *c, int n, int i) {
+static int pre_match_gpt4o(const uint32_t *c, int n, int i, int tekken) {
+    int (*word)(const uint32_t *, int, int, int) = tekken ? letters_tekken : letters;
     int pre = !is_nl(c[i]) && !is_L(c[i]) && !is_N(c[i]) && i + 1 < n;
     for (int alt = 1; alt <= 2; alt++) {
-        int j = pre ? letters(c, n, i + 1, alt) : -1;
-        if (j < 0) j = letters(c, n, i, alt);
+        int j = pre ? word(c, n, i + 1, alt) : -1;
+        if (j < 0) j = word(c, n, i, alt);
         if (j > i) return j;
     }
+    if (is_N(c[i]) && tekken) { int j = i; while (j < n && is_N(c[j])) j++; return i + ((j - i) % 3 ? (j - i) % 3 : 3); }
     if (is_N(c[i])) { int j = i; while (j < n && j < i + 3 && is_N(c[j])) j++; return j; }
     {
         int s = c[i] == ' ' && i + 1 < n && !is_WS(c[i + 1]) && !is_L(c[i + 1]) && !is_N(c[i + 1]) ? i + 1 : i;
@@ -250,7 +267,7 @@ static int encode_text(const tokenizer *t, const unsigned char *s, int len, int3
     for (int i = 0; i < len;) { off[nc] = i; i += utf8_dec(s + i, len - i, &cp[nc]); nc++; }
     off[nc] = len;
     for (int i = 0; i < nc;) {
-        int j = t->gpt4o ? pre_match_gpt4o(cp, nc, i) : pre_match(cp, nc, i);
+        int j = t->gpt4o ? pre_match_gpt4o(cp, nc, i, t->tekken) : pre_match(cp, nc, i);
         n = bpe_word(t, s + off[i], off[j] - off[i], out, cap, n);
         i = j;
     }

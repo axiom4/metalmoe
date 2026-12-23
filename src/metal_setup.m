@@ -7,7 +7,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define PAGE 16384ULL
 #define CHUNK_MAX (16ULL << 30)
 
 static kpipe mkpipe(gpu *g, id<MTLLibrary> lib, const char *name) {
@@ -28,7 +27,7 @@ int load_pipelines(gpu *g) {
 #define X(name) g->name = mkpipe(g, lib, #name);
     PIPELINES(X)
 #undef X
-    static const char *wt[WT_N] = { "q8_0", "q4_K", "bf16", "f32", "q3_K", "q5_K", "q6_K", "q2_K", "nvfp4" };
+    static const char *wt[WT_N] = { "q8_0", "q4_K", "bf16", "f32", "q3_K", "q5_K", "q6_K", "q2_K", "nvfp4", "mxfp4" };
     for (int i = 0; i < WT_N; i++) {
         char nm[32];
         snprintf(nm, sizeof nm, "mv_%s", wt[i]);    g->mv[i] = mkpipe(g, lib, nm);
@@ -65,6 +64,7 @@ void map_tensors(gpu *g, gguf *f, const gtensor **ts, int n) {
             j++;
         }
         end = (end + PAGE - 1) & ~(PAGE - 1);
+        if (g->nch == (int)(sizeof g->ch / sizeof *g->ch)) { fprintf(stderr, "the weights lie in more than %d separate ranges\n", g->nch); exit(1); }
         wchunk *c = &g->ch[g->nch++];
         c->base = f->map + start; c->len = end - start;
         c->buf = [g->dev newBufferWithBytesNoCopy:(void *)c->base length:c->len options:MTLResourceStorageModeShared deallocator:nil];

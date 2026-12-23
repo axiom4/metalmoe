@@ -47,7 +47,7 @@ static void type_geom(uint32_t t, int *blk, int *bytes) {
     case 12: *blk = 256; *bytes = 144; break; case 13: *blk = 256; *bytes = 176; break;
     case 14: *blk = 256; *bytes = 210; break; case 10: *blk = 256; *bytes = 84; break;
     case 11: *blk = 256; *bytes = 110; break; case 20: *blk = 32; *bytes = 18; break;
-    case 40: *blk = 64; *bytes = 36; break;
+    case 39: *blk = 32; *bytes = 17; break;  case 40: *blk = 64; *bytes = 36; break;
     default: *blk = 1; *bytes = 0;
     }
 }
@@ -60,6 +60,20 @@ int gguf_open(gguf *g, const char *path) {
     int r = parse(g, fd);
     if (r) close(fd); else g->fd = fd;
     return r;
+}
+
+int gguf_open_all(gguf *g, int max, const char *path) {
+    if (gguf_open(&g[0], path)) { fprintf(stderr, "cannot open %s\n", path); return 0; }
+    const gkv *sc = gguf_find(&g[0], "split.count");
+    if (!sc || sc->v.u <= 1) return 1;
+    const char *p = strstr(path, "-00001-of-");
+    if (!p) { fprintf(stderr, "split model: pass the -00001-of- shard\n"); return 0; }
+    if (sc->v.u > (uint64_t)max) { fprintf(stderr, "split model: more than %d files\n", max); return 0; }
+    for (int i = 2; i <= (int)sc->v.u; i++) {   // ...-00001-of-0000N.gguf -> its siblings
+        char sp[1024]; snprintf(sp, sizeof sp, "%.*s-%05d%s", (int)(p - path), path, i, p + 6);
+        if (gguf_open(&g[i - 1], sp)) { fprintf(stderr, "cannot open %s\n", sp); return 0; }
+    }
+    return (int)sc->v.u;
 }
 
 static int parse(gguf *g, int fd) {
@@ -157,6 +171,6 @@ const char *gguf_type_name(uint32_t t) {
     switch (t) {
     case 0: return "f32"; case 1: return "f16"; case 2: return "q4_0"; case 8: return "q8_0";
     case 10: return "q2_K"; case 11: return "q3_K"; case 12: return "q4_K"; case 13: return "q5_K"; case 14: return "q6_K";
-    case 20: return "iq4_nl"; case 30: return "bf16"; case 40: return "nvfp4"; default: return "?";
+    case 20: return "iq4_nl"; case 30: return "bf16"; case 39: return "mxfp4"; case 40: return "nvfp4"; default: return "?";
     }
 }

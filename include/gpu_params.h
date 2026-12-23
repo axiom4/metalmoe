@@ -141,6 +141,35 @@ typedef struct {
     float w_scale, beta, lbeta;
 } IMOE;
 
+// Mistral 5 (src/kernels/mistral5.metal, host src/mistral5.m). *_off: floats into A, or into S for weights.
+// three residual streams [T][3][E] at st_off. write: st = mix st + w (u + u2) (u2_off ~0u: none); then n_rd reads:
+// out[k] = rms(sum_s rd[k][s] st[s]) * g[k]
+typedef struct {
+    uint32_t T, E, st_off, u_off, u2_off, write, n_rd, g_off[2], out_off[2];
+    float mix[9], w[3], rd[6], eps;
+} M5RES;
+// y[t] = (x - mean) / sqrt(var + eps) * w + b, T rows of n
+typedef struct { uint32_t n, x_off, y_off, w_off, b_off; float eps; } M5LN;
+// q [T][QD] as half into the fa layout (one kv head), k and v [T][D] into the caches at pos0
+typedef struct { uint32_t T, D, QD, pos0, q_off, k_off, v_off; } M5KV;
+// indexer: tokens t0 .. t0 + nt score the n cells, sum_h w_h relu(q_h . key) * scale, and each keeps the best top of those
+// it sees (bits, nw words)
+typedef struct { uint32_t t0, nt, n, pos0, NH, D, top, nw, q_off, w_off, sc_stride; float scale; } M5SEL;
+// router: sigmoid, top K of probability (or logit) + bias; sum: y = rms(sum_k w_k eo_k) * g over the latent L
+typedef struct { uint32_t NE, K, L, lg_off, ids_off, w_off, b_off, bias_logit, eo_off, y_off, g_off; float scale, eps; } M5MOE;
+typedef struct { uint32_t n, off; float clamp; } M5ACT;   // x = relu(clamp tanh(x / clamp))^2
+// Gated DeltaProduct: H heads, key dim D = 128, value dim V = 64, M5_R delta updates (steps) per token: decay before the
+// first, read after the last. in_off: conv output rows of C = H (D + R (D + V)). Per head: q [H][T][D], k [H][R T][D],
+// v [H][R T][V], be [H][R T], g [H][T] (log decay; the prefill replaces it with its running sum per chunk).
+// w_s, u_s, aq_s: chunked prefill scratch [H][R T][D], [H][R T][V], [H][T][M5_GC]
+#define M5_R 3
+#define M5_CT 21   // tokens per chunk: 63 steps
+#define M5_GC 64
+typedef struct {
+    uint32_t T, C, H, D, V, in_off, q_off, k_off, v_off, be_off, g_off, al_off, bl_off, gate_off, o_off, dtb_off, a_off, nw_off, w_s, u_s, aq_s;
+    float eps, decay_min;
+} M5GDP;
+
 // DSpark drafter of Inkling 2 (src/kernels/dspark.metal). Buffers: T the target's activations, A the drafter's, S its
 // small f32 weights, KV its context K/V cache in half.
 #define DS_NL 3
