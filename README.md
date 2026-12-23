@@ -155,7 +155,8 @@ Recommended settings, on a 36 GB machine:
 - **Repetition**: a reply whose text ends in the same 64+ byte block 4 times in a row is ended (`end_turn`), with
   `repetition loop: stopped` in the log.
 - **Output**: text streams as it is generated; tool calls are parsed at the end of the reply into `tool_use`
-  blocks (up to 64), each parameter typed by the tool's schema; a call that does not parse is sent as text.
+  blocks (up to 64), each parameter typed by the tool's schema; a call that does not parse is sent as text. A value may
+  hold the tags of the format itself (a file about tool calls).
   `stop_sequences` end the text before them (`stop_reason: stop_sequence`).
 - **Prompt cache**: a request that extends the last conversation evaluates only the new tokens. Checkpoints without
   K/V (60 MB each, up to 6) at message boundaries 2048+ tokens apart and at the end of each prompt rewind a reply

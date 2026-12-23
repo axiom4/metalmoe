@@ -815,6 +815,24 @@ static void call_input(const jv *tools, const char *name, const char *k, const c
 
 typedef struct { char name[256]; sb input; } call;
 
+// Where the value at v ends: at the </parameter> that another parameter or the end of the call follows. A value may hold such tags
+// itself (a file about this format): pairs of them are skipped. If they do not pair up, at the first such place, but only in a whole
+// reply: in one cut short the real end is missing.
+static const char *value_end(const char *v) {
+    const char *first = NULL; int open = 0;
+    for (const char *p = v; (p = strstr(p, "parameter")); p += 9) {
+        if (p[-1] == '<' && p[9] == '=') open++;
+        if (p[-1] != '/' || p[-2] != '<' || p[9] != '>') continue;
+        const char *a = p + 10; while (*a == '\n' || *a == ' ') a++;
+        int ends = !strncmp(a, "<parameter=", 11) || !strncmp(a, "</function>", 11);
+        if (ends && !open) return p - 2;
+        if (ends && !first) first = p - 2;
+        if (open) open--;
+    }
+    size_t n = strlen(v);
+    while (n && strchr(" \n", v[n - 1])) n--;
+    return n >= 12 && !strncmp(v + n - 12, "</tool_call>", 12) ? first : NULL;
+}
 // "<tool_call>\n<function=NAME>\n<parameter=K>\nV\n</parameter>\n...</function>\n</tool_call>", repeated; at most max.
 // Only whole calls: one cut short (the reply hit max_tokens or the context) would reach the client without its last
 // parameters.
@@ -835,7 +853,7 @@ static int parse_calls(const char *s, const jv *tools, call *calls, int max) {
             const char *k = s + 11, *ke = strchr(k, '>'), *v, *ve;
             if (!ke) break;
             v = ke + 1 + (ke[1] == '\n');
-            if (!(ve = strstr(v, "</parameter>"))) break;
+            if (!(ve = value_end(v))) break;
             s = ve + 12;
             if (ve > v && ve[-1] == '\n') ve--;
             char key[256]; snprintf(key, sizeof key, "%.*s", (int)(ke - k), k);
@@ -1985,6 +2003,19 @@ static int selftest(void) {
     int ncut = parse_calls("<function=Write>\n<parameter=file_path>\n/a.html\n</parameter>\n<parameter=content>\n<html>", NULL, cut, 2);
     for (int i = 0; i < ncut; i++) free(cut[i].input.p);
     ok &= ncut == 0;
+    // values that hold such tags: a whole example, a closing tag alone, an opening one alone; the first, cut short, is no call
+    #define EXAMPLE "E.g.\n<tool_call>\n<function=F>\n<parameter=K>\nV\n</parameter>\n</function>\n</tool_call>\nand "
+    static const char *const val[] = { EXAMPLE "so on.", "The tag </parameter> closes.", "Like <parameter=K>, open.", EXAMPLE "so" };
+    for (int i = 0; i < 4; i++) {
+        sb t = {0}, want = {0};
+        sb_printf(&t, "<function=Write>\n<parameter=content>\n%s", val[i]);
+        if (i < 3) sb_puts(&t, "\n</parameter>\n<parameter=file_path>\n/a.md\n</parameter>\n</function>\n</tool_call>");
+        sb_puts(&want, "{\"content\": "); jw_str(&want, val[i], strlen(val[i])); sb_puts(&want, ", \"file_path\": \"/a.md\"}");
+        int k = parse_calls(t.p, NULL, cut, 2);
+        if (k != (i < 3) || (k && strcmp(cut[0].input.p, want.p))) { printf("  tags in a value, case %d: %d calls, %s\n", i, k, k ? cut[0].input.p : ""); ok = 0; }
+        while (k--) free(cut[k].input.p);
+        free(t.p); free(want.p);
+    }
     printf("tool calls: %s\n", ok ? "parsed" : "WRONG");
     for (int i = 0; i < nc; i++) { if (!ok) printf("  %s %s\n", c[i].name, c[i].input.p); free(c[i].input.p); }
     bad |= !ok;
