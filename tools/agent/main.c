@@ -595,7 +595,7 @@ static int run_prompt(const char *text, const char *shown) {
     g_interrupt = 0;
     int rc = conv_run(&MAIN);
     g_interrupt = 0;
-    char *br = git_branch(); tui_stats(-1, mono() - t0, br ? br : ""); free(br);
+    if (tui_active) { char *br = git_branch(); tui_stats(-1, mono() - t0, br ? br : ""); free(br); }
     session_save(&MAIN.msgs, &g_todos);
     return rc;
 }
@@ -1012,24 +1012,11 @@ int main(int argc, char **argv) {
     if (cont || (resume && resume_id)) {
         if (session_load(resume_id, &MAIN.msgs, &g_todos)) { fprintf(g_errf ? g_errf : stderr, "no session to resume in %s\n", C.cwd); return 1; }
     }
-    if (print) {
-        if (!prompt.n) { fprintf(g_errf ? g_errf : stderr, "no prompt\n"); return 2; }
-        MAIN.system = build_system(NULL);
-        MAIN.tools = tools_schema(0, NULL);
-        add_user(&MAIN, text_block(prompt.p));
-        attach_files(prompt.p);
-        int rc = conv_run(&MAIN);
-        char *t = last_text(&MAIN);   // the final answer only
-        if (t) printf("%s\n", t);
-        free(t);
-        session_save(&MAIN.msgs, &g_todos);
-        tools_cleanup();
-        return rc ? 1 : 0;
-    }
-    if (tui_start()) { fprintf(g_errf ? g_errf : stderr, "not a terminal: use -p for a one-shot answer\n"); return 2; }
-    atexit(tui_stop);
-    commands_load();
-    {
+    if (print && !prompt.n) { fprintf(g_errf ? g_errf : stderr, "no prompt\n"); return 2; }
+    if (!print) {
+        if (tui_start()) { fprintf(g_errf ? g_errf : stderr, "not a terminal: use -p for a one-shot answer\n"); return 2; }
+        atexit(tui_stop);
+        commands_load();
         char *w = xasprintf("metalmoe-agent · %s · %s\n%s\n/help for commands · shift+tab: permission mode · esc: interrupt",
                             C.local ? model : C.model, C.local ? "engine in this process (loading…)" : C.base_url, C.cwd);
         tui_add(E_INFO, 0, w); free(w);
@@ -1037,7 +1024,8 @@ int main(int argc, char **argv) {
     mcp_start();
     MAIN.system = build_system(NULL);
     MAIN.tools = tools_schema(0, NULL);
-    if (resume && !resume_id) slash("/resume");
+    if (print) {}
+    else if (resume && !resume_id) slash("/resume");
     else if (MAIN.msgs.n) { replay(&MAIN.msgs); tui_todos(&g_todos); tui_notice("Resumed session %s.", C.session_id); }
     {
         jv sin = jobj(); jset(&sin, "source", jstrv(MAIN.msgs.n ? "resume" : "startup"));
@@ -1045,9 +1033,15 @@ int main(int argc, char **argv) {
         if (h.context) pending_ctx = xstrdup(h.context);
         hook_out_free(&h);
     }
-    { char *br = git_branch(); tui_stats(-1, -1, br ? br : ""); free(br); }
-    if (prompt.n) run_prompt(prompt.p, NULL);
-    for (;;) {
+    int rc = 0;
+    if (!print) { char *br = git_branch(); tui_stats(-1, -1, br ? br : ""); free(br); }
+    if (prompt.n) rc = run_prompt(prompt.p, NULL);
+    if (print) {
+        char *t = last_text(&MAIN);   // the final answer only
+        if (t) printf("%s\n", t);
+        free(t);
+    }
+    while (!print) {
         char *line = tui_input();
         if (!line) break;
         g_interrupt = 0;   // an Esc that stopped /compact
@@ -1068,6 +1062,6 @@ int main(int argc, char **argv) {
     tools_cleanup();
     mcp_stop();
     tui_stop();
-    if (MAIN.msgs.n) printf("Session %s saved · resume with: metalmoe_agent -r %s\n", C.session_id, C.session_id);
-    return 0;
+    if (!print && MAIN.msgs.n) printf("Session %s saved · resume with: metalmoe_agent -r %s\n", C.session_id, C.session_id);
+    return print && rc;
 }
