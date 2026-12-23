@@ -14,7 +14,7 @@
 #include <unistd.h>
 
 jv g_todos;
-enum { MAX_RESULT = 30000 };
+enum { MAX_RESULT = 30000, MAX_READ = 100000 };
 
 // ---------------------------------------------------------------- schemas
 static const char *SCHEMAS = "["
@@ -194,6 +194,11 @@ static tool_result t_read(const jv *in, sb *disp) {
     struct stat st;
     if (stat(p, &st)) { tool_result r = fail("File does not exist: %s", p); free(p); return r; }
     if (S_ISDIR(st.st_mode)) { tool_result r = fail("%s is a directory; use Bash ls or Glob to list it", p); free(p); return r; }
+    if (!S_ISREG(st.st_mode)) { tool_result r = fail("%s is not a regular file", p); free(p); return r; }   // reading a pipe would wait for ever
+    const char *x = strrchr(p, '.');
+    if (st.st_size > 50000000 && (!x || strcasecmp(x, ".pdf"))) {
+        tool_result r = fail("%s is too large (%lld MB). Look at parts of it with Bash: head, tail, sed -n, grep", p, (long long)st.st_size / 1000000); free(p); return r;
+    }
     size_t n; char *t = read_file(p, &n);
     if (!t) { tool_result r = fail("Cannot read %s", p); free(p); return r; }
     if (n > 4 && !memcmp(t, "%PDF-", 5)) { tool_result r = read_pdf(p, t, n, jgets(in, "pages"), disp); free(t); free(p); return r; }
@@ -201,17 +206,18 @@ static tool_result t_read(const jv *in, sb *disp) {
     int off = jgeti(in, "offset", 1), lim = jgeti(in, "limit", 2000);
     if (off < 1) off = 1;
     if (lim < 1) lim = 2000;
-    sb o = {0}; int line = 1, shown = 0;
-    for (char *s = t; *s && shown < lim; line++) {
+    sb o = {0}; int line = 1, shown = 0; char *s = t;
+    for (; *s && shown < lim && o.n < MAX_READ; line++) {
         char *e = strchr(s, '\n'); size_t ln = e ? (size_t)(e - s) : strlen(s);
         if (line >= off) {
             sb_printf(&o, "%6d\t", line);
             if (ln > 2000) { sb_put(&o, s, 2000); sb_puts(&o, "… [line truncated]"); } else sb_put(&o, s, ln);
             sb_puts(&o, "\n"); shown++;
         }
-        if (!e) break;
-        s = e + 1;
+        s = e ? e + 1 : s + ln;
     }
+    if (o.n >= MAX_READ && *s) sb_printf(&o, "(Cut here: the text is long. Go on with offset %d.)\n", line);
+    else if (!*s && s < t + n) sb_puts(&o, "(A zero byte follows: the rest of this file is not text and is not shown.)\n");
     if (!n) sb_puts(&o, "(the file is empty)");
     else if (!shown) sb_printf(&o, "(the file has fewer than %d lines)", off);
     sb_printf(disp, "Read %d lines", shown);
@@ -387,7 +393,11 @@ static tool_result t_bash_output(const jv *in, sb *disp) {
     if (!b) return fail("No background shell with that ID");
     bg_reap(b);
     FILE *f = fopen(b->file, "rb"); sb o = {0};
-    if (f) { fseeko(f, b->off, SEEK_SET); char t[65536]; size_t k; while ((k = fread(t, 1, sizeof t, f)) > 0) sb_put(&o, t, k); b->off = ftello(f); fclose(f); }
+    if (f) {
+        struct stat st; long long skip = fstat(fileno(f), &st) ? 0 : (long long)(st.st_size - b->off - (1 << 20));   // a chatty server: the last MB
+        if (skip > 0) { sb_printf(&o, "[%lld bytes skipped]\n", skip); b->off += skip; }
+        fseeko(f, b->off, SEEK_SET); char t[65536]; size_t k; while ((k = fread(t, 1, sizeof t, f)) > 0) sb_put(&o, t, k); b->off = ftello(f); fclose(f);
+    }
     truncate_middle(&o, MAX_RESULT);
     char *r = b->done ? xasprintf("<status>completed, exit code %d</status>\n<output>\n%s</output>", b->status, o.p ? o.p : "")
                       : xasprintf("<status>running</status>\n<output>\n%s</output>", o.p ? o.p : "");

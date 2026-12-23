@@ -259,8 +259,9 @@ metalmoe_agent -c                             # continue the last session here; 
 - **Tools**: Read, Write, Edit (a Read first, and refused when the file changed since), Bash (the directory persists;
   `run_in_background` with BashOutput and KillShell), Glob and Grep (ripgrep), WebFetch (the page as text, then a
   short question to the model), the server's web search, TodoWrite, Task (subagents, `general-purpose` or
-  custom), AskUserQuestion, ExitPlanMode, and MCP tools. Edit refuses files with zero bytes. Write and Edit replace the
-  file in one step, so a full disk leaves the old one.
+  custom), AskUserQuestion, ExitPlanMode, and MCP tools. A Read gives up to 100 KB and then the line to go on from; files
+  over 50 MB and those that are not regular are refused. Edit refuses files with zero bytes. Write and Edit replace the file
+  in one step, so a full disk leaves the old one.
 - **Pictures** (every model, with its `mmproj` file in `models/`): Read shows an image file to the model (PNG, JPEG,
   GIF, WebP, HEIC, whatever ImageIO decodes; the first frame of an animation), as WebFetch does with an image's URL and
   MCP tools with the images they return. In a prompt, also after `/loop` or a custom command, `@picture.png` attaches
@@ -311,7 +312,8 @@ metalmoe_agent -c                             # continue the last session here; 
   Built in: `/help /clear /compact /resume /model /mode /permissions /mcp /hooks /agents /memory /context /todos
   /init /loop /status /exit`.
 - **Sessions**: saved after each turn in `~/.metalmoe/sessions/<directory>/<id>.json`. Near the window's end
-  (window − output limit − 13k) the conversation is summarized with the request the server recognizes as a compaction.
+  (window − output limit − 13k) the conversation is summarized with the request the server recognizes as a compaction;
+  when it is already too long for that, the largest tool results are shortened first.
 - Not done: notebooks, restoring files on rewind, OAuth for MCP servers.
 
 ## Source map

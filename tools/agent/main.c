@@ -138,6 +138,38 @@ static void ui_block(void *u, int idx, const jv *b) {
     }
 }
 
+// ---------------------------------------------------------------- a request over the context window
+// The longest tool results and attached files lose their middle, until about 60% of the window is used; 0: err is another error, or
+// nothing is left to cut
+static int shrink(jv *msgs, const char *err) {
+    long n, max; const char *e = strstr(err, "too long: ");
+    if (!e || sscanf(e, "too long: %ld tokens > %ld", &n, &max) != 2 || n <= 0) return 0;
+    jv **v = NULL; int nv = 0; double bytes = 0, cut = 0;   // the texts that can be cut; of all
+    for (int i = 0; i < msgs->n; i++) {
+        jv *c = jget(&msgs->a[i], "content");
+        for (int k = 0; c && c->t == J_ARR && k < c->n; k++) {
+            jv *b = &c->a[k], *in = jget(b, "input"), *r = jget(b, "content"), *t = jget(b, "text");
+            if (in) { char *d = jdump(in); bytes += strlen(d); free(d); }
+            if (t && t->t == J_STR && strncmp(t->s, "<system-reminder>\nCalled the Read tool", 38)) { bytes += t->len; t = NULL; }
+            for (int j = -1; j < (r && r->t == J_ARR ? r->n : 0); j++) {
+                jv *x = j >= 0 ? jget(&r->a[j], "text") : r && r->t == J_STR ? r : t;
+                if (!x || x->t != J_STR) continue;
+                bytes += x->len; v = realloc(v, (nv + 1) * sizeof *v); if (!v) abort(); v[nv++] = x;
+            }
+        }
+    }
+    double want = bytes * (1 - 0.6 * max / n);
+    while (cut < want) {
+        jv *x = nv ? v[0] : NULL; for (int i = 1; i < nv; i++) if (v[i]->len > x->len) x = v[i];
+        if (!x || x->len < 2000) break;
+        sb s = { .p = x->s, .n = x->len, .cap = x->len + 1 };
+        truncate_middle(&s, x->len / 2); cut += x->len - s.n; x->s = s.p; x->len = s.n;
+    }
+    free(v);
+    if (cut) tui_notice("The context is full: the longest tool results were cut.");
+    return cut > 0;
+}
+
 // ---------------------------------------------------------------- compaction
 static const char *SUMMARY_PROMPT =
 "Your task is to create a detailed summary of the conversation so far, paying close attention to the user's explicit "
@@ -165,8 +197,8 @@ static int compact(conv *cv, const char *instructions, int automatic) {
     // a trailing assistant message with tool calls would leave them unanswered: the summary request follows a user turn
     add_user(&tmp, text_block(p)); free(p);
     tui_busy("Compacting the conversation");
-    api_resp r;
-    int rc = api_messages(cv->system, &tmp.msgs, &cv->tools, C.max_out, 0, NULL, &r);
+    api_resp r; int rc;
+    for (int i = 0; (rc = api_messages(cv->system, &tmp.msgs, &cv->tools, C.max_out, 0, NULL, &r)) == API_ERR && i < 3 && shrink(&tmp.msgs, r.err); i++) api_resp_free(&r);
     jfree(&tmp.msgs);
     tui_busy(NULL);
     if (rc) { tui_add(E_ERROR, 0, rc == API_INTERRUPTED ? "Compaction interrupted." : r.err); api_resp_free(&r); return -1; }
@@ -213,7 +245,7 @@ static void todo_nag(jv *results) {
 }
 
 int conv_run(conv *cv) {
-    int stop_hook_active = 0, cut = 0;
+    int stop_hook_active = 0, cut = 0, shrunk = 0;
     for (;;) {
         if (!cv->depth && cv->ctx_used > C.ctx - C.max_out - 13000) {
             tui_notice("The context is nearly full: compacting.");
@@ -229,6 +261,7 @@ int conv_run(conv *cv) {
         if (!cv->depth) tui_tokens(cv->ctx_used, cv->out_tok);
         double dt = ui.t_first ? mono() - ui.t_first : 0;
         if (r.out_tok > 1 && dt > 0.05) tui_stats(r.out_tok / dt, -1, NULL);
+        if (rc == API_ERR && shrunk < 3 && shrink(&cv->msgs, r.err)) { api_resp_free(&r); shrunk++; continue; }
         if (rc == API_ERR) { tui_add(E_ERROR, cv->depth, r.err); api_resp_free(&r); return -1; }
         if (rc == API_OK && !strcmp(r.stop, "max_tokens") && cut < 3) {
             // the reply was cut at the output limit: a tool call in it may be incomplete, so calls are dropped
@@ -777,12 +810,28 @@ static int selftest(void) {
     chmod(fp, 0400); CHECK(write_file(fp, "x", 1), "a read-only file"); chmod(fp, 0644);
     unlink(lp); if (symlink("/tmp/mmagent-selftest-nothing", lp)) {}
     CHECK(!write_file(lp, "x", 1) && access("/tmp/mmagent-selftest-nothing", F_OK), "a symlink to nothing is not followed"); unlink(lp); free(lp);
-    // Edit leaves a file with zero bytes alone
-    big[60000] = 0; big[20000] = '\n'; char *bp = xasprintf("%s/big", real); write_file(bp, big, 69999);
-    jv br = jobj(); jset(&br, "file_path", jstrv("big")); r = tool_run(&cv, "Read", &br, 0); free(r.text);
+    // Read: long text in parts, zero bytes, no pipe, nothing huge
+    big[60000] = '\n'; big[20000] = '\n'; char *bp = xasprintf("%s/big", real); int bf = open(bp, O_WRONLY | O_CREAT, 0600);
+    for (int i = 0; i < 100; i++) if (write(bf, big + 18000, 2001) < 0) {}
+    close(bf);
+    jv br = jobj(); jset(&br, "file_path", jstrv("big"));
+    r = tool_run(&cv, "Read", &br, 0); CHECK(!r.is_error && strlen(r.text) < 105000 && strstr(r.text, "Go on with offset"), "a long text is cut"); free(r.text);
+    if (truncate(bp, 60000000)) {}
+    r = tool_run(&cv, "Read", &br, 0); CHECK(r.is_error && strstr(r.text, "too large"), "a huge file"); free(r.text);
+    unlink(bp); if (mkfifo(bp, 0600)) {}
+    r = tool_run(&cv, "Read", &br, 0); CHECK(r.is_error && strstr(r.text, "regular"), "a pipe"); free(r.text); unlink(bp);
+    big[60000] = 0; write_file(bp, big, 69999);
+    r = tool_run(&cv, "Read", &br, 0); CHECK(!r.is_error && strstr(r.text, "zero byte"), "a zero byte far into a text"); free(r.text);
     jset(&br, "old_string", jstrv("\n")); jset(&br, "new_string", jstrv("\n\n"));
     r = tool_run(&cv, "Edit", &br, 0); CHECK(r.is_error && !stat(bp, &fs) && fs.st_size == 69999, "Edit leaves it alone"); free(r.text);
-    jfree(&br); unlink(bp); free(bp); free(big);
+    jfree(&br); unlink(bp); free(bp);
+    // too long a request: the longest results are cut, prompts are not
+    MAIN.msgs = jarr(); add_user(&MAIN, text_block(big)); jv tr = jobj(), trs = jarr(); big[60000] = 'x';
+    jset(&tr, "type", jstrv("tool_result")); jset(&tr, "content", jstrv(big)); jappend(&trs, tr); jset(&MAIN.msgs.a[0], "content", trs); add_user(&MAIN, text_block(big));
+    CHECK(!shrink(&MAIN.msgs, "HTTP 500: x") && shrink(&MAIN.msgs, "HTTP 400: prompt is too long: 40000 tokens > 38000 maximum"), "shrink");
+    trs = *jget(&MAIN.msgs.a[0], "content"); size_t left = jget(&trs.a[0], "content")->len;
+    CHECK(left > 2000 && left < 20000 && jget(&trs.a[1], "text")->len == 69999, "shrink cuts the result"); jfree(&MAIN.msgs); MAIN.msgs = jarr();
+    free(big);
     sleep(1); write_file(fp, "changed\n", 8);
     jset(&e, "old_string", jstrv("changed")); jset(&e, "new_string", jstrv("x"));
     r = tool_run(&cv, "Edit", &e, 0); CHECK(r.is_error && strstr(r.text, "modified since"), "stale file"); free(r.text);
