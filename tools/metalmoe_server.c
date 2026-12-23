@@ -1629,6 +1629,11 @@ static const char *effort_of(const jv *req) {
     return jget(req, "tools") && !(model && strstr(model, "haiku")) ? g_effort : "off";
 }
 
+// One token makes the GPU read all the weights in (5-6 s when the file is not in memory), before the first request needs them
+static pthread_t warm_th; static int warming;
+static void *warm(void *a) { (void)a; int32_t t = 0; e_eval(&t, 1); e_reset(); return NULL; }
+static void warm_wait(void) { if (warming) pthread_join(warm_th, NULL), warming = 0; }
+
 static void messages(int fd, const jv *req) {
     const tokenizer *t = e_tok();
     const jv *mt = jget(req, "max_tokens"), *tools = jget(req, "tools"), *st = jget(req, "stream");
@@ -1645,6 +1650,7 @@ static void messages(int fd, const jv *req) {
     g.tools = tools;
     compaction_note(req);
     render(&r, req, effort);
+    warm_wait();
     as_cached(&r);
     int n = r.n;
     if (n + 2 > g_ctx) {
@@ -2517,7 +2523,9 @@ static int engine_init(const char *path, const char *mtp) {
 // headers, then SSE events or a JSON body) is written to fd, one request at a time; closing the other end stops it.
 int metalmoe_engine_load(const char *path, const char *mtp, const char *mmproj, int n_ctx, const char *snapdir, const char *searx) {
     g_ctx = n_ctx; g_snapdir = snapdir; g_searx = searx; g_mtp = mtp != NULL; g_mmproj = mmproj;
-    return engine_init(path, mtp);
+    int r = engine_init(path, mtp);
+    if (!r) warm(NULL);   // on the agent's loader thread
+    return r;
 }
 void metalmoe_engine_request(int fd, const char *body, size_t n) {
     jv req;
@@ -2568,6 +2576,7 @@ int main(int argc, char **argv) {
     if (s < 0 || bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 16)) { perror("listen"); return 1; }
     fprintf(stderr, "listening on http://127.0.0.1:%d (n_ctx %d, temp %.2f, top-k %d, top-p %.2f, min-p %.3f, effort: %s, workers: %d)\n",
             port, g_ctx, g_temp, g_topk, g_topp, g_minp, g_effort, g_nw ? g_nw : 1);
+    if (!g_nw && !worker) warming = !pthread_create(&warm_th, NULL, warm, NULL);   // beside the loop: cc.sh asks if the server is up. Not with workers: they push out each other's weights
     for (;;) {
         int c = accept(s, NULL, NULL);
         if (c < 0) continue;

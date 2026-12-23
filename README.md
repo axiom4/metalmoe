@@ -174,6 +174,8 @@ Recommended settings, on a 36 GB machine:
   10,936 on Inkling 2 (Claude Code 2.1.354). With `metalmoe_agent`, whose prompt is shorter, a first question in a second
   project starts after 1,882 of 2,301 tokens on Qwen4 and 2,320 of 2,746 on Inkling 2. Muse Glimmer's and Mistral 5's
   templates put the tools after that text, so only some 800 tokens are common and nothing is shared.
+- **Start**: once it listens, the server evaluates one token, so that the weights are in memory when the first request
+  comes. Not with workers (`-n`).
 - **Web search**: Claude Code's WebSearch sends a side request with the `web_search_20250305` server tool. The model
   sees it as a `web_search(query)` function; each call runs on SearXNG (`/search?format=json`, top 8 results after
   `allowed_domains` / `blocked_domains`), the results go back to the model as a tool turn and to the client as
