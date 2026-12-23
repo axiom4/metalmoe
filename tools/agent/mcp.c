@@ -93,6 +93,21 @@ static jv *st_wait(srv *s, int id, int timeout_ms) {
         if (now_ms() - t0 > timeout_ms) { snprintf(s->err, sizeof s->err, "no reply in %d s", timeout_ms / 1000); return NULL; }
     }
 }
+// this process's environment, with the server's "env" entries (own of them, to free) in place of the same names
+static char **st_env(const jv *env, int *own) {
+    extern char **environ;
+    int n = 0, m = 0, k = env && env->t == J_OBJ ? env->n : 0;
+    while (environ[n]) n++;
+    char **e = calloc(n + k + 1, sizeof *e);
+    for (int i = 0; i < k; i++) if (env->a[i].t == J_STR) { char *v = expand(env->a[i].s); e[m++] = xasprintf("%s=%s", env->k[i], v); free(v); }
+    *own = m;
+    for (int i = 0; i < n; i++) {
+        size_t l = strcspn(environ[i], "=") + 1; int dup = 0;
+        for (int j = 0; j < *own; j++) dup |= !strncmp(e[j], environ[i], l);
+        if (!dup) e[m++] = environ[i];
+    }
+    return e;
+}
 static int st_start(srv *s) {
     char *cmd = expand(jgets(&s->cfg, "command"));
     jv *args = jget(&s->cfg, "args"), *env = jget(&s->cfg, "env");
@@ -104,20 +119,12 @@ static int st_start(srv *s) {
     if (pipe(pin) || pipe(pout)) return -1;
     char *logd = xasprintf("%s/logs", C.home_dir); mkdirs(logd);
     char *logf = xasprintf("%s/mcp-%s.log", logd, s->name); free(logd);
-    pid_t pid = fork();
-    if (pid < 0) return -1;
-    if (!pid) {
-        setpgid(0, 0);
-        int lf = open(logf, O_WRONLY | O_CREAT | O_APPEND, 0600);
-        dup2(pin[0], 0); dup2(pout[1], 1); if (lf >= 0) dup2(lf, 2);
-        for (int k = 3; k < 1024; k++) close(k);
-        for (int i = 0; env && env->t == J_OBJ && i < env->n; i++) if (env->a[i].t == J_STR) { char *v = expand(env->a[i].s); setenv(env->k[i], v, 1); }
-        chdir(C.cwd);
-        execvp(argv[0], argv);
-        _exit(127);
-    }
-    setpgid(pid, pid);
-    close(pin[0]); close(pout[1]);
+    int lf = open(logf, O_WRONLY | O_CREAT | O_APPEND, 0600), own;
+    char **ev = st_env(env, &own); pid_t pid;
+    int e = proc_spawn(&pid, argv, C.cwd, ev, pin[0], pout[1], lf >= 0 ? lf : 2, -1);
+    for (int i = 0; i < own; i++) free(ev[i]);
+    free(ev); close(pin[0]); close(pout[1]); if (lf >= 0) close(lf);
+    if (e) { snprintf(s->err, sizeof s->err, "cannot start %s: %s", argv[0], strerror(e)); close(pin[1]); close(pout[0]); return -1; }
     signal(SIGPIPE, SIG_IGN);
     s->pid = pid; s->in_fd = pin[1]; s->out_fd = pout[0];
     for (int i = 0; i <= nargs; i++) free(argv[i]);
@@ -209,7 +216,7 @@ static void connect_srv(srv *s) {
     if (ty && (!strcmp(ty, "sse"))) { snprintf(s->err, sizeof s->err, "the legacy SSE transport is not supported"); return; }
     if (s->http) s->url = expand(jgets(&s->cfg, "url"));
     else if (!jgets(&s->cfg, "command")) { snprintf(s->err, sizeof s->err, "no command or url"); return; }
-    else if (st_start(s)) { snprintf(s->err, sizeof s->err, "cannot start"); return; }
+    else if (st_start(s)) { if (!*s->err) snprintf(s->err, sizeof s->err, "cannot start"); return; }
     jv p = jobj(), ci = jobj();
     jset(&p, "protocolVersion", jstrv("2025-06-18"));
     jv caps = jobj(); jset(&caps, "roots", jobj()); jset(&p, "capabilities", caps);

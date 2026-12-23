@@ -276,19 +276,11 @@ static tool_result t_bash(const jv *in, sb *disp) {
         const char *tmp = getenv("TMPDIR"); if (!tmp) tmp = "/tmp";
         b.file = xasprintf("%s/metalmoe-agent-%d-%s.log", tmp, (int)getpid(), b.id);
         b.cmd = xstrdup(cmd);
-        pid_t pid = fork();
-        if (pid < 0) return fail("fork failed");
-        if (!pid) {
-            setpgid(0, 0);
-            int fd = open(b.file, O_WRONLY | O_CREAT | O_TRUNC, 0600), nul = open("/dev/null", O_RDONLY);
-            dup2(nul, 0); dup2(fd, 1); dup2(fd, 2);
-            for (int k = 3; k < 1024; k++) close(k);
-            if (chdir(bash_cwd)) _exit(126);
-            execl("/usr/bin/sandbox-exec", "sandbox-exec", "-p", sandbox_profile(), "/bin/bash", "-c", cmd, (char *)NULL);
-            _exit(127);
-        }
-        setpgid(pid, pid);
-        b.pid = pid;
+        int fd = open(b.file, O_WRONLY | O_CREAT | O_TRUNC, 0600), nul = open("/dev/null", O_RDONLY);
+        char *av[] = { "/usr/bin/sandbox-exec", "-p", sandbox_profile(), "/bin/bash", "-c", (char *)cmd, NULL };
+        int e = fd < 0 || nul < 0 ? errno : proc_spawn(&b.pid, av, bash_cwd, NULL, nul, fd, fd, -1);
+        close(fd); close(nul);
+        if (e) { free(b.file); free(b.cmd); return fail("cannot start the command: %s", strerror(e)); }
         BG = realloc(BG, (NBG + 1) * sizeof *BG); BG[NBG++] = b;
         sb_printf(disp, "Running in the background (%s)", b.id);
         return ok(xasprintf("Command running in background with ID: %s. Read its output with BashOutput.", b.id));

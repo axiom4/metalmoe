@@ -7,6 +7,7 @@
 #include <poll.h>
 #include <regex.h>
 #include <signal.h>
+#include <spawn.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
@@ -140,25 +141,35 @@ int path_inside_workdirs(const char *abs) {
 // ---------------------------------------------------------------- processes
 static double now_ms(void) { struct timeval t; gettimeofday(&t, NULL); return t.tv_sec * 1e3 + t.tv_usec / 1e3; }
 void proc_res_free(proc_res *r) { free(r->out.p); free(r->err.p); free(r->fd3.p); memset(r, 0, sizeof *r); }
+// posix_spawn, not fork: this process holds the model, and fork copies the memory wired for the GPU. With Mistral 5's expert
+// pool every command cost 54 s.
+int proc_spawn(pid_t *pid, char *const argv[], const char *cwd, char *const env[], int in, int out, int err, int f3) {
+    extern char **environ;
+    posix_spawn_file_actions_t fa; posix_spawnattr_t at;
+    int fd[4] = { in, out, err, f3 };
+    posix_spawn_file_actions_init(&fa); posix_spawnattr_init(&at);
+    posix_spawnattr_setflags(&at, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT);
+    posix_spawnattr_setpgroup(&at, 0);
+    for (int i = 0; i < 4; i++) if (fd[i] >= 0) posix_spawn_file_actions_adddup2(&fa, fd[i], i);
+    if (cwd) posix_spawn_file_actions_addchdir(&fa, cwd);
+    int e = posix_spawnp(pid, argv[0], &fa, &at, argv, env ? env : environ);
+    posix_spawn_file_actions_destroy(&fa); posix_spawnattr_destroy(&at);
+    return e;
+}
 int proc_run(char *const argv[], const char *cwd, const char *stdin_data, int timeout_ms, int merge_err, int want_fd3, proc_res *r) {
     memset(r, 0, sizeof *r);
     int pin[2], pout[2], perr[2], p3[2] = { -1, -1 };
     if (pipe(pin) || pipe(pout) || pipe(perr) || (want_fd3 && pipe(p3))) return -1;
-    pid_t pid = fork();
-    if (pid < 0) return -1;
-    if (!pid) {
-        setpgid(0, 0);
-        dup2(pin[0], 0); dup2(pout[1], 1); dup2(merge_err ? pout[1] : perr[1], 2);
-        if (want_fd3) dup2(p3[1], 3);
-        int maxfd = (int)sysconf(_SC_OPEN_MAX); if (maxfd > 4096) maxfd = 4096;
-        for (int fd = want_fd3 ? 4 : 3; fd < maxfd; fd++) close(fd);
-        if (cwd && chdir(cwd)) _exit(126);
-        setenv("CLAUDE_PROJECT_DIR", C.cwd, 1);
-        execvp(argv[0], argv);
-        _exit(127);
-    }
-    setpgid(pid, pid);
+    pid_t pid;
+    int e = proc_spawn(&pid, argv, cwd, NULL, pin[0], pout[1], merge_err ? pout[1] : perr[1], p3[1]);
     close(pin[0]); close(pout[1]); close(perr[1]); if (want_fd3) close(p3[1]);
+    if (e) {   // not started: the status a shell gives
+        close(pin[1]); close(pout[0]); close(perr[0]); if (want_fd3) close(p3[0]);
+        r->status = e == ENOENT && (!cwd || !access(cwd, F_OK)) ? 127 : 126;
+        sb_puts(&r->out, ""); sb_puts(&r->err, ""); sb_puts(&r->fd3, "");
+        sb_puts(merge_err ? &r->out : &r->err, strerror(e));
+        return 0;
+    }
     if (stdin_data) {   // small inputs (hook JSON): write before reading
         signal(SIGPIPE, SIG_IGN);
         size_t n = strlen(stdin_data), off = 0;
@@ -283,6 +294,7 @@ static void load_memory(void) {
 void config_load(void) {
     char buf[4096];
     C.cwd = xstrdup(getcwd(buf, sizeof buf) ? buf : ".");
+    setenv("CLAUDE_PROJECT_DIR", C.cwd, 1);   // for hooks and commands
     C.home_dir = xasprintf("%s/.metalmoe", getenv("HOME"));
     C.base_url = env_or("ANTHROPIC_BASE_URL", "http://127.0.0.1:8090");
     for (size_t n = strlen(C.base_url); n && C.base_url[n - 1] == '/'; n--) C.base_url[n - 1] = 0;

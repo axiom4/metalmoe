@@ -35,6 +35,8 @@ void truncate_middle(sb *s, size_t max);
 // fd3: also collects what the child writes to file descriptor 3 (the Bash tool's final directory).
 // timeout_ms 0: none. Esc (g_interrupt) kills it while the UI pumps.
 typedef struct { int status, timed_out, interrupted; sb out, err, fd3; } proc_res;
+// argv in a process group of its own, its files in, out, err and f3 (-1: none), its environment env (NULL: this one's); 0 or an errno
+int proc_spawn(pid_t *pid, char *const argv[], const char *cwd, char *const env[], int in, int out, int err, int f3);
 int proc_run(char *const argv[], const char *cwd, const char *stdin_data, int timeout_ms, int merge_err, int want_fd3, proc_res *r);
 void proc_res_free(proc_res *r);
 
