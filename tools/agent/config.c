@@ -547,13 +547,6 @@ static const char *input_path(const char *tool, const jv *in) {
     return NULL;
 }
 static int is_edit_tool(const char *t) { return !strcmp(t, "Edit") || !strcmp(t, "Write"); }
-static char *url_host(const char *url) {
-    const char *s = strstr(url, "://"); s = s ? s + 3 : url;
-    size_t n = strcspn(s, "/:?#");
-    const char *at = memchr(s, '@', n); if (at) { n -= at + 1 - s; s = at + 1; n = strcspn(s, "/:?#"); }
-    char *h = strndup(s, n); for (char *c = h; *c; c++) if (*c >= 'A' && *c <= 'Z') *c += 32;
-    return h;
-}
 // one rule against one use; Bash: against one part of the command
 static int rule_match(const char *rule, const char *tool, const jv *in, const char *part) {
     const char *par = strchr(rule, '(');
@@ -575,7 +568,7 @@ static int rule_match(const char *rule, const char *tool, const jv *in, const ch
         const char *u = jgets(in, "url");
         if (!u || strncmp(spec, "domain:", 7)) return 0;
         char *h = url_host(u); const char *d = spec + 7; size_t hn = strlen(h), dn = strlen(d);
-        int ok = !strcmp(h, d) || (hn > dn && !strcmp(h + hn - dn, d) && h[hn - dn - 1] == '.');
+        int ok = !fnmatch(d, h, FNM_CASEFOLD) || (hn > dn && !strcasecmp(h + hn - dn, d) && h[hn - dn - 1] == '.');
         free(h); return ok;
     }
     const char *p = input_path(tool, in);

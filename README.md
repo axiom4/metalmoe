@@ -282,7 +282,7 @@ metalmoe_agent -c                             # continue the last session here; 
   `xargs`, `find -exec` and the like. They do not see what a variable or `{a,b}` expands to, script files, or what other
   programs run (ssh, docker, npx, make): the sandbox is the barrier for those. An `allow` rule for the first words of a
   command does not cover one with a substitution or a redirection to a file: only the exact command, `Bash` or `Bash(*)`
-  does.
+  does. WebFetch checks the rules again when a page redirects to another host.
 - **Confinement**, in every mode: Read, Write, Edit, Glob and Grep refuse paths outside the working directory
   (symlinks resolved). Bash runs under `sandbox-exec`: it writes only in the working directory and `$TMPDIR` (not
   `/tmp`, not `~`: tools that keep a cache in `~` need it moved, e.g. `"env": {"npm_config_cache": ".npm-cache"}`),

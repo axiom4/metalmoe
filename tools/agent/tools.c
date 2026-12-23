@@ -499,9 +499,23 @@ static tool_result t_webfetch(const jv *in, sb *disp) {
     if (!u) return fail("url is required");
     char *url = !strncmp(u, "http://", 7) ? xasprintf("https://%s", u + 7) : xstrdup(u);
     if (strncmp(url, "https://", 8)) { free(url); return fail("Only http and https URLs"); }
-    sb body = {0}; char ct[128], err[256];
+    sb body = {0}; char ct[128], err[256], *next = NULL;
     tui_busy("Fetching");
-    int rc = http_get(url, &body, ct, sizeof ct, err, sizeof err);
+    int rc = http_get(url, &body, ct, sizeof ct, &next, err, sizeof err);
+    for (int hop = 0; !rc && next; hop++) {   // a redirect to another host is a new request for the rules
+        char why[256], *from = url_host(url), *to = url_host(next); jv nin = jobj(); jset(&nin, "url", jstrv(next));
+        int perm = !strcmp(from, to) ? PERM_ALLOW : perm_check("WebFetch", &nin, why, sizeof why);
+        jfree(&nin); free(from); free(to);
+        if (perm != PERM_ALLOW || hop == 5) {
+            tool_result r = perm == PERM_DENY ? fail("%s redirects to %s: %s", url, next, why) : hop == 5 ? fail("%s redirects too many times", u)
+                                              : ok(xasprintf("%s redirects to %s\nTo read that page, call WebFetch with its URL.", url, next));
+            sb_printf(disp, "Redirects to %s", next);
+            free(body.p); free(url); free(next); return r;
+        }
+        free(url); url = next; body.n = 0;
+        rc = http_get(url, &body, ct, sizeof ct, &next, err, sizeof err);
+    }
+    free(next);
     if (rc) { free(body.p); tool_result r = fail("Fetching %s failed: %s", url, err); free(url); return r; }
     if (!strncmp(ct, "image/", 6) && !strstr(ct, "svg")) { tool_result r = read_image(url, body.p, body.n, disp); free(body.p); free(url); return r; }
     sb text = {0};
@@ -594,8 +608,7 @@ static char *perm_rule(const char *name, const jv *in, char **label) {
     }
     if (!strcmp(name, "WebFetch")) {
         const char *u = jgets(in, "url"); if (!u) return NULL;
-        const char *h = strstr(u, "://"); h = h ? h + 3 : u; size_t n = strcspn(h, "/:?#");
-        char *host = strndup(h, n);
+        char *host = url_host(u); if (!*host) { free(host); return NULL; }
         *label = xasprintf("Yes, and don't ask again for %s", host);
         char *r = xasprintf("WebFetch(domain:%s)", host); free(host); return r;
     }

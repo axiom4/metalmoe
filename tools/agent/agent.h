@@ -93,7 +93,9 @@ enum { API_OK = 0, API_ERR = -1, API_INTERRUPTED = -2 };
 // system: string; msgs: array; tools: array or NULL; thinking_off: send thinking disabled; cb NULL: not streamed
 int api_messages(const char *system, const jv *msgs, const jv *tools, int max_tokens, int thinking_off, api_cb *cb, api_resp *r);
 void api_resp_free(api_resp *r);
-int http_get(const char *url, sb *body, char *ctype, size_t nctype, char *err, size_t nerr);   // WebFetch
+// WebFetch; next: where the page redirects to (malloc'd, else NULL), not followed here
+int http_get(const char *url, sb *body, char *ctype, size_t nctype, char **next, char *err, size_t nerr);
+char *url_host(const char *url);       // malloc'd, lower case, "" if the URL has none
 extern volatile int g_interrupt;
 // the engine in this process (unless --url): metalmoe_server built with METALMOE_EMBED, see engine.c
 void metalmoe_engine_request(int fd, const char *body, size_t n);

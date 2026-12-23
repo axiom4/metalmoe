@@ -1,5 +1,6 @@
 // POST /v1/messages with libcurl, streamed (SSE) or not; Esc interrupts through the progress callback.
 #include "agent.h"
+#include <ctype.h>
 #include <curl/curl.h>
 #include <poll.h>
 #include <pthread.h>
@@ -254,11 +255,19 @@ static size_t sink(char *p, size_t size, size_t n, void *u) {
     if (b->n > (10u << 20)) return 0;   // 10 MB
     sb_put(b, p, size * n); return g_interrupt ? 0 : size * n;
 }
-int http_get(const char *url, sb *body, char *ctype, size_t nctype, char *err, size_t nerr) {
+// as libcurl reads it: a rule for a host and the request mean the same one (https://good.com:x@evil.com/)
+char *url_host(const char *url) {
+    CURLU *u = curl_url(); char *h = NULL;
+    if (u && !curl_url_set(u, CURLUPART_URL, url, 0)) curl_url_get(u, CURLUPART_HOST, &h, 0);
+    char *r = xstrdup(h); size_t n = strlen(r);
+    curl_free(h); curl_url_cleanup(u);
+    if (n && r[n - 1] == '.') r[n - 1] = 0;
+    for (char *c = r; *c; c++) *c = tolower((unsigned char)*c);
+    return r;
+}
+int http_get(const char *url, sb *body, char *ctype, size_t nctype, char **next, char *err, size_t nerr) {
     CURL *h = curl_easy_init();
     curl_easy_setopt(h, CURLOPT_URL, url);
-    curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(h, CURLOPT_MAXREDIRS, 5L);
     curl_easy_setopt(h, CURLOPT_TIMEOUT, 30L);
     curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, sink);
     curl_easy_setopt(h, CURLOPT_WRITEDATA, body);
@@ -268,10 +277,12 @@ int http_get(const char *url, sb *body, char *ctype, size_t nctype, char *err, s
     curl_easy_setopt(h, CURLOPT_ACCEPT_ENCODING, "");
     curl_easy_setopt(h, CURLOPT_PROTOCOLS_STR, "http,https");
     CURLcode rc = curl_easy_perform(h);
-    long code = 0; char *ct = NULL;
+    long code = 0; char *ct = NULL, *to = NULL;
     curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_getinfo(h, CURLINFO_CONTENT_TYPE, &ct);
+    curl_easy_getinfo(h, CURLINFO_REDIRECT_URL, &to);
     snprintf(ctype, nctype, "%s", ct ? ct : "");
+    *next = to ? xstrdup(to) : NULL;
     int ret = 0;
     if (g_interrupt) { snprintf(err, nerr, "interrupted"); ret = -1; }
     else if (rc != CURLE_OK) { snprintf(err, nerr, "%s", curl_easy_strerror(rc)); ret = -1; }

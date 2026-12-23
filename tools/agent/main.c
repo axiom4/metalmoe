@@ -737,6 +737,10 @@ static int selftest(void) {
     set_rules("WebFetch(domain:example.com)", NULL); CHECK(perm_check("WebFetch", &in, why, sizeof why) == PERM_ALLOW, "domain rule");
     jset(&in, "url", jstrv("https://badexample.com/")); CHECK(perm_check("WebFetch", &in, why, sizeof why) == PERM_ASK, "domain boundary");
     jfree(&in);
+    CHECK(perm_key("WebFetch", "url", "https://docs.example.com:x@evil.test/") == PERM_ASK, "a user name is no domain");
+    set_rules(NULL, "WebFetch(domain:evil.test)");
+    CHECK(perm_key("WebFetch", "url", "https://docs.example.com:x@evil.test/") == PERM_DENY && perm_key("WebFetch", "url", "https://EVIL.test./") == PERM_DENY, "denied domain");
+    set_rules(NULL, "WebFetch(domain:*.Evil.test)"); CHECK(perm_key("WebFetch", "url", "https://a.evil.test/") == PERM_DENY, "denied domain, wildcard");
     set_rules("mcp__fs", NULL); in = jobj(); CHECK(perm_check("mcp__fs__read", &in, why, sizeof why) == PERM_ALLOW, "mcp server rule");
     CHECK(perm_check("mcp__fsx__read", &in, why, sizeof why) == PERM_ASK, "mcp server boundary"); jfree(&in);
     set_rules(NULL, NULL);

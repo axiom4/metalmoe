@@ -983,7 +983,9 @@ static size_t curl_sink(char *p, size_t size, size_t n, void *b) { sb_put(b, p, 
 static int in_domain(const char *url, const char *d) {
     const char *h = strstr(url, "://"), *e;
     h = h ? h + 3 : url;
-    for (e = h; *e && *e != '/' && *e != ':' && *e != '?'; e++) {}
+    size_t n = strcspn(h, "/?#");
+    while ((e = memchr(h, '@', n))) n -= e + 1 - h, h = e + 1;   // https://user:password@host
+    e = h + strcspn(h, ":/?#");
     size_t hn = e - h, dn = strlen(d);
     return hn >= dn && !strncasecmp(e - dn, d, dn) && (hn == dn || e[-dn - 1] == '.');
 }
@@ -2056,7 +2058,9 @@ static int selftest(void) {
     bad |= !ok;
     jfree(&stops); free(o3.body.p); free(o3.cur.p); free(g3.all.p);
     ok = in_domain("https://docs.searxng.org/dev", "searxng.org") && in_domain("http://a.b:80/", "a.b") &&
-         !in_domain("https://notsearxng.org/", "searxng.org") && !in_domain("https://searxng.org.evil.com/", "searxng.org");
+         !in_domain("https://notsearxng.org/", "searxng.org") && !in_domain("https://searxng.org.evil.com/", "searxng.org") &&
+         in_domain("https://u:p@docs.searxng.org:8443?q", "searxng.org") && !in_domain("https://searxng.org@evil.com/", "searxng.org") &&
+         !in_domain("https://evil.com#@searxng.org", "searxng.org") && !in_domain("https://evil.com?@searxng.org", "searxng.org");
     printf("domain filter: %s\n", ok ? "ok" : "WRONG");
     bad |= !ok;
     ok = local_host(" 127.0.0.1:8090\r\n") && local_host("localhost\r\n") && local_host("[::1]:8091") &&
