@@ -218,7 +218,7 @@ struct Sidebar: View {
             }
             Section("Engine") {
                 item("Engine", "bolt.fill", .indigo, .engine)
-                item("Models", "shippingbox.fill", .orange, .models).badge(store.library.downloads.values.filter(\.active).count)
+                item("Models", "shippingbox.fill", .orange, .models, badge: store.library.downloads.values.filter(\.active).count)
                 item("Activity", "waveform.path.ecg", .teal, .activity)
                 item("Prompt Cache", "internaldrive.fill", .brown, .cache)
             }
@@ -253,7 +253,8 @@ struct Sidebar: View {
             Button("Move to Trash", role: .destructive) { do { try FileManager.default.trashItem(at: s.url, resultingItemURL: nil) } catch { store.message = error.localizedDescription }; store.saved = Saved.list() }
         } message: { Text($0.title) }
     }
-    func item(_ t: String, _ i: String, _ c: Color, _ p: Page) -> some View { Label { Text(t) } icon: { Tile(symbol: i, color: c) }.tag(p) }
+    // the tag comes last: a row with .badge after its .tag cannot be selected
+    func item(_ t: String, _ i: String, _ c: Color, _ p: Page, badge: Int = 0) -> some View { Label { Text(t) } icon: { Tile(symbol: i, color: c) }.badge(badge).tag(p) }
     func row(_ a: String, _ b: String) -> some View { VStack(alignment: .leading, spacing: 1) { Text(a.isEmpty ? "Untitled" : a).lineLimit(1); Text(b).font(.caption).foregroundStyle(.secondary).lineLimit(1) } }
 }
 

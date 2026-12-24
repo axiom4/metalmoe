@@ -135,6 +135,17 @@ private func runChecks() async -> Bool {
     let ch = (try? await FileChange.list(rp)) ?? nil; check(ch?.map(\.path) == ["sub/è a.txt", "sub/new.txt"] && ch?[0].added == 2 && ch?[0].removed == 0 && ch?[0].new == false && ch?[1].diff == "+x", "changes before the first commit: \(String(describing: ch))")
     let none = try? await FileChange.list(URL(fileURLWithPath: "/")); check(none == .some(nil), "not a repository")
 
+    // every page of the sidebar is reached by selecting its row
+    _ = NSApplication.shared
+    let st2 = Store(sample: true), host = NSHostingView(rootView: Sidebar().environment(st2)); host.frame = NSRect(x: 0, y: 0, width: 230, height: 700)
+    let win = NSWindow(contentRect: host.frame, styleMask: .borderless, backing: .buffered, defer: true); win.isReleasedWhenClosed = false; win.contentView = host   // never ordered in
+    try? await Task.sleep(for: .milliseconds(400)); host.layoutSubtreeIfNeeded()
+    func table(_ v: NSView) -> NSTableView? { v as? NSTableView ?? v.subviews.lazy.compactMap { table($0) }.first }
+    var reached: Set<Page> = []
+    if let t = table(host) { for r in 0..<t.numberOfRows { st2.page = .home; t.deselectAll(nil); try? await Task.sleep(for: .milliseconds(30)); t.selectRowIndexes([r], byExtendingSelection: false); try? await Task.sleep(for: .milliseconds(60)); if let p = st2.page { reached.insert(p) } } }
+    let pages: Set<Page> = [.home, .pictures, .documents, .engine, .models, .activity, .cache, .claude, .settings, .search, .tools]
+    check(pages.isSubset(of: reached), "sidebar rows that cannot be selected: \(pages.subtracting(reached))")
+
     // documents: each format holds the words
     let md = "# Title è\n\nSome **bold** words.\n\n- one\n- two\n\n| a | b |\n|---|---|\n| cell | 2 |\n\n```\ncode here\n```\n" + String(repeating: "\nA paragraph that fills the page with its words.\n", count: 80)
     for f in DocumentFormat.allCases {
