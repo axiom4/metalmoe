@@ -117,8 +117,11 @@ struct ModelsPage: View {
                     TextField("Hugging Face address", text: $address, prompt: Text("owner/repository/file.gguf")).onSubmit(get)
                     Button("Download", action: get).disabled(Library.parse(address) == nil)
                 }
-                Button("Add a File on This Mac…") { if let u = pickFiles("Add").first { Task { await lib.add(u) } } }
-                Text("The engine runs GGUF files of the first four families above. A file on this Mac is linked, not copied.").font(.caption).foregroundStyle(.secondary)
+                HStack {
+                    Button("Add a File or Folder on This Mac…") { add(nil) }
+                    Button("Add from hf's Downloads…") { add(Library.defaultHub) }.help("What hf download fetched without --local-dir")
+                }
+                Text("The engine runs GGUF files of the first four families above. Files on this Mac are linked, not copied; what hf download puts in its own folder is linked by itself.").font(.caption).foregroundStyle(.secondary)
             }
             Section { LabeledContent("Free on this disk", value: gb(lib.free)); Button("Show Models Folder in Finder") { NSWorkspace.shared.open(Paths.models) } }
         }
@@ -128,6 +131,7 @@ struct ModelsPage: View {
         } message: { Text(removing.joined(separator: "\n") + "\n\nThe space is freed when you empty the Trash.") }
     }
     func inUse(_ f: Family) -> Bool { f.id == pictureModel.id ? store.painter.pid > 0 : store.engine.active && store.engine.family?.id == f.id }
+    func add(_ at: URL?) { if let u = pickFiles("Add", folders: true, at: at).first { Task { await store.library.add(u) } } }
     func get() { if let m = Library.parse(address) { if store.library.has(m) { store.library.error = "\(m.local) is already in the models folder." } else { store.library.download(m); address = "" } } }
 }
 

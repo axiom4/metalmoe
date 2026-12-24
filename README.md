@@ -348,7 +348,7 @@ Applications; the repository's folder can be changed in Tools.
   memory. A server started by `tools/cc.sh` appears as it is and can be used; `tools/cc.sh` uses the app's in the same way
   (port 8090). Quitting the app stops its engine, unless told to keep it.
 - **Models**: the files of the four families and of the picture model, with downloads from Hugging Face that can be paused and go on after a restart,
-  checked against the published SHA-256; other GGUF files by address, or linked from another folder; removal to the Trash.
+  checked against the published SHA-256; other GGUF files by address, or linked from a file or folder on this Mac, such as what `hf download --local-dir` fetched; what `hf download` puts in its own folder (`~/.cache/huggingface/hub`, or `HF_HOME`) is linked by itself; removal to the Trash.
 - **Sessions**: the coding agent of the section above in a window, several side by side (they share the engine, one reply
   at a time): replies, tool calls, diffs, questions, to-do list, queue, rewind, permission modes, attachments, `/` and `@`
   completion, prompts saved to be used again. **Changes** shows what differs from the project's last commit (read only).

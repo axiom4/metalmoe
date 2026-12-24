@@ -5,7 +5,7 @@ import SwiftUI
 enum Page: Hashable { case home, pictures, documents, engine, models, activity, claude, settings, cache, search, tools, session(UUID) }
 
 @Observable final class Store {
-    let engine = Engine(), library = Library(), job = Job(), shelf: Shelf, painter = Painter(), attention = Attention()
+    let engine = Engine(), library: Library, job = Job(), shelf: Shelf, painter = Painter(), attention = Attention()
     var picture: URL?      // in the editor
     var edits: [URL: PhotoEdit] = [:]   // not saved yet
     var document: URL?
@@ -26,7 +26,7 @@ enum Page: Hashable { case home, pictures, documents, engine, models, activity, 
     private func keep(_ v: Any, _ k: String) { if !sample { UserDefaults.standard.set(v, forKey: k) } }
 
     init(sample: Bool = false) {
-        self.sample = sample; shelf = Shelf(root: sample ? FileManager.default.temporaryDirectory.appending(path: "MetalMoE-sample") : nil)
+        self.sample = sample; library = Library(hub: sample ? nil : Library.defaultHub); shelf = Shelf(root: sample ? FileManager.default.temporaryDirectory.appending(path: "MetalMoE-sample") : nil)
         let d = UserDefaults.standard
         chosen = d.string(forKey: "chosen") ?? "qwen"; port = d.object(forKey: "port") as? Int ?? 8090
         prompts = d.stringArray(forKey: "prompts") ?? []; names = d.dictionary(forKey: "names") as? [String: String] ?? [:]

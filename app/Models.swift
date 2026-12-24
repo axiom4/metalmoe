@@ -15,14 +15,27 @@ nonisolated struct LocalModel: Identifiable, Equatable, Sendable { let file: Str
     var checks: [String: Check] = [:]
     var error: String?
     var root: URL { fixedRoot ?? Paths.models }
-    private let fixedRoot: URL?
-    init(root: URL? = nil) { fixedRoot = root }
+    private let fixedRoot: URL?, hub: URL?   // hf's own folder; nil: not looked at
+    init(root: URL? = nil, hub: URL? = nil) { fixedRoot = root; self.hub = hub }
+    /// where hf download puts what it fetches without --local-dir
+    nonisolated static var defaultHub: URL {
+        let e = ProcessInfo.processInfo.environment
+        if let p = e["HF_HUB_CACHE"] { return URL(fileURLWithPath: p) }
+        return (e["HF_HOME"].map { URL(fileURLWithPath: $0) } ?? FileManager.default.homeDirectoryForCurrentUser.appending(path: ".cache/huggingface")).appending(path: "hub")
+    }
+    /// names taken away in Models: they stay away although hf still has them
+    private var ignoredFile: URL { root.appending(path: ".ignored") }
+    private var ignored: Set<String> {
+        get { Set(((try? String(contentsOf: ignoredFile, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)) }
+        set { try? newValue.sorted().joined(separator: "\n").write(to: ignoredFile, atomically: true, encoding: .utf8) }
+    }
 
     func has(_ f: ModelFile) -> Bool { sizes[f.local] != nil }
     func missing(_ f: Family) -> [ModelFile] { f.files.filter { !has($0) } }
     func ready(_ f: Family) -> Bool { f.id == pictureModel.id ? missing(f).isEmpty : f.files.allSatisfy { $0.role != .model || has($0) } }
 
     func refresh() async {
+        if let hub { do { try link(await Library.scan(hub).filter { !ignored.contains($0.1) }) } catch { self.error = error.localizedDescription } }
         let names = ((try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []).filter { !$0.hasPrefix(".") && !$0.hasSuffix(".part") }
         var s: [String: Int64] = [:]
         for n in names { if let b = fileSize(root.appending(path: n)) { s[n] = b } }
@@ -87,16 +100,40 @@ nonisolated struct LocalModel: Identifiable, Equatable, Sendable { let file: Str
     var downloading: Bool { downloads.values.contains { $0.active } }
 
     // ---- files
-    func add(_ u: URL) async {   // a link: a model of tens of GB is not copied
-        let to = root.appending(path: u.lastPathComponent)
+    /// a file, or a folder as hf download leaves it: what the engine can use is linked, a model of tens of GB is not copied
+    func add(_ u: URL) async {
         do {
-            guard u.pathExtension == "gguf" else { throw Failure("Choose a .gguf file.") }
-            try FileManager.default.createSymbolicLink(at: to, withDestinationURL: u)
+            let found = Library.usable(u)
+            guard !found.isEmpty else { throw Failure("Nothing the engine can run is there: it needs GGUF files, or the files of the picture model.") }
+            ignored.subtract(found.map(\.1))
+            try link(found)
         } catch { self.error = error.localizedDescription }
         await refresh()
     }
+    private func link(_ found: [(URL, String)]) throws {
+        for (file, name) in found {
+            let to = root.appending(path: name)
+            if FileManager.default.fileExists(atPath: to.path) { continue }   // follows a link
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            if (try? FileManager.default.destinationOfSymbolicLink(atPath: to.path)) != nil { try FileManager.default.removeItem(at: to) }   // a link to what is gone, such as an older revision
+            try FileManager.default.createSymbolicLink(at: to, withDestinationURL: file)
+        }
+    }
+    @concurrent nonisolated static func scan(_ u: URL) async -> [(URL, String)] { usable(u) }
+    /// the files to link and the names they take: GGUF files, and the catalogue's under the name they have where published
+    nonisolated static func usable(_ u: URL) -> [(URL, String)] {
+        var folder: ObjCBool = false
+        _ = FileManager.default.fileExists(atPath: u.path, isDirectory: &folder)
+        // shortcut: walked on the main thread; move it off if someone picks a folder of very many files
+        let all = folder.boolValue ? (FileManager.default.enumerator(at: u, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)?.allObjects as? [URL] ?? []) : [u]
+        return all.compactMap { f in
+            if let k = catalogue.flatMap(\.files).first(where: { (f.path.hasSuffix("/" + $0.path) || f.lastPathComponent == $0.local) && fileSize(f) == $0.bytes }) { return (f, k.local) }
+            return f.pathExtension == "gguf" ? (f, f.lastPathComponent) : nil
+        }
+    }
     func trash(_ names: [String]) async {
         for n in names where sizes[n] != nil {
+            if hub != nil, (try? FileManager.default.destinationOfSymbolicLink(atPath: root.appending(path: n).path)) != nil { ignored.insert(n) }
             do { try FileManager.default.trashItem(at: root.appending(path: n), resultingItemURL: nil) } catch { self.error = error.localizedDescription }
             checks[n] = nil
         }

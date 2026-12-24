@@ -157,6 +157,15 @@ private func runChecks() async -> Bool {
         check(["Title è", "bold", "cell", "code here"].allSatisfy(t.contains), "document as \(f.rawValue)")
     }
     let lib = Library(root: tmp); await lib.refresh(); check(lib.sizes["src"] == Int64(body.count), "library")
+    let hub = tmp.appending(path: "hub/snapshots/abc"), blob = tmp.appending(path: "hub/blob"), added = Library(root: tmp.appending(path: "linked"))
+    try? FileManager.default.createDirectory(at: hub.appending(path: "sub"), withIntermediateDirectories: true); try? Data("GGUF".utf8).write(to: blob); try? "x".write(to: hub.appending(path: "README.md"), atomically: true, encoding: .utf8)
+    try? FileManager.default.createSymbolicLink(at: hub.appending(path: "sub/m.gguf"), withDestinationURL: blob)
+    await added.add(tmp.appending(path: "hub")); check(added.sizes == ["m.gguf": 4] && added.error == nil, "a folder of hf: \(added.sizes) \(added.error ?? "")")
+    let auto = Library(root: tmp.appending(path: "auto"), hub: tmp.appending(path: "hub")); await auto.refresh(); check(auto.sizes == ["m.gguf": 4], "hf's folder is seen by itself: \(auto.sizes)")
+    try? FileManager.default.removeItem(at: auto.root.appending(path: "m.gguf")); try? FileManager.default.createSymbolicLink(at: auto.root.appending(path: "m.gguf"), withDestinationURL: tmp.appending(path: "gone")); await auto.refresh(); check(auto.sizes == ["m.gguf": 4], "a link to what is gone is made again")
+    try? "m.gguf".write(to: auto.root.appending(path: ".ignored"), atomically: true, encoding: .utf8); try? FileManager.default.removeItem(at: auto.root.appending(path: "m.gguf")); await auto.refresh(); check(auto.sizes.isEmpty, "what was removed stays away")
+    await auto.add(tmp.appending(path: "hub")); check(auto.sizes == ["m.gguf": 4], "and comes back when added")
+    await added.add(hub.appending(path: "README.md")); check(added.error != nil, "nothing to run")
 
     print(bad == 0 ? "OK" : "\(bad) FAILED"); return bad == 0
 }

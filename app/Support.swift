@@ -129,7 +129,9 @@ func pickFolder(_ prompt: String) -> URL? {
     let p = NSOpenPanel(); p.canChooseDirectories = true; p.canChooseFiles = false; p.canCreateDirectories = true; p.prompt = prompt
     return p.runModal() == .OK ? p.url : nil
 }
-func pickFiles(_ prompt: String, many: Bool = false) -> [URL] {
+func pickFiles(_ prompt: String, many: Bool = false, folders: Bool = false, at: URL? = nil) -> [URL] {
     let p = NSOpenPanel(); p.allowsMultipleSelection = many; p.prompt = prompt
+    if folders { p.canChooseDirectories = true; p.showsHiddenFiles = true; p.resolvesAliases = false }   // hf's cache: hidden, and links named after the files
+    if let at { p.directoryURL = at }
     return p.runModal() == .OK ? p.urls : []
 }
