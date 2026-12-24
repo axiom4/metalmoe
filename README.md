@@ -347,7 +347,7 @@ Applications; the repository's folder can be changed in Tools.
   the equivalent command line and warns when memory is short. It refuses to start beside another program with a model in
   memory. A server started by `tools/cc.sh` appears as it is and can be used; `tools/cc.sh` uses the app's in the same way
   (port 8090). Quitting the app stops its engine, unless told to keep it.
-- **Models**: the files of the four families, with downloads from Hugging Face that can be paused and go on after a restart,
+- **Models**: the files of the four families and of the picture model, with downloads from Hugging Face that can be paused and go on after a restart,
   checked against the published SHA-256; other GGUF files by address, or linked from another folder; removal to the Trash.
 - **Sessions**: the coding agent of the section above in a window, several side by side (they share the engine, one reply
   at a time): replies, tool calls, diffs, questions, to-do list, queue, rewind, permission modes, attachments, `/` and `@`
@@ -355,11 +355,15 @@ Applications; the repository's folder can be changed in Tools.
   A notification and a number on the Dock's icon say that a reply has ended or a question waits while another app is in
   front. Earlier sessions, the terminal's too, can be searched, renamed (in the app only) and resumed.
 - **Find Anything** (⌘K): pages, sessions, pictures, documents, models, start and stop.
-- **Pictures**: a gallery with a photo editor: light and color, styles, automatic enhancement, crop, straighten, turn, flip,
+- **Pictures**: created from a description by FLUX.2 [klein] (see Pictures below): style, shape, size, up to four at a
+  time, a seed to make the same one again, other pictures to take from. In the editor a picture is changed by
+  description, whole or only where a brush has painted; the result is a new picture. When memory cannot hold both
+  models the app asks to stop the engine first, and the picture model leaves after 3 minutes without work or when the
+  engine starts. Apple's Image Playground can be used instead where Apple Intelligence is on.
+- **Photo editor**: light and color, styles, automatic enhancement, crop, straighten, turn, flip,
   resize, background removed or blurred, undo, comparison with the original. The original is never changed: the result is
-  saved as a copy or exported (PNG, JPEG, HEIC, TIFF), without the place where the photo was taken. New pictures, and
-  changes by description, are made by Apple's Image Playground, not by this engine: it needs Apple Intelligence turned on.
-  A picture can be given to the model to talk about.
+  saved as a copy or exported (PNG, JPEG, HEIC, TIFF), without the place where the photo was taken; a picture made by the
+  model keeps the mark that says so. A picture can be given to the language model to talk about.
 - **Documents**: a Markdown editor with the page beside it, saved as you write. A document, a reply or a whole session is
   exported as PDF, Word, RTF, HTML, Markdown or text. Pictures and documents are kept in `~/Documents/MetalMoE`; the folder
   can be changed in Tools.
@@ -372,14 +376,16 @@ Applications; the repository's folder can be changed in Tools.
 The sessions run `metalmoe_agent --json --url …`.
 
 `make check-app` runs the app's tests, with no window and no model. `build/MetalMoE.app/Contents/MacOS/MetalMoE --render DIR`
-draws the pages to pictures; `--e2e qwen DIR` loads the model and has a session write a file in DIR.
+draws the pages to pictures; `--e2e qwen DIR` loads the model, has a
+session write a file in DIR and, with the picture model there, draws in the engine's place; `--paint` draws two pictures
+and changes one under a mask.
 
 Not done: signing for other Macs (the app is signed ad hoc, for the Mac that builds it) and updates.
 
 ## Pictures: FLUX.2 [klein]
 
 `build/metalmoe_image` creates and changes pictures with FLUX.2 [klein] 4B (Black Forest Labs, Apache-2.0), on the GPU
-through MPSGraph. Three files in `models/`, 8.7 GB:
+through MPSGraph. Three files in `models/`, 8.7 GB (the Mac app downloads them):
 
 ```sh
 cd models; H=https://huggingface.co
@@ -994,7 +1000,7 @@ model.
 | `metalmoe_server --selftest` | chat template rendering vs Jinja, images and PDF documents in the prompt, tool-call, thinking and stop-sequence stream parsing, domain filter, a client that leaves, no model |
 | `metalmoe_agent --selftest` | SSE parsing, permission rules and the commands they must find, sandbox, processes that hang, sessions, file tools, Bash directory, Glob, Grep, pictures (Read, attached to a prompt, from an MCP server, from a private clipboard), PDF pages, a blocking hook, no server |
 | `metalmoe_image --selftest` | step times vs the reference formula, sizes, soft edges of a mask, a PNG with its mark and seed, no model |
-| `make check-app` | the Mac app: engine log, sessions' events, git changes, the palette, downloads, settings files, photo edits and formats, documents in every format; no window, no model |
+| `make check-app` | the Mac app: engine log, sessions' events, the picture program's protocol, the brush, git changes, the palette, downloads, settings files, photo edits and formats, documents in every format; no window, no model |
 | `gpu_bench model [n]` | decode speed and GPU time per token |
 | `split_bench model file` | decode attention split-K settings at long context |
 | `tok_test model [files]` | tokenizer vs llama.cpp (llama.cpp) |

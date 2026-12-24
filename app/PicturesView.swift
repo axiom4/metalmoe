@@ -1,4 +1,4 @@
-// The pictures page: the gallery, creation and changes with Image Playground, the photo editor.
+// The pictures page: creation from a description, the gallery, the photo editor and its changes by description.
 import ImagePlayground
 import SwiftUI
 import UniformTypeIdentifiers
@@ -6,8 +6,7 @@ import UniformTypeIdentifiers
 struct PicturesPage: View {
     @Environment(Store.self) private var store
     @Environment(\.supportsImagePlayground) private var canCreate
-    @State private var idea = ""
-    @State private var creating = false
+    @State private var playing = false     // Image Playground
     @State private var trashing: URL?
     var body: some View {
         if let u = store.picture { PhotoEditor(url: u).id(u) } else { gallery }
@@ -15,14 +14,7 @@ struct PicturesPage: View {
     var gallery: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("Create a picture").font(.title2.bold())
-                    HStack {
-                        TextField("Description", text: $idea, prompt: Text("A lighthouse on a cliff at sunset"), axis: .vertical).textFieldStyle(.plain).font(.title3).lineLimit(1...4).onSubmit(create)
-                        Button("Create", systemImage: "sparkles", action: create).buttonStyle(.borderedProminent).controlSize(.large).disabled(!canCreate || idea.trimmingCharacters(in: .whitespaces).isEmpty)
-                    }.padding(14).background(.background, in: .rect(cornerRadius: 14)).overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(.quaternary) }
-                    Text(canCreate ? "Made by Apple's Image Playground, which has its own rules on what it draws. The engine does not need to run." : "Image Playground is not available: turn on Apple Intelligence in System Settings. Photos can still be edited.").font(.caption).foregroundStyle(.secondary)
-                }.padding(20).background(Look.wash(.purple), in: .rect(cornerRadius: 20))
+                create
                 HStack { Text("Pictures").font(.title3.bold()); Text("\(store.shelf.pictures.count)").foregroundStyle(.secondary); Spacer(); Button("Add Photos…", systemImage: "plus") { pickFiles("Add", many: true).forEach { store.shelf.add(picture: $0) } } }
                 if store.shelf.pictures.isEmpty { ContentUnavailableView("No Pictures Yet", systemImage: "photo.on.rectangle.angled", description: Text("Create one, or drop your photos here.")).frame(minHeight: 260) }
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 14)], spacing: 14) { ForEach(store.shelf.pictures) { p in tile(p) } }
@@ -30,10 +22,39 @@ struct PicturesPage: View {
         }
         .dropDestination(for: URL.self) { u, _ in u.filter(\.isFileURL).forEach { store.shelf.add(picture: $0) }; return true }
         .navigationTitle("Pictures").onAppear { store.shelf.refresh() }
-        .imagePlaygroundSheet(isPresented: $creating, concept: idea, onCompletion: { u in store.picture = store.shelf.add(picture: u, name: idea) })
+        .imagePlaygroundSheet(isPresented: $playing, concept: store.painter.draft.prompt, onCompletion: { u in store.picture = store.shelf.add(picture: u, name: store.painter.draft.prompt) })
         .confirmationDialog("Move this picture to the Trash?", isPresented: Binding { trashing != nil } set: { if !$0 { trashing = nil } }, presenting: trashing) { u in Button("Move to Trash", role: .destructive) { store.shelf.trash(u) } }
     }
-    func create() { if canCreate, !idea.trimmingCharacters(in: .whitespaces).isEmpty { creating = true } }
+    var create: some View {
+        @Bindable var painter = store.painter
+        let d = painter.draft, ok = store.library.ready(pictureModel)
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("Create a picture").font(.title2.bold())
+            HStack {
+                TextField("Description", text: $painter.draft.prompt, prompt: Text("A lighthouse on a cliff at sunset, waves breaking"), axis: .vertical).textFieldStyle(.plain).font(.title3).lineLimit(1...6).onSubmit(draw)
+                Button("Create", systemImage: "sparkles", action: draw).buttonStyle(.borderedProminent).controlSize(.large).disabled(!ok || painter.working || d.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }.padding(14).background(.background, in: .rect(cornerRadius: 14)).overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(.quaternary) }
+            if ok {
+                ViewThatFits(in: .horizontal) { HStack(spacing: 14) { choices }; VStack(alignment: .leading) { choices } }
+                References(images: $painter.draft.images, most: 4, note: "The description can name them: \u{201C}the cat of picture 1 in the garden of picture 2\u{201D}.")
+                PainterStatus()
+                if !painter.working, !painter.made.isEmpty { Text("\(painter.made.count == 1 ? "Made" : "The last one made") in \(painter.seconds, specifier: "%.0f") seconds").font(.caption).foregroundStyle(.secondary) }
+            } else { PainterFiles() }
+            if canCreate { Button("Use Apple's Image Playground Instead…") { playing = true }.buttonStyle(.link).font(.callout) }
+        }.padding(20).background(Look.wash(.purple), in: .rect(cornerRadius: 20))
+    }
+    @ViewBuilder var choices: some View {
+        @Bindable var painter = store.painter
+        Picker("Style", selection: $painter.draft.style) { ForEach(Drawing.Style.allCases, id: \.self) { Text($0.rawValue) } }.fixedSize()
+        Picker("Shape", selection: $painter.draft.shape) { ForEach(Drawing.Shape.allCases, id: \.self) { Text($0.rawValue) } }.fixedSize()
+        Picker("Size", selection: $painter.draft.size) { ForEach(Drawing.Size.allCases, id: \.self) { Text($0.rawValue) } }.fixedSize().help("\(painter.draft.side.w) × \(painter.draft.side.h) pixels")
+        Picker("Pictures", selection: $painter.draft.count) { ForEach(1...4, id: \.self) { Text("\($0)").tag($0) } }.fixedSize()
+        HStack(spacing: 4) { Text("Seed"); TextField("Seed", value: $painter.draft.seed, format: .number.grouping(.never), prompt: Text("Random")).labelsHidden().frame(width: 90) }.help("The same description, size and seed make the same picture")
+    }
+    func draw() {
+        let d = store.painter.draft; guard !d.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        store.draw(d, name: String(d.prompt.prefix(60)))
+    }
     func tile(_ p: Shelf.Item) -> some View {
         Button { store.picture = p.url } label: {
             VStack(alignment: .leading, spacing: 6) {
@@ -44,10 +65,27 @@ struct PicturesPage: View {
         .draggable(p.url)
         .contextMenu {
             Button("Edit") { store.picture = p.url }
+            Button("Use in a New Picture") { let i = store.painter.draft.images; if i.count < 4, !i.contains(p.url) { store.painter.draft.images.append(p.url) } }
             Button("Ask the Model About It") { store.ask(about: p.url) }
             Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([p.url]) }
             ShareLink(item: p.url)
             Divider(); Button("Move to Trash…", role: .destructive) { trashing = p.url }
+        }
+    }
+}
+/// Pictures that a description may refer to, in their order.
+struct References: View {
+    @Binding var images: [URL]
+    let most: Int, note: String; var first = 1
+    var body: some View {
+        HStack(spacing: 8) {
+            ForEach(Array(images.enumerated()), id: \.element) { i, u in
+                Thumbnail(url: u, date: .distantPast).frame(width: 46, height: 46).clipShape(.rect(cornerRadius: 8))
+                    .overlay(alignment: .bottomLeading) { Text("\(i + first)").font(.caption2.bold()).padding(.horizontal, 4).background(.regularMaterial, in: .capsule).padding(2) }
+                    .overlay(alignment: .topTrailing) { Button("Remove Picture \(i + first)", systemImage: "xmark.circle.fill") { images.removeAll { $0 == u } }.labelStyle(.iconOnly).buttonStyle(.plain).padding(1) }.help(u.lastPathComponent)
+            }
+            if images.count < most { Button("Add Pictures…", systemImage: "photo.badge.plus") { for u in pickFiles("Add", many: true) where images.count < most && !images.contains(u) { images.append(u) } } }
+            if !images.isEmpty { Text(note).font(.caption).foregroundStyle(.secondary) }
         }
     }
 }
@@ -79,13 +117,20 @@ struct PhotoEditor: View {
     @State private var leaving = false
     @State private var saved = PhotoEdit()
     @State private var last: URL?   // the copy that holds the saved changes
+    @State private var wish = ""     // the change, in words
+    @State private var others: [URL] = []
+    @State private var painting = false
+    @State private var strokes: [Stroke] = []
+    @State private var brush = 0.08
+    @State private var erasing = false
+    @State private var origin: (made: Bool, prompt: String?, seed: Int?) = (false, nil, nil)
     var body: some View {
         HStack(spacing: 0) {
             ZStack {
                 Color(nsColor: .underPageBackgroundColor)
                 if let shown {
                     Image(decorative: shown, scale: 1).resizable().scaledToFit().background { if edit.background == .remove { Checker() } }
-                        .overlay { if cropping { CropBox(crop: $edit.crop) } }.padding(28).shadow(color: .black.opacity(0.2), radius: 12, y: 4).accessibilityLabel("The picture being edited")
+                        .overlay { if cropping { CropBox(crop: $edit.crop) } else if painting || !strokes.isEmpty { BrushLayer(strokes: $strokes, width: brush, erase: erasing).allowsHitTesting(painting && !store.painter.working) } }.padding(28).shadow(color: .black.opacity(0.2), radius: 12, y: 4).accessibilityLabel("The picture being edited")
                 }
                 if let working { Label(working, systemImage: "sparkles").padding(12).background(.regularMaterial, in: .capsule) }
             }.frame(minWidth: 340, maxWidth: .infinity, maxHeight: .infinity)
@@ -100,8 +145,10 @@ struct PhotoEditor: View {
                 Button(comparing ? "Show the Edited Picture" : "Show the Original", systemImage: comparing ? "eye.slash" : "eye") { comparing.toggle() }.help("Compare with the original")
             }
         }
-        .task { do { original = try Photo.load(url); format = .of(url); if let e = store.edits[url] { edit = e; if e.background != .keep { await findSubject() } } } catch { note = error.localizedDescription } }
+        .task { do { original = try Photo.load(url); format = .of(url); origin = Photo.origin(url); if let e = store.edits[url] { edit = e; if e.background != .keep { await findSubject() } } } catch { note = error.localizedDescription } }
         .task(id: Draw(edit: edit, cropping: cropping, comparing: comparing, ready: original != nil, masked: mask != nil)) { await draw() }
+        .onChange(of: [Double(edit.turns), edit.mirrored ? 1 : 0, edit.straighten, edit.crop.minX, edit.crop.minY, edit.crop.width, edit.crop.height]) { strokes = [] }   // painted on another shape
+        .onChange(of: cropping) { _, c in if c { painting = false; strokes = [] } }
         .onChange(of: edit) { store.edits[url] = edit == saved ? nil : edit }   // another page may be opened meanwhile
         .onChange(of: edit.background) { _, b in if b != .keep, mask == nil { Task { await findSubject() } } }
         .imagePlaygroundSheet(isPresented: Binding { playground != nil } set: { if !$0 { playground = nil } }, concept: "", sourceImageURL: playground ?? url, onCompletion: { u in store.picture = store.shelf.add(picture: u, name: url.deletingPathExtension().lastPathComponent + " changed") })
@@ -112,10 +159,25 @@ struct PhotoEditor: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 if let note { Label(note, systemImage: "info.circle").foregroundStyle(.secondary) }
+                group("Change by description") {
+                    if store.library.ready(pictureModel) {
+                        TextField("Change", text: $wish, prompt: Text(painting || !strokes.isEmpty ? "What to put where you painted" : "Make it night, with a starry sky"), axis: .vertical).lineLimit(2...6).textFieldStyle(.roundedBorder).onSubmit(change)
+                        HStack {
+                            Toggle("Only Where I Paint", systemImage: "paintbrush.pointed", isOn: $painting).toggleStyle(.button).disabled(cropping)
+                            if !strokes.isEmpty { Button("Clear") { strokes = [] } }
+                        }
+                        if painting { HStack { Text("Brush"); Slider(value: $brush, in: 0.01...0.25).accessibilityLabel("Brush size"); Toggle("Erase", systemImage: "eraser", isOn: $erasing).toggleStyle(.button).labelStyle(.iconOnly).help("Take away what you painted") } }
+                        References(images: $others, most: 3, note: "", first: 2).help("The picture you are editing is picture 1")
+                        Button("Change", systemImage: "sparkles", action: change).buttonStyle(.borderedProminent).disabled(store.painter.working || original == nil || wish.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (painting && strokes.isEmpty))
+                        PainterStatus()
+                    } else { PainterFiles() }
+                    if let p = origin.prompt { DisclosureGroup("How it was made") { VStack(alignment: .leading, spacing: 6) { Text(p).textSelection(.enabled); if let n = origin.seed { Text("Seed \(String(n))").foregroundStyle(.secondary) }
+                        Button("Use This Description Again") { store.painter.draft.prompt = p; store.painter.draft.style = .none; store.painter.draft.seed = nil; store.picture = nil } }.font(.callout).frame(maxWidth: .infinity, alignment: .leading) } }
+                }
                 group("Quick") {
                     Toggle("Enhance automatically", isOn: undoable(\.auto))
                     Picker("Background", selection: undoable(\.background)) { ForEach(PhotoEdit.Background.allCases, id: \.self) { Text($0.rawValue) } }
-                    Button("Change with Image Playground…", systemImage: "sparkles") { Task { await openPlayground() } }.disabled(!canCreate || original == nil)
+                    if canCreate { Button("Open in Image Playground…") { Task { await openPlayground() } }.disabled(original == nil) }
                 }
                 group("Style") {
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 4), spacing: 6) { ForEach(PhotoEdit.Look.allCases, id: \.self) { l in
@@ -176,6 +238,20 @@ struct PhotoEditor: View {
         working = "Finding the subject…"; defer { working = nil }
         do { mask = try await Photo.subject(o); if mask == nil { note = "No subject stands out in this picture."; edit.background = .keep } } catch { note = error.localizedDescription; edit.background = .keep }
     }
+    /// the picture as it is now, with the other pictures and what was painted; the result is a new picture
+    func change() {
+        guard let i = result(), !store.painter.working, !wish.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let from = url, name = url.deletingPathExtension().lastPathComponent, tmp = FileManager.default.temporaryDirectory.appending(path: "metalmoe-change"), e = i.extent.integral
+        Task { working = "Preparing the picture…"; defer { working = nil }
+            do {
+                try? FileManager.default.removeItem(at: tmp); try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)   // of the change before
+                var d = Drawing(prompt: wish, images: [tmp.appending(path: "picture.png")] + others, sameShape: true)
+                try await Photo.export(i.composited(over: CIImage(color: .white).cropped(to: e)), .png, quality: 1, to: d.images[0])   // the model knows no transparency
+                if let m = Stroke.mask(strokes, width: Int(e.width), height: Int(e.height)) { d.mask = tmp.appending(path: "mask.png"); try await Photo.export(m, .png, quality: 1, to: d.mask!) }
+                store.draw(d, name: name.hasSuffix(" changed") ? name : name + " changed") { u in if store.picture == from { store.picture = u } }
+            } catch { note = error.localizedDescription }
+        }
+    }
     func openPlayground() async {   // from the picture as it is now
         guard let i = result() else { return }
         let u = FileManager.default.temporaryDirectory.appending(path: "playground-\(UUID().uuidString).png")
@@ -184,16 +260,16 @@ struct PhotoEditor: View {
     func saveCopy(_ then: @escaping () -> Void) {
         guard let i = result() else { return }
         Task { working = "Saving…"; defer { working = nil }
-            do { let e = edit, u = try store.shelf.free(url.deletingPathExtension().lastPathComponent + " edited", format.type.preferredFilenameExtension ?? "png", .pictures); try await Photo.export(i, format, quality: quality, to: u); saved = e; store.edits[url] = nil; last = u; note = "Saved as \(u.lastPathComponent)"; store.shelf.refresh(); then() } catch { note = error.localizedDescription }
+            do { let e = edit, u = try store.shelf.free(url.deletingPathExtension().lastPathComponent + " edited", format.type.preferredFilenameExtension ?? "png", .pictures); try await Photo.export(i, format, quality: quality, to: u, made: origin.made); saved = e; store.edits[url] = nil; last = u; note = "Saved as \(u.lastPathComponent)"; store.shelf.refresh(); then() } catch { note = error.localizedDescription }
         }
     }
     func export() {
         guard let i = result() else { return }
         let p = NSSavePanel(); p.allowedContentTypes = [format.type]; p.nameFieldStringValue = url.deletingPathExtension().lastPathComponent
         guard p.runModal() == .OK, let u = p.url else { return }
-        Task { working = "Saving…"; defer { working = nil }; do { let e = edit; try await Photo.export(i, format, quality: quality, to: u); saved = e; store.edits[url] = nil; last = u; note = "Exported as \(u.lastPathComponent)" } catch { note = error.localizedDescription } }
+        Task { working = "Saving…"; defer { working = nil }; do { let e = edit; try await Photo.export(i, format, quality: quality, to: u, made: origin.made); saved = e; store.edits[url] = nil; last = u; note = "Exported as \(u.lastPathComponent)" } catch { note = error.localizedDescription } }
     }
-    func copy() { guard let i = result(), let d = try? Photo.data(i, .png, quality: 1) else { return }; NSPasteboard.general.clearContents(); NSPasteboard.general.setData(d, forType: .png); note = "Copied" }
+    func copy() { guard let i = result(), let d = try? Photo.data(i, .png, quality: 1, made: origin.made) else { return }; NSPasteboard.general.clearContents(); NSPasteboard.general.setData(d, forType: .png); note = "Copied" }
 }
 struct Checker: View { var body: some View { Canvas { c, s in for y in 0...Int(s.height / 10) { for x in 0...Int(s.width / 10) where (x + y) % 2 == 0 { c.fill(Path(CGRect(x: x * 10, y: y * 10, width: 10, height: 10)), with: .color(.gray.opacity(0.25))) } } } } }
 struct CropBox: View {

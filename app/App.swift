@@ -5,7 +5,7 @@ import SwiftUI
 enum Page: Hashable { case home, pictures, documents, engine, models, activity, claude, settings, cache, search, tools, session(UUID) }
 
 @Observable final class Store {
-    let engine = Engine(), library = Library(), job = Job(), shelf: Shelf, attention = Attention()
+    let engine = Engine(), library = Library(), job = Job(), shelf: Shelf, painter = Painter(), attention = Attention()
     var picture: URL?      // in the editor
     var edits: [URL: PhotoEdit] = [:]   // not saved yet
     var document: URL?
@@ -14,6 +14,7 @@ enum Page: Hashable { case home, pictures, documents, engine, models, activity, 
     var saved: [Saved] = []
     var message: String?
     var palette = false
+    var makeRoom: (() -> Void)?            // a drawing that waits for the engine to be stopped
     var prompts: [String] { didSet { keep(prompts, "prompts") } }
     var names: [String: String] { didSet { keep(names, "names") } }   // the user's names for sessions, by the session's id
     var chosen: String { didSet { keep(chosen, "chosen") } }          // family id, or a file of the models folder
@@ -41,7 +42,34 @@ enum Page: Hashable { case home, pictures, documents, engine, models, activity, 
         guard let o = library.others.first(where: { $0.file == chosen }), let f = families.first(where: { $0.id == o.family }) else { return nil }
         return Launch(family: f, file: o.file, options: self[chosen], port: port, searxng: searxng)
     }
-    func startEngine() { if let l = launch { Task { await engine.start(l) } } }
+    func startEngine() {
+        guard let l = launch else { return }
+        if painter.working { message = "A picture is being drawn: stop it or wait for its end. The two models do not fit in memory together."; return }
+        Task { await painter.unload(); await engine.start(l) }
+    }
+    /// other programs with a model in memory
+    var strangers: [ModelProcess] { engine.others.filter { $0.pid != painter.pid } }
+
+    /// Draws into the pictures' folder; asks first when the engine has to make room.
+    func draw(_ d: Drawing, name: String, then: @escaping (URL) -> Void = { _ in }) {
+        guard library.ready(pictureModel) else { page = .models; return }
+        guard FileManager.default.isExecutableFile(atPath: Paths.build("metalmoe_image")) else { painter.problem = "The picture engine is not built yet: open Tools and choose Build."; return }
+        guard !painter.working else { return }
+        let go = { [self] in
+            var outs: [URL] = []
+            do { for _ in 0..<max(1, d.count) { let u = try shelf.free(name, "png", .pictures, taken: outs); outs.append(u) } } catch { painter.problem = error.localizedDescription; return }
+            painter.draw(d, to: outs) { [self] u in shelf.refresh(); then(u) }
+        }
+        if painter.pid > 0 { go(); return }
+        Task {   // looked at now: a model started a second ago counts
+            let ps = await run(["ps", "-axo", "pid=,args="])
+            guard ps.status == 0 else { painter.problem = "Cannot list the running programs, so another model could be in memory."; return }
+            let all = ModelProcess.parse(ps.text)
+            if all.isEmpty || freeMemory() > pictureModel.memory + 4 { go() }   // a Mac with room for both
+            else if engine.active { makeRoom = { [self] in Task { if await engine.stopAndWait(20) { go() } else { painter.problem = "The engine does not stop." } } } }
+            else { painter.problem = "\(all[0].name) (process \(all[0].pid)) has a model in memory. Two do not fit: stop it first." }
+        }
+    }
     func title(_ s: AgentSession) -> String { s.session.flatMap { names[$0] } ?? s.title }
     func title(_ s: Saved) -> String { names[s.id] ?? s.title }
     func refresh() async { await library.refresh(); saved = Saved.list() }
@@ -85,8 +113,9 @@ final class Delegate: NSObject, NSApplicationDelegate {
         s.sessions.forEach { $0.quit() }; s.job.stop()
         s.library.downloads.keys.forEach { s.library.pause($0) }
         let e = s.engine
-        guard e.active, !e.outside, !s.keepRunning else { return .terminateNow }
-        Task { _ = await e.stopAndWait(15); a.reply(toApplicationShouldTerminate: true) }
+        let engine = e.active && !e.outside && !s.keepRunning
+        guard engine || s.painter.pid > 0 else { return .terminateNow }
+        Task { await s.painter.unload(); if engine { _ = await e.stopAndWait(15) }; a.reply(toApplicationShouldTerminate: true) }
         return .terminateLater
     }
 }
@@ -95,6 +124,7 @@ final class Delegate: NSObject, NSApplicationDelegate {
     static func main() {
         let a = CommandLine.arguments
         if a.contains("--selftest") { selftest() }
+        if a.contains("--paint") { paintEndToEnd() }
         if let i = a.firstIndex(of: "--e2e"), i + 2 < a.count { endToEnd(model: a[i + 1], project: URL(fileURLWithPath: a[i + 2])) }
         if let i = a.firstIndex(of: "--render"), i + 1 < a.count { render(to: URL(fileURLWithPath: a[i + 1])) }
         MetalMoEApp.main()
@@ -162,6 +192,8 @@ struct Root: View {
         }
         .confirmationDialog("This server was not started by this window. Stop it?", isPresented: $asking) { Button("Stop Server", role: .destructive) { store.engine.stop() } } message: { Text("Whatever uses it, such as Claude Code in a terminal, loses its connection.") }
         .sheet(isPresented: $store.palette) { Palette() }
+        .confirmationDialog("Stop the engine to draw?", isPresented: Binding { store.makeRoom != nil } set: { if !$0 { store.makeRoom = nil } }, presenting: store.makeRoom) { go in Button("Stop Engine and Draw") { go() } } message: { _ in
+            Text("The picture model and \(store.engine.title) do not fit in memory together." + (store.engine.outside ? " This engine was started outside this window: whatever uses it, such as Claude Code in a terminal, loses its connection." : " A reply in progress is interrupted. Sessions go on when you start the engine again.")) }
         .alert("MetalMoE", isPresented: Binding { store.message ?? store.library.error ?? store.shelf.error != nil } set: { if !$0 { store.message = nil; store.library.error = nil; store.shelf.error = nil } }) {} message: { Text(store.message ?? store.library.error ?? store.shelf.error ?? "") }
         .onChange(of: store.engine.state) { _, new in   // sessions that were waiting for the engine
             if new == .running { for s in store.sessions where !s.running && s.problem == nil { s.start(port: store.engine.port, context: store.engine.context, mode: nil) } }

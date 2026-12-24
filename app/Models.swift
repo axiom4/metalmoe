@@ -20,14 +20,14 @@ nonisolated struct LocalModel: Identifiable, Equatable, Sendable { let file: Str
 
     func has(_ f: ModelFile) -> Bool { sizes[f.local] != nil }
     func missing(_ f: Family) -> [ModelFile] { f.files.filter { !has($0) } }
-    func ready(_ f: Family) -> Bool { f.files.allSatisfy { $0.role != .model || has($0) } }
+    func ready(_ f: Family) -> Bool { f.id == pictureModel.id ? missing(f).isEmpty : f.files.allSatisfy { $0.role != .model || has($0) } }
 
     func refresh() async {
         let names = ((try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []).filter { !$0.hasPrefix(".") && !$0.hasSuffix(".part") }
         var s: [String: Int64] = [:]
         for n in names { if let b = fileSize(root.appending(path: n)) { s[n] = b } }
         sizes = s; free = freeDisk(root)
-        let known = Set(families.flatMap(\.files).map(\.local))
+        let known = Set(catalogue.flatMap(\.files).map(\.local))
         var o: [LocalModel] = []
         for n in names.sorted() where n.hasSuffix(".gguf") && !known.contains(n) && s[n] != nil {
             if let old = others.first(where: { $0.file == n && $0.bytes == s[n] }) { o.append(old); continue }

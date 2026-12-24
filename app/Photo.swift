@@ -80,16 +80,24 @@ nonisolated enum Photo {
         return i.transformed(by: CGAffineTransform(translationX: -i.extent.minX, y: -i.extent.minY))
     }
     /// JPEG has no transparency: white takes its place. The place where a photo was taken is not carried over.
-    static func data(_ i: CIImage, _ f: PhotoFormat, quality: Double) throws -> Data {
+    static func data(_ i: CIImage, _ f: PhotoFormat, quality: Double, made: Bool = false) throws -> Data {
         let e = i.extent.integral, flat = f == .jpeg ? i.composited(over: CIImage(color: .white).cropped(to: e)) : i
         guard let c = context.createCGImage(flat, from: e, format: .RGBA8, colorSpace: i.colorSpace?.model == .rgb ? i.colorSpace! : CGColorSpace(name: CGColorSpace.sRGB)!) else { throw Failure("The picture could not be drawn.") }
         let d = NSMutableData()
         guard let to = CGImageDestinationCreateWithData(d, f.type.identifier as CFString, 1, nil) else { throw Failure("This Mac cannot write \(f.rawValue).") }
-        CGImageDestinationAddImage(to, c, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+        CGImageDestinationAddImage(to, c, [kCGImageDestinationLossyCompressionQuality: quality].merging(made ? [kCGImagePropertyIPTCDictionary: [kCGImagePropertyIPTCExtDigitalSourceType: aiMade]] : [:]) { $1 } as CFDictionary)
         guard CGImageDestinationFinalize(to) else { throw Failure("The picture could not be written.") }
         return d as Data
     }
-    @concurrent static func export(_ i: CIImage, _ f: PhotoFormat, quality: Double, to u: URL) async throws { try data(i, f, quality: quality).write(to: u, options: .atomic) }
+    static let aiMade = "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia"
+    /// how a model made it: the description and the seed that metalmoe_image wrote, and the mark that a changed copy keeps
+    static func origin(_ u: URL) -> (made: Bool, prompt: String?, seed: Int?) {
+        guard let s = CGImageSourceCreateWithURL(u as CFURL, nil), let p = CGImageSourceCopyPropertiesAtIndex(s, 0, nil) as? [CFString: Any] else { return (false, nil, nil) }
+        let type = (p[kCGImagePropertyIPTCDictionary] as? [CFString: Any])?[kCGImagePropertyIPTCExtDigitalSourceType] as? String, png = p[kCGImagePropertyPNGDictionary] as? [CFString: Any]
+        guard let by = png?[kCGImagePropertyPNGSoftware] as? String, by.hasPrefix("MetalMoE"), let m = by.firstMatch(of: /seed (\d+)/) else { return (type == aiMade, nil, nil) }
+        return (type == aiMade, png?[kCGImagePropertyPNGDescription] as? String, Int(m.1))
+    }
+    @concurrent static func export(_ i: CIImage, _ f: PhotoFormat, quality: Double, to u: URL, made: Bool = false) async throws { try data(i, f, quality: quality, made: made).write(to: u, options: .atomic) }
     @concurrent static func preview(_ i: CIImage) async -> CGImage? { context.createCGImage(i, from: i.extent.integral) }
     /// the subject in white; nil: none was found
     @concurrent static func subject(_ i: CIImage) async throws -> CIImage? {
@@ -128,11 +136,11 @@ nonisolated enum Photo {
         documents = list(.documents) { $0.conforms(to: .text) }   // Markdown, what the editor writes
     }
     /// a name that no file has: "Name", "Name 2"…
-    func free(_ name: String, _ ext: String, _ k: Kind) throws -> URL {
+    func free(_ name: String, _ ext: String, _ k: Kind, taken: [URL] = []) throws -> URL {
         let d = folder(k); try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
         let clean = String(name.map { "/:\n\\".contains($0) ? "-" : $0 }.prefix(80)).trimmingCharacters(in: CharacterSet(charactersIn: ". ")), base = clean.isEmpty ? "Untitled" : clean
         var u = d.appending(path: "\(base).\(ext)"), n = 2
-        while FileManager.default.fileExists(atPath: u.path) { u = d.appending(path: "\(base) \(n).\(ext)"); n += 1 }
+        while FileManager.default.fileExists(atPath: u.path) || taken.contains(u) { u = d.appending(path: "\(base) \(n).\(ext)"); n += 1 }
         return u
     }
     @discardableResult func add(picture from: URL, name: String? = nil) -> URL? {

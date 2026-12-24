@@ -151,7 +151,7 @@ struct ToolsPage: View {
     @State private var repo = Paths.repo.path
     @State private var shelf = Shelf().root.path
     var body: some View {
-        let j = store.job, qwen = "models/" + families[0].files[0].local, busy = j.running || store.engine.active || !store.engine.others.isEmpty
+        let j = store.job, qwen = "models/" + families[0].files[0].local, busy = j.running || store.engine.active || !store.engine.others.isEmpty || store.painter.working
         VStack(spacing: 0) {
             Form {
                 Section("Pictures and documents") {

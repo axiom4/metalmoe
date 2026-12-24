@@ -3,8 +3,8 @@ import Charts
 import SwiftUI
 
 enum Look {
-    static func tint(_ family: String?) -> Color { switch family { case "qwen": .indigo; case "inkling": .teal; case "glimmer": .orange; case "mistral": .pink; default: .blue } }
-    static func symbol(_ family: String) -> String { switch family { case "qwen": "bolt.fill"; case "inkling": "infinity"; case "glimmer": "sparkle"; default: "wind" } }
+    static func tint(_ family: String?) -> Color { switch family { case "qwen": .indigo; case "inkling": .teal; case "glimmer": .orange; case "mistral": .pink; case "flux": .purple; default: .blue } }
+    static func symbol(_ family: String) -> String { switch family { case "qwen": "bolt.fill"; case "inkling": "infinity"; case "glimmer": "sparkle"; case "flux": "paintbrush.fill"; default: "wind" } }
     static func wash(_ c: Color) -> LinearGradient { LinearGradient(colors: [c.opacity(0.22), c.opacity(0.06)], startPoint: .topLeading, endPoint: .bottomTrailing) }
     /// the first series colour of the chart palette, light and dark
     static let series = Color(nsColor: NSColor(name: nil) { $0.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? NSColor(srgbRed: 0.2, green: 0.549, blue: 0.929, alpha: 1) : NSColor(srgbRed: 0.145, green: 0.49, blue: 0.878, alpha: 1) })

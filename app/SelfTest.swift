@@ -99,6 +99,33 @@ private func runChecks() async -> Bool {
     check((try? Photo.load(src)) == nil, "not a picture")
     let shelf = Shelf(root: tmp.appending(path: "shelf")); check(shelf.add(picture: tmp.appending(path: "p.PNG"), name: "a/b") != nil && shelf.add(picture: tmp.appending(path: "p.PNG"), name: "a/b")?.lastPathComponent == "a-b 2.PNG" && shelf.pictures.count == 2, "names on the shelf"); check(shelf.add(picture: src) == nil && shelf.error != nil, "refused on the shelf")
 
+    // the painter: sizes the model takes, the words sent, the brush, a stand-in for metalmoe_image
+    for z in Drawing.Size.allCases { for h in Drawing.Shape.allCases { let d = Drawing(shape: h, size: z).side; check(d.w % 16 == 0 && d.h % 16 == 0 && d.w * d.h <= 2 << 20 && abs(Double(d.w) / Double(d.h) / h.ratio - 1) < 0.06, "size \(z) \(h): \(d)") } }
+    var dr = Drawing(prompt: " a fox\n", style: .pixel, images: [src]); let rq = dr.request(seed: 5, out: src); check(rq["prompt"] as? String == "a fox, pixel art" && rq["width"] as? Int == 1024 && (rq["images"] as? [String])?.count == 1 && rq["mask"] == nil, "a request")
+    dr.sameShape = true; check(dr.request(seed: 5, out: src)["width"] == nil, "the picture's own shape")
+    let st = [Stroke(points: [CGPoint(x: 0.25, y: 0.25)], width: 0.2), Stroke(points: [CGPoint(x: 0.75, y: 0.75)], width: 0.2), Stroke(points: [CGPoint(x: 0.75, y: 0.75)], width: 0.3, erase: true)], sm = Stroke.mask(st, width: 100, height: 60)
+    check(sm.map { pixel($0, 25, 44)[0] > 250 && pixel($0, 25, 15)[0] < 5 && pixel($0, 75, 15)[0] < 5 } == true && Stroke.mask([st[2]], width: 9, height: 9) == nil, "what the brush paints, from the top left")
+    let fake = tmp.appending(path: "fake.sh"), log = tmp.appending(path: "asked"), P = Painter()
+    try? """
+    echo '{"ev": "ready"}'
+    while read -r l; do
+      echo "$l" >> "$1"
+      case "$l" in *'"quit"'*) exit 0;; *'"stop"'*) echo '{"ev": "error", "text": "stopped"}';; *slow*) echo '{"ev": "stage", "name": "step", "i": 1, "n": 4}';; *bad*) echo '{"ev": "error", "text": "no"}';;
+      *) echo '{"ev": "stage", "name": "text", "i": 0, "n": 1}'; echo '{"ev": "done", "out": "/x/y.png", "seconds": 2.5}';; esac
+    done
+    """.write(to: fake, atomically: true, encoding: .utf8)
+    @MainActor func paint(_ t: String, _ n: Int, until ok: @MainActor () -> Bool) async -> Bool {
+        P.draw(Drawing(prompt: t, seed: 7), to: Array(repeating: src, count: n), program: "/bin/bash", arguments: [fake.path, log.path]) { _ in }
+        for _ in 0..<100 { if ok() { return true }; try? await Task.sleep(for: .milliseconds(30)) }; return false
+    }
+    check(await paint("two", 2) { !P.working } && P.made.count == 2 && P.seconds == 2.5 && P.problem == nil && P.pid > 0, "two pictures: \(P.made) \(P.problem ?? "")")
+    check(await paint("slow", 2) { P.fraction > 0 } && P.fraction < 0.5 && P.stage == "Picture 1 of 2: drawing, step 2 of 4", "how far it is: \(P.stage)"); P.stop(); for _ in 0..<60 where P.working { try? await Task.sleep(for: .milliseconds(30)) }
+    check(!P.working && P.made.isEmpty && P.problem == nil && P.pid > 0, "stopped, still loaded"); check(await paint("bad", 2) { !P.working } && P.problem == "no", "an error ends the request")
+    await P.unload(); check(P.pid == 0 && !P.working, "unloaded"); let lg = (try? String(contentsOf: log, encoding: .utf8)) ?? ""; check(lg.contains("\"seed\":8") && lg.split(separator: "\n").count == 6, "what was asked: \(lg)")
+    P.draw(Drawing(prompt: "x"), to: [src], program: "/bin/bash", arguments: ["-c", "echo oops >&2; exit 1"]) { _ in }; for _ in 0..<60 where P.working { try? await Task.sleep(for: .milliseconds(30)) }
+    check(P.problem?.isEmpty == false && !P.working && P.pid == 0, "a model that does not open: \(P.problem ?? "")")
+    for f in PhotoFormat.allCases { let u = tmp.appending(path: "made.\(f.rawValue)"); try? await Photo.export(pic, f, quality: 0.9, to: u, made: true); check(Photo.origin(u).made && !Photo.origin(tmp.appending(path: "p.\(f.rawValue)")).made, "the mark of a model's picture in \(f.rawValue)") }
+
     // the palette, what changed in a project
     let pi = ["Home", "Stop Engine", "Engine", "Città"].map { PaletteItem(id: $0, title: $0, detail: "page", symbol: "") {} }
     check(PaletteItem.matching("eng", pi).map(\.id) == ["Engine", "Stop Engine"] && PaletteItem.matching("page citta", pi).map(\.id) == ["Città"] && PaletteItem.matching("", pi).count == 4 && PaletteItem.matching("zz", pi).isEmpty, "palette")
@@ -160,9 +187,35 @@ func endToEnd(model: String, project: URL) -> Never {
         let made = (try? String(contentsOf: project.appending(path: "hello.txt"), encoding: .utf8)) ?? "(no file)"
         print("file:", made, "| reply:", s.entries.last { $0.kind == "text" }?.text ?? "", "| context:", s.used, "| requests:", e.requests.map { "\($0.prompt) (\($0.cached) reused) at \($0.speed) tok/s" })
         s.quit(); let ended = await until(10) { !s.running }, saved = Saved.list().contains { $0.id == s.session }
+        let answered = !e.requests.isEmpty; var drawn = true   // a new start empties the list
+        if store.library.ready(pictureModel) {   // the picture model asks for the engine's place, and gives it back
+            store.draw(Drawing(prompt: "A red apple on a table", size: .small), name: "apple")
+            drawn = await until(20) { store.makeRoom != nil } && store.painter.pid == 0; store.makeRoom?(); drawn = await until(90) { !store.painter.made.isEmpty } && drawn && e.state == .stopped
+            print("drawn after the engine stopped:", drawn, store.painter.problem ?? ""); store.startEngine(); drawn = await until(60) { e.state == .running } && store.painter.pid == 0 && drawn; print("engine again:", e.state)
+        }
         let stopped = await e.stopAndWait(20)
         print("agent ended \(ended), session saved \(saved), engine stopped \(stopped)")
-        let ok = made.contains("hello") && ended && saved && stopped && !e.requests.isEmpty; print(ok ? "OK" : "FAILED"); exit(ok ? 0 : 1)
+        let ok = drawn && made.contains("hello") && ended && saved && stopped && answered; print(ok ? "OK" : "FAILED"); exit(ok ? 0 : 1)
+    }
+    RunLoop.main.run(); exit(1)
+}
+
+/// MetalMoE --paint: two pictures, then a change where a brush painted, through the store. Loads the picture model.
+func paintEndToEnd() -> Never {
+    Task {
+        let store = Store(sample: true), p = store.painter; await store.library.refresh(); store.shelf.refresh()
+        @MainActor func wait() async { try? await Task.sleep(for: .seconds(1)); for _ in 0..<1200 where p.working { try? await Task.sleep(for: .milliseconds(100)) } }
+        store.draw(Drawing(prompt: "A wooden boat on a calm lake", style: .water, size: .small, count: 2, seed: 11), name: "boat"); await wait()
+        let two = p.made; print("made", two.map(\.lastPathComponent), p.seconds, p.problem ?? "")
+        guard two.count == 2, let a = try? Photo.load(two[0]) else { print("FAILED", store.makeRoom != nil, store.message ?? ""); exit(1) }
+        let o = Photo.origin(two[1]), t = FileManager.default.temporaryDirectory.appending(path: "paint-mask.png"), e = a.extent
+        try? await Photo.export(Stroke.mask([Stroke(points: [CGPoint(x: 0.2, y: 0.2), CGPoint(x: 0.8, y: 0.2)], width: 0.2)], width: Int(e.width), height: Int(e.height))!, .png, quality: 1, to: t)
+        var d = Drawing(prompt: "A rainbow in the sky", images: [two[0]], sameShape: true); d.mask = t; d.seed = 3; store.draw(d, name: "boat changed"); await wait()
+        guard let u = p.made.first, let b = try? Photo.load(u) else { print("FAILED", p.problem ?? ""); exit(1) }
+        func px(_ i: CIImage, _ y: Int) -> [UInt8] { var v = [UInt8](repeating: 0, count: 4 * Int(e.width)); Photo.context.render(i, toBitmap: &v, rowBytes: v.count, bounds: CGRect(x: 0, y: CGFloat(y), width: e.width, height: 1), format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!); return v }
+        let same = px(a, 60) == px(b, 60), sky = px(a, Int(e.height * 0.8)) != px(b, Int(e.height * 0.8)); let pid = p.pid; await p.unload()
+        print("origin", o, "| kept outside the mask", same, "| changed inside", sky, "| in", u.path, "| unloaded", kill(pid, 0) != 0)
+        let ok = same && sky && o.seed == 12 && o.made && o.prompt?.hasPrefix("A wooden boat") == true && b.extent == e; print(ok ? "OK" : "FAILED"); exit(ok ? 0 : 1)
     }
     RunLoop.main.run(); exit(1)
 }

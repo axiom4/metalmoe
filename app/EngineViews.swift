@@ -24,7 +24,7 @@ struct EnginePage: View {
             case .running where e.launched != nil && e.launched != store.launch: Section { note("The choices below apply the next time the engine starts.", "arrow.clockwise.circle.fill", .blue) }
             default: EmptyView()
             }
-            if !e.others.isEmpty { Section { ForEach(e.others) { note("\($0.name) (process \($0.pid)) has a model in memory. Two models do not fit together.", "exclamationmark.triangle.fill", .orange) } } }
+            if !store.strangers.isEmpty { Section { ForEach(store.strangers) { note("\($0.name) (process \($0.pid)) has a model in memory. Two models do not fit together.", "exclamationmark.triangle.fill", .orange) } } }
             if let l = store.launch { OptionsForm(options: Binding { store[store.chosen] } set: { store[store.chosen] = $0 }, launch: l) }
             Section("Server") {
                 LabeledContent("Port") { TextField("Port", value: $store.port, format: .number.grouping(.never)).labelsHidden().frame(width: 80) }
@@ -83,14 +83,14 @@ struct ModelsPage: View {
     var body: some View {
         let lib = store.library
         Form {
-            ForEach(families) { f in
+            ForEach(catalogue) { f in
                 Section {
                     HStack(spacing: 12) {
                         Tile(symbol: Look.symbol(f.id), color: Look.tint(f.id), size: 34)
                         VStack(alignment: .leading) { Text(f.name).font(.headline); Text(f.about).foregroundStyle(.secondary) }
                         Spacer()
                         if inUse(f) { Text("In use").foregroundStyle(.green) }
-                        else if lib.ready(f) { Button("Use") { store.chosen = f.id; store.page = .engine } }
+                        else if lib.ready(f) { Button("Use") { if f.id == pictureModel.id { store.page = .pictures } else { store.chosen = f.id; store.page = .engine } } }
                         if f.files.contains(where: { !lib.has($0) && lib.downloads[$0.local]?.active != true }) { Button("Download All") { f.files.filter { !lib.has($0) }.forEach(lib.download) } }
                         Menu("More", systemImage: "ellipsis.circle") {
                             Button("Verify Files") { Task { for x in f.files where lib.has(x) { await lib.verify(x) } } }
@@ -110,7 +110,7 @@ struct ModelsPage: View {
                         Button("Move to Trash…", systemImage: "trash") { removing = [o.file] }.labelStyle(.iconOnly).buttonStyle(.borderless).disabled(store.engine.active && store.engine.launched?.file == o.file)
                     }
                 }
-                ForEach(lib.downloads.values.filter { d in !families.contains { $0.files.contains(d.file) } }.sorted { $0.file.local < $1.file.local }) { FileRow(file: $0.file) }
+                ForEach(lib.downloads.values.filter { d in !catalogue.contains { $0.files.contains(d.file) } }.sorted { $0.file.local < $1.file.local }) { FileRow(file: $0.file) }
             }
             Section("Add a model") {
                 HStack {
@@ -118,7 +118,7 @@ struct ModelsPage: View {
                     Button("Download", action: get).disabled(Library.parse(address) == nil)
                 }
                 Button("Add a File on This Mac…") { if let u = pickFiles("Add").first { Task { await lib.add(u) } } }
-                Text("The engine runs GGUF files of the four families above. A file on this Mac is linked, not copied.").font(.caption).foregroundStyle(.secondary)
+                Text("The engine runs GGUF files of the first four families above. A file on this Mac is linked, not copied.").font(.caption).foregroundStyle(.secondary)
             }
             Section { LabeledContent("Free on this disk", value: gb(lib.free)); Button("Show Models Folder in Finder") { NSWorkspace.shared.open(Paths.models) } }
         }
@@ -127,7 +127,7 @@ struct ModelsPage: View {
             Button("Move to Trash", role: .destructive) { let r = removing; Task { await lib.trash(r) } }
         } message: { Text(removing.joined(separator: "\n") + "\n\nThe space is freed when you empty the Trash.") }
     }
-    func inUse(_ f: Family) -> Bool { store.engine.active && store.engine.family?.id == f.id }
+    func inUse(_ f: Family) -> Bool { f.id == pictureModel.id ? store.painter.pid > 0 : store.engine.active && store.engine.family?.id == f.id }
     func get() { if let m = Library.parse(address) { if store.library.has(m) { store.library.error = "\(m.local) is already in the models folder." } else { store.library.download(m); address = "" } } }
 }
 
@@ -151,7 +151,7 @@ struct FileRow: View {
     }
     func icon(_ t: String, _ i: String, _ a: @escaping () -> Void) -> some View { Button(t, systemImage: i, action: a).labelStyle(.iconOnly).buttonStyle(.borderless).help(t) }
     func detail(_ here: Bool) -> String {
-        let what = switch file.role { case .model: "Model"; case .drafter: "Drafter, for speculative decoding"; case .encoder: "Image encoder"; case .edit: "Uncensored edit" }
+        let what = switch file.role { case .model: "Model"; case .drafter: "Drafter, for speculative decoding"; case .encoder: "Image encoder"; case .edit: "Uncensored edit"; case .words: "Reads the description"; case .pixels: "Autoencoder: from the model's numbers to pixels" }
         var t = what + " · " + gb(store.library.sizes[file.local] ?? file.bytes)
         if !here, let p = store.library.unfinished(file) { t += " · \(gb(p)) already here" }
         switch store.library.checks[file.local] {

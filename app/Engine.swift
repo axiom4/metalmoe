@@ -63,7 +63,7 @@ struct Request: Identifiable, Equatable {
 nonisolated struct ModelProcess: Identifiable, Equatable, Sendable {
     let pid: pid_t, name: String, args: String
     var id: pid_t { pid }
-    static let names: Set = ["metalmoe_server", "metalmoe_agent", "gpu_bench", "ppl", "expert_stats", "llama-server", "llama-cli", "llama-bench"]
+    static let names: Set = ["metalmoe_server", "metalmoe_agent", "metalmoe_image", "gpu_bench", "ppl", "expert_stats", "llama-server", "llama-cli", "llama-bench"]
     /// from `ps -axo pid=,args=`; workers belong to their server, an agent with --url loads no model, nor do self-tests
     static func parse(_ ps: String) -> [ModelProcess] {
         ps.split(separator: "\n").compactMap { l in

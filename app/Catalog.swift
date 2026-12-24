@@ -1,7 +1,7 @@
 // The models this engine runs and where their files are published. Sizes and SHA-256 come from Hugging Face's file lists.
 import Foundation
 
-nonisolated enum Role: String { case model, drafter, encoder, edit }
+nonisolated enum Role: String { case model, drafter, encoder, edit, words, pixels }
 nonisolated struct ModelFile: Identifiable, Hashable {
     let role: Role, repo: String, path: String, local: String, bytes: Int64, sha: String
     var id: String { local }
@@ -54,3 +54,10 @@ nonisolated let families: [Family] = [
                   sha: "8684b6ce25ab0206fb4fdcf61d491ad9ae9d685c5f0282b580aee67778061345"),
     ]),
 ]
+/// Draws pictures (metalmoe_image); not one of the engine's families.
+nonisolated let pictureModel = Family(id: "flux", name: "FLUX.2 [klein] 4B", arch: "flux2", cacheFolder: "", about: "Creates pictures and changes them as you describe.", memory: 14, perContext: 0, files: [
+    ModelFile(role: .model, repo: "unsloth/FLUX.2-klein-4B-GGUF", path: "flux-2-klein-4b-Q8_0.gguf", local: "flux-2-klein-4b-Q8_0.gguf", bytes: 4300644928, sha: "24a812e8f9b640e21c784164ea48571d8017ca22873696f4badeeabb006d509c"),
+    ModelFile(role: .words, repo: "unsloth/Qwen3-4B-GGUF", path: "Qwen3-4B-Q8_0.gguf", local: "Qwen3-4B-Q8_0.gguf", bytes: 4280405792, sha: "eed555233267a33c7e8ee31682762cc7751b3f6d224039086e0e846f05fffa5d"),
+    ModelFile(role: .pixels, repo: "black-forest-labs/FLUX.2-klein-4B", path: "vae/diffusion_pytorch_model.safetensors", local: "flux2-vae.safetensors", bytes: 168120878, sha: "ca70d2202afe6415bdbcb8793ba8cd99fd159cfe6192381504d6c4d3036e0f04"),
+])
+nonisolated let catalogue = families + [pictureModel]
