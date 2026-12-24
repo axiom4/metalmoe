@@ -359,7 +359,7 @@ Applications; the repository's folder can be changed in Tools.
   time, a seed to make the same one again, other pictures to take from. In the editor a picture is changed by
   description, whole or only where a brush has painted; the result is a new picture. When memory cannot hold both
   models the app asks to stop the engine first, and the picture model leaves after 3 minutes without work or when the
-  engine starts. Apple's Image Playground can be used instead where Apple Intelligence is on.
+  engine starts.
 - **Photo editor**: light and color, styles, automatic enhancement, crop, straighten, turn, flip,
   resize, background removed or blurred, undo, comparison with the original. The original is never changed: the result is
   saved as a copy or exported (PNG, JPEG, HEIC, TIFF), without the place where the photo was taken; a picture made by the

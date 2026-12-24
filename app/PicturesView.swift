@@ -1,12 +1,9 @@
 // The pictures page: creation from a description, the gallery, the photo editor and its changes by description.
-import ImagePlayground
 import SwiftUI
 import UniformTypeIdentifiers
 
 struct PicturesPage: View {
     @Environment(Store.self) private var store
-    @Environment(\.supportsImagePlayground) private var canCreate
-    @State private var playing = false     // Image Playground
     @State private var trashing: URL?
     var body: some View {
         if let u = store.picture { PhotoEditor(url: u).id(u) } else { gallery }
@@ -22,7 +19,6 @@ struct PicturesPage: View {
         }
         .dropDestination(for: URL.self) { u, _ in u.filter(\.isFileURL).forEach { store.shelf.add(picture: $0) }; return true }
         .navigationTitle("Pictures").onAppear { store.shelf.refresh() }
-        .imagePlaygroundSheet(isPresented: $playing, concept: store.painter.draft.prompt, onCompletion: { u in store.picture = store.shelf.add(picture: u, name: store.painter.draft.prompt) })
         .confirmationDialog("Move this picture to the Trash?", isPresented: Binding { trashing != nil } set: { if !$0 { trashing = nil } }, presenting: trashing) { u in Button("Move to Trash", role: .destructive) { store.shelf.trash(u) } }
     }
     var create: some View {
@@ -40,7 +36,6 @@ struct PicturesPage: View {
                 PainterStatus()
                 if !painter.working, !painter.made.isEmpty { Text("\(painter.made.count == 1 ? "Made" : "The last one made") in \(painter.seconds, specifier: "%.0f") seconds").font(.caption).foregroundStyle(.secondary) }
             } else { PainterFiles() }
-            if canCreate { Button("Use Apple's Image Playground Instead…") { playing = true }.buttonStyle(.link).font(.callout) }
         }.padding(20).background(Look.wash(.purple), in: .rect(cornerRadius: 20))
     }
     @ViewBuilder var choices: some View {
@@ -100,7 +95,6 @@ struct Thumbnail: View {
 
 struct PhotoEditor: View {
     @Environment(Store.self) private var store
-    @Environment(\.supportsImagePlayground) private var canCreate
     let url: URL
     @State private var original: CIImage?
     @State private var mask: CIImage?
@@ -113,7 +107,6 @@ struct PhotoEditor: View {
     @State private var note: String?
     @State private var format = PhotoFormat.png
     @State private var quality = 0.9
-    @State private var playground: URL?
     @State private var leaving = false
     @State private var saved = PhotoEdit()
     @State private var last: URL?   // the copy that holds the saved changes
@@ -151,7 +144,6 @@ struct PhotoEditor: View {
         .onChange(of: cropping) { _, c in if c { painting = false; strokes = [] } }
         .onChange(of: edit) { store.edits[url] = edit == saved ? nil : edit }   // another page may be opened meanwhile
         .onChange(of: edit.background) { _, b in if b != .keep, mask == nil { Task { await findSubject() } } }
-        .imagePlaygroundSheet(isPresented: Binding { playground != nil } set: { if !$0 { playground = nil } }, concept: "", sourceImageURL: playground ?? url, onCompletion: { u in store.picture = store.shelf.add(picture: u, name: url.deletingPathExtension().lastPathComponent + " changed") })
         .confirmationDialog("Leave without saving your changes?", isPresented: $leaving) { Button("Save a Copy") { saveCopy { store.picture = nil } }; Button("Discard Changes", role: .destructive) { store.edits[url] = nil; store.picture = nil } }
     }
     struct Draw: Equatable { let edit: PhotoEdit, cropping: Bool, comparing: Bool, ready: Bool, masked: Bool }
@@ -177,7 +169,6 @@ struct PhotoEditor: View {
                 group("Quick") {
                     Toggle("Enhance automatically", isOn: undoable(\.auto))
                     Picker("Background", selection: undoable(\.background)) { ForEach(PhotoEdit.Background.allCases, id: \.self) { Text($0.rawValue) } }
-                    if canCreate { Button("Open in Image Playground…") { Task { await openPlayground() } }.disabled(original == nil) }
                 }
                 group("Style") {
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 4), spacing: 6) { ForEach(PhotoEdit.Look.allCases, id: \.self) { l in
@@ -251,11 +242,6 @@ struct PhotoEditor: View {
                 store.draw(d, name: name.hasSuffix(" changed") ? name : name + " changed") { u in if store.picture == from { store.picture = u } }
             } catch { note = error.localizedDescription }
         }
-    }
-    func openPlayground() async {   // from the picture as it is now
-        guard let i = result() else { return }
-        let u = FileManager.default.temporaryDirectory.appending(path: "playground-\(UUID().uuidString).png")
-        do { try await Photo.export(i, .png, quality: 1, to: u); playground = u } catch { note = error.localizedDescription }
     }
     func saveCopy(_ then: @escaping () -> Void) {
         guard let i = result() else { return }
