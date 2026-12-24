@@ -413,7 +413,27 @@ fit next to a language model in 36 GB.
   request and seed give the same file here; the noise is not PyTorch's, so another program's seeds give other pictures.
 - Against the published PyTorch code with the same weights (512 tokens of text, 192 of picture): text encoder relative
   error 1.5e-4 on the words, transformer 1.3e-3 (weights in half precision here), autoencoder 2e-6 both ways.
+- `--model file.gguf` takes another version of the transformer. All are computed in half precision, so they differ in disk
+  space and quality, not in memory or speed.
 - `--json` keeps the weights loaded and takes requests on stdin (the protocol is at the top of the source).
+
+## Pictures: FLUX 3 Image Klein
+
+`metalmoe_image` also runs FLUX 3 Image Klein (5.6B, 16 steps, [FLUX Kommunity License](https://huggingface.co/black-forest-labs/flux-3-image-klein/blob/main/LICENSE.md):
+personal use is free, commercial use of the pictures has conditions, and they must be filtered or looked over before
+they are passed on). The weights are gated: accept the licence on Hugging Face, then
+
+```sh
+hf download black-forest-labs/flux-3-image-klein --local-dir models/flux3 \
+  --exclude "transformer/*" --exclude "vae/*" --exclude "variants/*" --exclude "assets/*"
+./build/metalmoe_image --model models/flux3/model.safetensors -p "A red fox in fresh snow, photograph" -o fox.png
+```
+
+It needs the Qwen3 file (for the tokenizer) and the autoencoder of FLUX.2 above. On the M5 Max: 768x768 in 22 s,
+1024x1024 in 36 s and a change of a picture in 40 s, loading included; 19 GB at the peak. The prompt upsampler that Black
+Forest Labs advises is not run, so a short description gives a weaker picture than a detailed one. To change a picture, say what to do ("Add a red balloon at the top right"): a description of the new thing alone may be ignored. The blocks and the
+text encoder follow [the reference code](https://github.com/black-forest-labs/flux-3-image-klein); the numbers have not
+been compared with it.
 
 ## Source map
 

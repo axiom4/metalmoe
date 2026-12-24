@@ -51,6 +51,7 @@ static int pic_read(const char *path, pic *o) {
     return o->p ? 0 : -1;
 }
 // PNG, marked as made by a model (IPTC's digital source type), with its description and seed, to make it again
+static const char *made_by = "FLUX.2 [klein] 4B";   // written into the pictures
 static int pic_write(const char *path, const uint8_t *rgb, int w, int h, const char *prompt, uint64_t seed) {
     CFURLRef u = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, strlen(path), 0);
     CFDataRef d = CFDataCreate(NULL, rgb, (CFIndex)w * h * 3);
@@ -62,7 +63,7 @@ static int pic_write(const char *path, const uint8_t *rgb, int w, int h, const c
     if (im && to) {
         const void *k[] = { kCGImagePropertyIPTCExtDigitalSourceType }, *v[] = { CFSTR("http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia") };
         CFDictionaryRef ip = CFDictionaryCreate(NULL, k, v, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-        CFStringRef text = CFStringCreateWithCString(NULL, prompt, kCFStringEncodingUTF8), by = CFStringCreateWithFormat(NULL, NULL, CFSTR("MetalMoE, FLUX.2 [klein] 4B, seed %llu"), seed);
+        CFStringRef text = CFStringCreateWithCString(NULL, prompt, kCFStringEncodingUTF8), by = CFStringCreateWithFormat(NULL, NULL, CFSTR("MetalMoE, %s, seed %llu"), made_by, seed);
         const void *k1[] = { kCGImagePropertyPNGSoftware, kCGImagePropertyPNGDescription }, *v1[] = { by, text };
         CFDictionaryRef png = CFDictionaryCreate(NULL, k1, v1, text ? 2 : 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);   // no text: not UTF-8
         const void *k2[] = { kCGImagePropertyIPTCDictionary, kCGImagePropertyPNGDictionary }, *v2[] = { ip, png };
@@ -174,7 +175,7 @@ static int serve(flux2 *f) {
         if (e) { free(l); return 0; }
         jv q; if (jparse_all(l, strlen(l), &q)) { free(l); continue; }
         const jv *im = jget(&q, "images"); const char *mask = jgets(&q, "mask"), *out = jgets(&q, "out");
-        ask a = { .prompt = (char *)jgets(&q, "prompt"), .mask = mask && *mask ? (char *)mask : NULL, .out = (char *)out, .w = num(&q, "width", 0), .h = num(&q, "height", 0), .steps = num(&q, "steps", 4), .seed = num(&q, "seed", 1) };
+        ask a = { .prompt = (char *)jgets(&q, "prompt"), .mask = mask && *mask ? (char *)mask : NULL, .out = (char *)out, .w = num(&q, "width", 0), .h = num(&q, "height", 0), .steps = num(&q, "steps", 0), .seed = num(&q, "seed", 1) };
         for (int i = 0; im && im->t == J_ARR && i < im->n && i < FLUX2_REFS; i++) if (im->a[i].t == J_STR) a.img[a.n_img++] = im->a[i].s;
         if (!out) ev("error", "text", "no \"out\""); else draw(f, &a);
         jfree(&q); free(l);
@@ -199,7 +200,7 @@ static int selftest(void) {
 
 static const char *FILES[] = { "flux-2-klein-4b-Q8_0.gguf", "Qwen3-4B-Q8_0.gguf", "flux2-vae.safetensors" };
 int main(int argc, char **argv) {
-    ask a = { .steps = 4, .out = "picture.png" }; char dir[PATH_MAX] = "", path[3][PATH_MAX + 64]; int seeded = 0;
+    ask a = { .out = "picture.png" }; char dir[PATH_MAX] = "", path[3][PATH_MAX + 64]; const char *model = NULL; int seeded = 0;
     #define ARG(s) (!strcmp(argv[i], s) && i + 1 < argc)
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--json")) json = 1;
@@ -210,9 +211,10 @@ int main(int argc, char **argv) {
         else if (ARG("--size")) { if (sscanf(argv[++i], "%dx%d", &a.w, &a.h) != 2) { fprintf(stderr, "--size 1024x768\n"); return 2; } }
         else if (ARG("--seed")) a.seed = strtoull(argv[++i], NULL, 10), seeded = 1;
         else if (ARG("--steps")) a.steps = atoi(argv[++i]);
+        else if (ARG("--model")) model = argv[++i];
         else if (ARG("--models")) snprintf(dir, sizeof dir, "%s", argv[++i]);
         else if (ARG("-o")) a.out = argv[++i];
-        else { fprintf(stderr, "usage: metalmoe_image -p \"description\" [-i picture]... [--mask mask.png] [--size WxH] [--seed n] [--steps 4] [--models dir] [-o out.png] | --json | --selftest\n"); return 2; }
+        else { fprintf(stderr, "usage: metalmoe_image -p \"description\" [-i picture]... [--mask mask.png] [--size WxH] [--seed n] [--steps 4] [--models dir] [--model transformer.gguf] [-o out.png] | --json | --selftest\n"); return 2; }
     }
     if (!json && !a.prompt) { fprintf(stderr, "metalmoe_image -p \"description\"\n"); return 2; }
     if (!*dir) {
@@ -220,8 +222,10 @@ int main(int argc, char **argv) {
         if (_NSGetExecutablePath(exe, &n) || !realpath(exe, real)) return 1;
         snprintf(dir, sizeof dir, "%s/../models", dirname(real));
     }
+    if (model && strstr(model, ".safetensors")) made_by = "FLUX 3 Image Klein";
     for (int i = 0; i < 3; i++) {
-        snprintf(path[i], sizeof path[i], "%s/%s", dir, FILES[i]);
+        if (!i && model) snprintf(path[i], sizeof path[i], "%s", model);
+        else snprintf(path[i], sizeof path[i], "%s/%s", dir, FILES[i]);
         if (access(path[i], R_OK)) { char e[PATH_MAX + 96]; snprintf(e, sizeof e, "%s is missing", path[i]); if (json) ev("error", "text", e); else fprintf(stderr, "%s\n", e); return 1; }
     }
     flux2 *f = flux2_load(path[0], path[1], path[2]);

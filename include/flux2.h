@@ -1,5 +1,6 @@
 // FLUX.2 [klein] 4B: pictures from a description, and changes to pictures. Three files: the transformer (GGUF), its text
-// encoder Qwen3-4B (GGUF) and the autoencoder (safetensors, diffusers' names).
+// encoder Qwen3-4B (GGUF) and the autoencoder (safetensors, diffusers' names). A transformer that is a .safetensors file
+// is FLUX 3 Image Klein: its Qwen3-VL text encoder is read from text_encoder/ beside it, the Qwen3 file gives the tokenizer.
 #pragma once
 #include <stdint.h>
 
@@ -9,7 +10,7 @@ typedef struct { const uint8_t *rgb; int w, h; } flux2_pic;   // rows of RGB8
 typedef struct {
     const char *prompt;
     int w, h;                    // multiples of 16
-    int steps;                   // the model is distilled for 4
+    int steps;                   // 0: what the model was distilled for (4; FLUX 3: 16)
     uint64_t seed;
     flux2_pic ref[FLUX2_REFS]; int n_ref;   // pictures to change or to take from; sides multiples of 16
     const uint8_t *mask;         // w * h, NULL: all; 0 keeps ref[0] (then of size w x h) in the latents, so nearly: the caller puts its pixels back

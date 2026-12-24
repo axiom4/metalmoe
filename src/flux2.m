@@ -2,6 +2,8 @@
 // Each block of the transformer and each layer of the text encoder is a run of one graph with other weights: the graph is
 // compiled once, and between two runs the GPU can draw the screen. The weights are half precision (Q8_0 is unpacked while loading);
 // residual streams and norms are single, as half overflows there.
+// FLUX 3 Image Klein (a dit that is a .safetensors file) has the same autoencoder, a Qwen3-VL-4B text encoder read from
+// text_encoder/ beside it, other blocks and 16 flow-map steps; only the tokenizer comes from the Qwen3 GGUF.
 #import <Foundation/Foundation.h>
 #import <MetalPerformanceShadersGraph/MetalPerformanceShadersGraph.h>
 #include "flux2.h"
@@ -15,7 +17,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-enum { E = 3072, HEADS = 24, HD = 128, FF = 9216, ND = 5, NS = 20, CH = 128, TE = 2560, TKV = 8, THEADS = 32, TFF = 9728, TL = 27, Z = 32 };
+enum { E = 3072, HEADS = 24, HD = 128, FF = 9216, ND = 5, NS = 20, CH = 128, TE = 2560, TKV = 8, THEADS = 32, TFF = 9728, TL = 27, Z = 32, E3 = 3, NS3 = 28, TXT3 = 4096 };
 typedef MPSGraph *G;
 typedef MPSGraphTensor *T;
 typedef MPSGraphTensorData *TD;
@@ -25,13 +27,14 @@ typedef MPSGraphTensorData *TD;
 
 // A graph with its inputs and outputs in order; compiled at its first run with new sizes
 typedef struct { G g; NSMutableArray<T> *in; NSArray<T> *out; } net;
+typedef struct { uint8_t *p; size_t n; jv h; const uint8_t *d; } sft;   // a safetensors file, mapped
 struct flux2 {
     id<MTLDevice> dev; id<MTLCommandQueue> q;
     gguf dit, enc; tokenizer *tok;
-    uint8_t *vae; size_t vae_n; jv vae_h; const uint8_t *vae_d;
+    int v3; sft vae, dit3, enc3[2];
     NSMutableDictionary<NSString *, TD> *w;      // the transformer's weights
-    net dbl, sgl, head, tail, layer;             // compiled for the sizes seen
-    char *prompt; TD txt;                        // the last prompt, encoded
+    net dbl, sgl, head, tail, layer, part[E3];   // compiled for the sizes seen
+    char *prompt; TD txt; int nt, layer_n;       // the last prompt, encoded, and its rows
 };
 
 // ---------- weights ----------
@@ -46,36 +49,62 @@ static TD data_new(flux2 *f, NSArray<NSNumber *> *shape, MPSDataType ty, void **
     return d;
 }
 static void to_half(const float *x, __fp16 *y, int64_t n) { for (int64_t i = 0; i < n; i++) y[i] = (__fp16)x[i]; }
-static TD weight(flux2 *f, const gguf *g, const char *name, int out, int in) {   // out rows of in; out 0: a vector, single precision
-    const gtensor *t = gguf_tensor(g, name);
-    if (!t || t->ne[0] != (uint64_t)in || (t->ndim > 1 ? t->ne[1] : 1) != (uint64_t)(out ? out : 1) || t->ndim > 2) { fprintf(stderr, "flux2: tensor %s missing or of another size\n", name); return nil; }
-    size_t rb = row_bytes(t->type, in);
+static TD rows(flux2 *f, uint32_t type, const uint8_t *data, int out, int in) {   // out rows of in; out 0: a vector, single precision
+    size_t rb = row_bytes(type, in);
     void *p; TD d = data_new(f, out ? SH(@(out), @(in)) : SH(@(in)), out ? F16 : F32, &p);
     if (!d || !rb) return nil;
-    if (!out) { dequant_row(t->type, t->data, p, in); return d; }
+    if (!out) { dequant_row(type, data, p, in); return d; }
     dispatch_apply((out + 63) / 64, DISPATCH_APPLY_AUTO, ^(size_t c) {
         float *x = malloc(in * sizeof *x); if (!x) abort();
-        for (int r = (int)c * 64; r < out && r < ((int)c + 1) * 64; r++) { dequant_row(t->type, t->data + r * rb, x, in); to_half(x, (__fp16 *)p + (size_t)r * in, in); }
+        for (int r = (int)c * 64; r < out && r < ((int)c + 1) * 64; r++) { dequant_row(type, data + r * rb, x, in); to_half(x, (__fp16 *)p + (size_t)r * in, in); }
         free(x);
     });
     return d;
 }
-static const float *vae_tensor(flux2 *f, NSString *name, NSArray<NSNumber *> **shape, size_t *count) {   // malloc'd
-    const jv *t = jget(&f->vae_h, name.UTF8String), *sh = t ? jget(t, "shape") : NULL, *of = t ? jget(t, "data_offsets") : NULL;
+static TD weight(flux2 *f, const gguf *g, const char *name, int out, int in) {
+    const gtensor *t = gguf_tensor(g, name);
+    if (!t || t->ne[0] != (uint64_t)in || (t->ndim > 1 ? t->ne[1] : 1) != (uint64_t)(out ? out : 1) || t->ndim > 2) { fprintf(stderr, "flux2: tensor %s missing or of another size\n", name); return nil; }
+    return rows(f, t->type, t->data, out, in);
+}
+static int st_open(sft *s, const char *path) {
+    int fd = open(path, O_RDONLY); struct stat st; uint64_t n;
+    if (fd < 0 || fstat(fd, &st) || st.st_size < 8) { perror(path); if (fd >= 0) close(fd); return -1; }
+    s->n = st.st_size; s->p = mmap(NULL, s->n, PROT_READ, MAP_PRIVATE, fd, 0); close(fd);
+    if (s->p == MAP_FAILED) { s->p = NULL; perror(path); return -1; }
+    memcpy(&n, s->p, 8);
+    if (n > s->n - 8 || jparse_all((const char *)s->p + 8, n, &s->h) || s->h.t != J_OBJ) { fprintf(stderr, "%s: not a safetensors file\n", path); return -1; }
+    s->d = s->p + 8 + n;
+    return 0;
+}
+// a BF16 or F32 tensor: its bytes, shape and element count; NULL: not there, or its offsets are wrong
+static const uint8_t *st_find(const sft *s, const char *name, uint32_t *type, NSArray<NSNumber *> **shape, size_t *count) {
+    const jv *t = s->p ? jget(&s->h, name) : NULL, *sh = t ? jget(t, "shape") : NULL, *of = t ? jget(t, "data_offsets") : NULL;
     const char *ty = t ? jgets(t, "dtype") : NULL;
     int half = ty && !strcmp(ty, "BF16"), f32 = ty && !strcmp(ty, "F32");
-    if (!(half || f32) || !sh || !of || sh->n > 4 || of->n != 2) { fprintf(stderr, "flux2: autoencoder tensor %s missing\n", name.UTF8String); return NULL; }
-    size_t n = 1; NSMutableArray *s = [NSMutableArray array];
+    if (!(half || f32) || !sh || !of || sh->n > 4 || of->n != 2) return NULL;
+    size_t n = 1; NSMutableArray *a = [NSMutableArray array];
     for (int i = 0; i < sh->n; i++) {
         long d = atol(sh->a[i].s);
-        if (d <= 0 || d > 1 << 20 || n > (1u << 28) / d) return NULL;
-        n *= d; [s addObject:@(d)];
+        if (d <= 0 || d > 1 << 20 || n > (1u << 30) / d) return NULL;
+        n *= d; [a addObject:@(d)];
     }
-    uint64_t a = strtoull(of->a[0].s, NULL, 10), b = strtoull(of->a[1].s, NULL, 10), lim = f->vae_n - (f->vae_d - f->vae);
-    if (a > b || b > lim || b - a != n * (half ? 2 : 4)) { fprintf(stderr, "flux2: %s: bad offsets\n", name.UTF8String); return NULL; }
+    uint64_t from = strtoull(of->a[0].s, NULL, 10), to = strtoull(of->a[1].s, NULL, 10), lim = s->n - (s->d - s->p);
+    if (from > to || to > lim || to - from != n * (half ? 2 : 4)) return NULL;
+    *type = half ? T_BF16 : T_F32; *shape = a; *count = n;
+    return s->d + from;
+}
+static TD st_weight(flux2 *f, const sft *s, int files, const char *name, int out, int in) {
+    uint32_t type; NSArray<NSNumber *> *sh; size_t n; const uint8_t *d = NULL;
+    for (int i = 0; i < files && !d; i++) d = st_find(&s[i], name, &type, &sh, &n);
+    if (!d || n != (size_t)in * (out ? out : 1) || sh.lastObject.intValue != in) { fprintf(stderr, "flux2: tensor %s missing or of another size\n", name); return nil; }
+    return rows(f, type, d, out, in);
+}
+static const float *vae_tensor(flux2 *f, NSString *name, NSArray<NSNumber *> **shape, size_t *count) {   // malloc'd
+    uint32_t type; size_t n; const uint8_t *d = st_find(&f->vae, name.UTF8String, &type, shape, &n);
+    if (!d) { fprintf(stderr, "flux2: autoencoder tensor %s missing\n", name.UTF8String); return NULL; }
     float *x = malloc(n * sizeof *x); if (!x) abort();
-    dequant_row(half ? T_BF16 : T_F32, f->vae_d + a, x, n);
-    *shape = s; if (count) *count = n;
+    dequant_row(type, d, x, n);
+    if (count) *count = n;
     return x;
 }
 
@@ -113,9 +142,8 @@ static T rotate_half(G g, T x, T cs, T sn) {   // [1, heads, n, 128]: the first 
     T a = slice(g, x, 3, 0, HD / 2), b = slice(g, x, 3, HD / 2, HD / 2);
     return [g concatTensors:@[sub(g, mul(g, a, cs), mul(g, b, sn)), add(g, mul(g, b, cs), mul(g, a, sn))] dimension:3 name:nil];
 }
-static net layer_net(void) {
+static net layer_net(int N) {
     net n = net_new(); G g = n.g;
-    int N = FLUX2_TXT;
     T x = in(&n, SH(@(N), @(TE)), F32), cs = in(&n, SH(@1, @1, @(N), @(HD / 2)), F32), sn = in(&n, SH(@1, @1, @(N), @(HD / 2)), F32), mask = in(&n, SH(@1, @1, @(N), @(N)), F32);
     T n1 = in(&n, SH(@(TE)), F32), wq = in(&n, SH(@(THEADS * HD), @(TE)), F16), wk = in(&n, SH(@(TKV * HD), @(TE)), F16), wv = in(&n, SH(@(TKV * HD), @(TE)), F16), wo = in(&n, SH(@(TE), @(THEADS * HD)), F16);
     T qn = in(&n, SH(@(HD)), F32), kn = in(&n, SH(@(HD)), F32), n2 = in(&n, SH(@(TE)), F32), wg = in(&n, SH(@(TFF), @(TE)), F16), wu = in(&n, SH(@(TFF), @(TE)), F16), wd = in(&n, SH(@(TE), @(TFF)), F16);
@@ -132,50 +160,65 @@ static net layer_net(void) {
     net_end(&n, @[x]);
     return n;
 }
-static TD text_encode(flux2 *f, const char *prompt) {
-    int N = FLUX2_TXT, cap = (int)strlen(prompt) + 64;
+static TD text_encode(flux2 *f, const char *prompt) {   // sets f->nt
+    int cap = (int)strlen(prompt) + 64, max = f->v3 ? TXT3 : FLUX2_TXT;
     int32_t *id = malloc(cap * sizeof *id); if (!id) abort();
     // the prompt itself without control tokens: a "<|im_end|>" in it stays text
     int n = tok_encode(f->tok, "<|im_start|>user\n", 17, id, cap, 1);
     n += tok_encode(f->tok, prompt, (int)strlen(prompt), id + n, cap - n, 0);
-    static const char end[] = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
-    int32_t e[32]; int ne = tok_encode(f->tok, end, sizeof end - 1, e, 32, 1);
-    if (n + ne > N) n = N - ne;   // a longer prompt is cut, its end marks stay
-    const gtensor *emb = gguf_tensor(&f->enc, "token_embd.weight");
+    const char *end = f->v3 ? "<|im_end|>\n<|im_start|>assistant\n" : "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    int32_t e[32]; int ne = tok_encode(f->tok, end, (int)strlen(end), e, 32, 1);
+    if (n + ne > max) n = max - ne;   // a longer prompt is cut, its end marks stay
+    const gtensor *gemb = gguf_tensor(&f->enc, "token_embd.weight");
     int pad = tok_find(f->tok, "<|endoftext|>"), real = n + ne;
-    if (!emb || emb->ne[0] != TE || pad < 0 || ne <= 0) { free(id); return nil; }
+    int N = f->v3 ? (real + 79) / 80 * 80 : FLUX2_TXT; if (N > max) N = max;   // FLUX 3 pads to a multiple of 80
+    uint32_t type = 0; const uint8_t *table = NULL; size_t vocab = 0;
+    if (f->v3) {
+        NSArray<NSNumber *> *sh; size_t count;
+        for (int i = 0; i < 2 && !table; i++) table = st_find(&f->enc3[i], "model.language_model.embed_tokens.weight", &type, &sh, &count);
+        if (table && sh.lastObject.intValue == TE) vocab = count / TE; else table = NULL;
+    } else if (gemb && gemb->ne[0] == TE) { table = gemb->data; type = gemb->type; vocab = gemb->ne[1]; }
+    if (!table || pad < 0 || ne <= 0) { free(id); return nil; }
     float *x, *cs, *sn, *m;
     TD X = data_new(f, SH(@(N), @(TE)), F32, (void **)&x), CS = data_new(f, SH(@1, @1, @(N), @(HD / 2)), F32, (void **)&cs), SN = data_new(f, SH(@1, @1, @(N), @(HD / 2)), F32, (void **)&sn), M = data_new(f, SH(@1, @1, @(N), @(N)), F32, (void **)&m);
+    double theta = f->v3 ? 5e6 : 1e6;
     for (int i = 0; i < N; i++) {
         int32_t t = i < n ? id[i] : i < real ? e[i - n] : pad;
-        dequant_row(emb->type, emb->data + t * row_bytes(emb->type, TE), x + (size_t)i * TE, TE);
-        for (int d = 0; d < HD / 2; d++) { double a = i * pow(1e6, -2.0 * d / HD); cs[i * HD / 2 + d] = cos(a); sn[i * HD / 2 + d] = sin(a); }
-        for (int j = 0; j < N; j++) m[i * N + j] = j <= i && j < real ? 0 : -1e9f;
+        if (t < 0 || (size_t)t >= vocab) { free(id); return nil; }
+        dequant_row(type, table + t * row_bytes(type, TE), x + (size_t)i * TE, TE);
+        int at = f->v3 && i >= real ? 1 : i;   // FLUX 3 puts its padding at position 1
+        for (int d = 0; d < HD / 2; d++) { double a = at * pow(theta, -2.0 * d / HD); cs[i * HD / 2 + d] = cos(a); sn[i * HD / 2 + d] = sin(a); }
+        for (int j = 0; j < N; j++) m[(size_t)i * N + j] = j <= i && j < real ? 0 : -1e9f;
     }
     free(id);
-    if (!f->layer.g) f->layer = layer_net();
-    float *out; TD O = data_new(f, SH(@(N), @(3 * TE)), F32, (void **)&out);
-    static const struct { const char *s; int out, in; } W[] = { { "attn_norm", 0, TE }, { "attn_q", THEADS * HD, TE }, { "attn_k", TKV * HD, TE }, { "attn_v", TKV * HD, TE }, { "attn_output", TE, THEADS * HD },
-        { "attn_q_norm", 0, HD }, { "attn_k_norm", 0, HD }, { "ffn_norm", 0, TE }, { "ffn_gate", TFF, TE }, { "ffn_up", TFF, TE }, { "ffn_down", TE, TFF } };
+    if (f->layer_n != N) { if (f->layer.g) net_free(&f->layer); f->layer = layer_net(N); f->layer_n = N; }
+    int layers = f->v3 ? 32 : TL, every = f->v3 ? 4 : 9, states = layers / every;
+    float *out; TD O = data_new(f, SH(@(N), @(states * TE)), F32, (void **)&out);
+    // the layer's weights in the graph's order, by their names in the GGUF and in the safetensors files
+    static const struct { const char *s, *s3; int out, in; } W[] = { { "attn_norm", "input_layernorm", 0, TE }, { "attn_q", "self_attn.q_proj", THEADS * HD, TE }, { "attn_k", "self_attn.k_proj", TKV * HD, TE },
+        { "attn_v", "self_attn.v_proj", TKV * HD, TE }, { "attn_output", "self_attn.o_proj", TE, THEADS * HD }, { "attn_q_norm", "self_attn.q_norm", 0, HD }, { "attn_k_norm", "self_attn.k_norm", 0, HD },
+        { "ffn_norm", "post_attention_layernorm", 0, TE }, { "ffn_gate", "mlp.gate_proj", TFF, TE }, { "ffn_up", "mlp.up_proj", TFF, TE }, { "ffn_down", "mlp.down_proj", TE, TFF } };
     [X retain];
-    for (int l = 0; l < TL; l++) @autoreleasepool {   // the weights are read again at each prompt: they are 6 GB
+    for (int l = 0; l < layers; l++) @autoreleasepool {   // the weights are read again at each prompt: they are 6 to 9 GB
         NSMutableArray *a = [NSMutableArray arrayWithObjects:X, CS, SN, M, nil];
         for (size_t k = 0; k < sizeof W / sizeof *W; k++) {
-            char s[64]; snprintf(s, sizeof s, "blk.%d.%s.weight", l, W[k].s);
-            TD w = weight(f, &f->enc, s, W[k].out, W[k].in);
+            char s[96]; TD w;
+            if (f->v3) { snprintf(s, sizeof s, "model.language_model.layers.%d.%s.weight", l, W[k].s3); w = st_weight(f, f->enc3, 2, s, W[k].out, W[k].in); }
+            else { snprintf(s, sizeof s, "blk.%d.%s.weight", l, W[k].s); w = weight(f, &f->enc, s, W[k].out, W[k].in); }
             if (!w) { [X release]; return nil; }
             [a addObject:w];
         }
         TD y = [net_run(f, &f->layer, a)[0] retain];
         [X release]; X = y;
-        if (l % 9 == 8) {
+        if (l % every == every - 1) {
             float *t = malloc((size_t)N * TE * 4); if (!t) abort();
             [X.mpsndarray readBytes:t strideBytes:nil];
-            for (int i = 0; i < N; i++) memcpy(out + ((size_t)i * 3 + l / 9) * TE, t + (size_t)i * TE, TE * 4);
+            for (int i = 0; i < N; i++) memcpy(out + ((size_t)i * states + l / every) * TE, t + (size_t)i * TE, TE * 4);
             free(t);
         }
     }
     [X release];
+    f->nt = N;
     return O;
 }
 
@@ -253,8 +296,64 @@ static net tail_net(int L, int nt, int no) {
     net_end(&n, @[LIN32(add(g, mul(g, layer_norm(g, x), add(g, part(g, mod, 1), C(g, 1))), part(g, mod, 0)), w)]);
     return n;
 }
+// ---- FLUX 3: every block is a parallel one (attention and MLP side by side). The first 5 layers run apart on the picture,
+// the pictures taken from and the text; the other 28 on all of them in that order, each with its own modulation.
+// FLUX 3's residuals reach millions and half precision ends at 65504: these products are made at 1/256 of their size
+static T lin_big(G g, T x, T w) { return mul(g, cast(g, lin(g, mul(g, cast(g, x, F32), C(g, 1.0 / 256)), w), F32), C(g, 256)); }
+static net block_net(int n_, int per_token) {
+    net n = net_new(); G g = n.g;
+    T x = in(&n, SH(@(n_), @(E)), F32), cs = in(&n, ROPE_SHAPE(n_), F32), sn = in(&n, ROPE_SHAPE(n_), F32), mod = in(&n, SH(@(per_token ? n_ : 1), @(3 * E)), F32);
+    T wq = in(&n, SH(@(E), @(E)), F16), wk = in(&n, SH(@(E), @(E)), F16), wv = in(&n, SH(@(E), @(E)), F16), mi = in(&n, SH(@(2 * FF), @(E)), F16);
+    T ao = in(&n, SH(@(E), @(E)), F16), mo = in(&n, SH(@(E), @(FF)), F16), qn = in(&n, SH(@(HD)), F32), kn = in(&n, SH(@(HD)), F32), h[3] = { wq, wk, wv };
+    T y = modulate(g, x, mod, 0);
+    for (int i = 0; i < 3; i++) h[i] = [g transposeTensor:reshape(g, lin(g, y, h[i]), SH(@1, @(n_), @(HEADS), @(HD))) dimension:1 withDimension:2 name:nil];
+    T a = attend(g, rms(g, h[0], qn, 1e-6), rms(g, h[1], kn, 1e-6), h[2], n_, cs, sn);
+    T out = add(g, lin_big(g, a, ao), lin_big(g, swiglu(g, cast(g, lin(g, y, mi), F32)), mo));
+    net_end(&n, @[gated(g, x, out, mod, 2)]);
+    return n;
+}
+// the streams' starts, the modulations of the first layers (picture, taken from, text), of the others (a row a token) and of the last
+static net head3_net(int no, int nc, int nt) {
+    net n = net_new(); G g = n.g; int ni = no + nc;
+    T x = in(&n, SH(@(ni), @(CH)), F32), txt = in(&n, SH(@(nt), @(8 * TE)), F32), now = in(&n, SH(@1, @256), F32), zero = in(&n, SH(@1, @256), F32), next = in(&n, SH(@1, @256), F32);
+    T xo = in(&n, SH(@(E), @(CH)), F16), xc = in(&n, SH(@(E), @(CH)), F16), wt = in(&n, SH(@(E), @(8 * TE)), F16);
+    T a = in(&n, SH(@(E), @256), F16), b = in(&n, SH(@(E), @(E)), F16), ra = in(&n, SH(@(E), @256), F16), rb = in(&n, SH(@(E), @(E)), F16);
+    #define EMB(t, a, b) LIN32(silu(g, LIN32(t, a)), b)
+    T to = EMB(next, ra, rb), v = silu(g, add(g, EMB(now, a, b), to)), v0 = silu(g, add(g, EMB(zero, a, b), to));   // only the picture being drawn has a time
+    NSMutableArray *o = [NSMutableArray arrayWithObjects:LIN32(slice(g, x, 0, 0, no), xo), LIN32(txt, wt), nil], *all = [NSMutableArray array];
+    for (int i = 0; i < 3; i++) [o addObject:LIN32(i ? v0 : v, in(&n, SH(@(3 * E), @(E)), F16))];
+    const int len[3] = { no, nc, nt };
+    for (int i = 0; i < 3; i++) {
+        T w = in(&n, SH(@(3 * E), @(E)), F16);
+        if (len[i]) [all addObject:[g broadcastTensor:LIN32(i ? v0 : v, w) toShape:SH(@(len[i]), @(3 * E)) name:nil]];
+    }
+    [o addObject:[g concatTensors:all dimension:0 name:nil]];
+    [o addObject:LIN32(v, in(&n, SH(@(2 * E), @(E)), F16))];
+    if (nc) [o addObject:LIN32(slice(g, x, 0, no, nc), xc)];
+    net_end(&n, o);
+    return n;
+}
+static int dit3_weights(flux2 *f) {
+    NSMutableDictionary *d = [NSMutableDictionary new]; int bad = 0;
+    #define W3(o, i, ...) do { char s[128]; snprintf(s, sizeof s, __VA_ARGS__); TD w = st_weight(f, &f->dit3, 1, s, o, i); if (w) d[@(s)] = w; else bad = 1; } while (0)
+    W3(E, CH, "emb_in.image.weight"); W3(E, CH, "emb_in.image_cond.weight"); W3(E, 8 * TE, "txt_in.weight");
+    W3(E, 256, "time_in.in_layer.weight"); W3(E, E, "time_in.out_layer.weight"); W3(E, 256, "ref_time_in.in_layer.weight"); W3(E, E, "ref_time_in.out_layer.weight");
+    static const char *const M[] = { "image", "image_cond", "txt" };
+    for (int i = 0; i < 3 && !bad; i++) { W3(3 * E, E, "early_stream_modulations.%s.lin.weight", M[i]); W3(3 * E, E, "single_stream_modulations.%s.lin.weight", M[i]); }
+    W3(2 * E, E, "final_layer.image.adaLN_modulation.1.weight"); W3(CH, E, "final_layer.image.linear.weight");
+    static const char *const B[] = { "content_mode_blocks.image", "content_mode_blocks.image_cond", "txt_mode_blocks", "single_blocks" };
+    for (int k = 0; k < 4; k++) for (int l = 0; l < (k < 3 ? ND : NS3) && !bad; l++) {
+        W3(E, E, "%s.%d.q_proj.weight", B[k], l); W3(E, E, "%s.%d.k_proj.weight", B[k], l); W3(E, E, "%s.%d.v_proj.weight", B[k], l);
+        W3(2 * FF, E, "%s.%d.mlp_in.weight", B[k], l); W3(E, E, "%s.%d.attn_out.weight", B[k], l); W3(E, FF, "%s.%d.mlp_out.weight", B[k], l);
+        W3(0, HD, "%s.%d.norm.query_norm.scale", B[k], l); W3(0, HD, "%s.%d.norm.key_norm.scale", B[k], l);
+    }
+    if (bad) { [d release]; return -1; }
+    f->w = d;
+    return 0;
+}
 static int dit_weights(flux2 *f) {
     if (f->w) return 0;
+    if (f->v3) return dit3_weights(f);
     NSMutableDictionary *d = [NSMutableDictionary new]; int bad = 0;
     #define WT(o, i, ...) do { char s[96]; snprintf(s, sizeof s, __VA_ARGS__); TD w = weight(f, &f->dit, s, o, i); if (w) d[@(s)] = w; else bad = 1; } while (0)
     WT(E, CH, "img_in.weight"); WT(E, 3 * TE, "txt_in.weight"); WT(E, 256, "time_in.in_layer.weight"); WT(E, E, "time_in.out_layer.weight");
@@ -274,25 +373,71 @@ static int dit_weights(flux2 *f) {
     f->w = d;
     return 0;
 }
-typedef struct { int nt, ni, no; TD cs, sn; } seq;   // text, all picture tokens, those to draw (the first)
+typedef struct { int nt, ni, no; TD cs, sn, rc[E3], rs[E3]; } seq;   // text, all picture tokens, those to draw (the first)
 // positions (which picture, row, column, place in the text), 32 dimensions each. hw: rows and columns of each picture
 static seq seq_new(flux2 *f, const int (*hw)[2], int n) {
-    seq s = { .nt = FLUX2_TXT, .no = hw[0][0] * hw[0][1] };
+    seq s = { .nt = f->v3 ? f->nt : FLUX2_TXT, .no = hw[0][0] * hw[0][1] };
     for (int i = 0; i < n; i++) s.ni += hw[i][0] * hw[i][1];
     int L = s.nt + s.ni, k = 0; float *c, *d;
     s.cs = data_new(f, ROPE_SHAPE(L), F32, (void **)&c); s.sn = data_new(f, ROPE_SHAPE(L), F32, (void **)&d);
-    #define PUT(t, y, x, l) do { int p[4] = { t, y, x, l }; for (int a = 0; a < 4; a++) for (int i = 0; i < 16; i++) { double r = p[a] * pow(2000, -i / 16.0); c[k] = cos(r); d[k++] = sin(r); } } while (0)
-    for (int i = 0; i < s.nt; i++) PUT(0, 0, 0, i);
-    for (int i = 0; i < n; i++) for (int y = 0; y < hw[i][0]; y++) for (int x = 0; x < hw[i][1]; x++) PUT(10 * i, y, x, 0);
+    double theta = f->v3 ? 10000 : 2000, scale = f->v3 ? 0.5 : 1;
+    #define PUT(t, y, x, l) do { double p[4] = { t, y, x, l }; for (int a = 0; a < 4; a++) for (int i = 0; i < 16; i++) { double r = p[a] * pow(theta, -i / 16.0); c[k] = cos(r); d[k++] = sin(r); } } while (0)
+    #define TEXT for (int i = 0; i < s.nt; i++) PUT(0, 0, 0, i)
+    if (!f->v3) TEXT;
+    for (int i = 0; i < n; i++) for (int y = 0; y < hw[i][0]; y++) for (int x = 0; x < hw[i][1]; x++) {
+        if (f->v3) PUT(0, y * scale, x * scale, -i);   // the picture 0, those taken from -1, -2...
+        else PUT(10 * i, y, x, 0);
+    }
+    if (f->v3) TEXT;
     // another size: other graphs
     net_free(&f->dbl); net_free(&f->sgl); net_free(&f->head); net_free(&f->tail);
-    f->dbl = double_net(s.nt, s.ni); f->sgl = single_net(L); f->head = head_net(s.nt, s.ni); f->tail = tail_net(L, s.nt, s.no);
+    for (int i = 0; i < E3; i++) net_free(&f->part[i]);
+    if (f->v3) {
+        const int len[E3] = { s.no, s.ni - s.no, s.nt };
+        for (int i = 0, at = 0; i < E3; at += len[i++]) if (len[i]) {   // each part's own positions
+            float *a, *b; s.rc[i] = data_new(f, ROPE_SHAPE(len[i]), F32, (void **)&a); s.rs[i] = data_new(f, ROPE_SHAPE(len[i]), F32, (void **)&b);
+            memcpy(a, c + (size_t)at * HD / 2, (size_t)len[i] * HD / 2 * 4); memcpy(b, d + (size_t)at * HD / 2, (size_t)len[i] * HD / 2 * 4);
+            f->part[i] = block_net(len[i], 0);
+        }
+        f->sgl = block_net(L, 1); f->head = head3_net(s.no, s.ni - s.no, s.nt); f->tail = tail_net(L, 0, s.no);
+    } else {
+        f->dbl = double_net(s.nt, s.ni); f->sgl = single_net(L); f->head = head_net(s.nt, s.ni); f->tail = tail_net(L, s.nt, s.no);
+    }
     return s;
 }
-static TD dit(flux2 *f, const seq *s, TD x, TD txt, float t) {   // the velocity of the s->no first tokens
+static TD time_embedding(flux2 *f, float t) {
     float *e; TD te = data_new(f, SH(@1, @256), F32, (void **)&e);
     for (int i = 0; i < 128; i++) { double a = 1000.0 * t * exp(-log(10000) * i / 128); e[i] = cos(a); e[128 + i] = sin(a); }
+    return te;
+}
+static TD dit3(flux2 *f, const seq *s, TD x, TD txt, float t, float next) {
     #define W(...) f->w[[NSString stringWithFormat:__VA_ARGS__]]
+    const int len[E3] = { s->no, s->ni - s->no, s->nt }, L = s->nt + s->ni;
+    NSArray<TD> *h = net_run(f, &f->head, @[x, txt, time_embedding(f, t), time_embedding(f, 0), time_embedding(f, next),
+        W(@"emb_in.image.weight"), W(@"emb_in.image_cond.weight"), W(@"txt_in.weight"), W(@"time_in.in_layer.weight"), W(@"time_in.out_layer.weight"),
+        W(@"ref_time_in.in_layer.weight"), W(@"ref_time_in.out_layer.weight"),
+        W(@"early_stream_modulations.image.lin.weight"), W(@"early_stream_modulations.image_cond.lin.weight"), W(@"early_stream_modulations.txt.lin.weight"),
+        W(@"single_stream_modulations.image.lin.weight"), W(@"single_stream_modulations.image_cond.lin.weight"), W(@"single_stream_modulations.txt.lin.weight"),
+        W(@"final_layer.image.adaLN_modulation.1.weight")]);
+    TD part[E3] = { h[0], len[1] ? h[7] : nil, h[1] };
+    static NSString *const B[] = { @"content_mode_blocks.image", @"content_mode_blocks.image_cond", @"txt_mode_blocks" };
+    #define BLOCK(net_, y, cs, sn, mod, name, l) ({ NSMutableArray *a_ = [NSMutableArray arrayWithObjects:y, cs, sn, mod, nil]; \
+        for (NSString *p_ in @[@"q_proj.weight", @"k_proj.weight", @"v_proj.weight", @"mlp_in.weight", @"attn_out.weight", @"mlp_out.weight", @"norm.query_norm.scale", @"norm.key_norm.scale"]) [a_ addObject:W(@"%@.%d.%@", name, l, p_)]; \
+        net_run(f, net_, a_)[0]; })
+    for (int i = 0; i < E3; i++) if (len[i]) {
+        TD y = [part[i] retain];
+        for (int l = 0; l < ND; l++) @autoreleasepool { TD z = [BLOCK(&f->part[i], y, s->rc[i], s->rs[i], h[2 + i], B[i], l) retain]; [y release]; y = z; }
+        part[i] = [y autorelease];
+    }
+    float *p; TD J = data_new(f, SH(@(L), @(E)), F32, (void **)&p);
+    for (int i = 0, at = 0; i < E3; at += len[i++]) if (len[i]) [part[i].mpsndarray readBytes:p + (size_t)at * E strideBytes:nil];
+    TD y = [J retain];
+    for (int l = 0; l < NS3; l++) @autoreleasepool { TD z = [BLOCK(&f->sgl, y, s->cs, s->sn, h[5], @"single_blocks", l) retain]; [y release]; y = z; }
+    return net_run(f, &f->tail, @[[y autorelease], h[6], W(@"final_layer.image.linear.weight")])[0];
+}
+static TD dit(flux2 *f, const seq *s, TD x, TD txt, float t, float next) {   // the velocity of the s->no first tokens, from t to next
+    if (f->v3) return dit3(f, s, x, txt, t, next);
+    TD te = time_embedding(f, t);
     NSArray<TD> *h = net_run(f, &f->head, @[x, txt, te, W(@"img_in.weight"), W(@"txt_in.weight"), W(@"time_in.in_layer.weight"), W(@"time_in.out_layer.weight"),
         W(@"double_stream_modulation_img.lin.weight"), W(@"double_stream_modulation_txt.lin.weight"), W(@"single_stream_modulation.lin.weight"), W(@"final_layer.adaLN_modulation.1.weight")]);
     TD y = [h[0] retain];
@@ -422,7 +567,7 @@ uint8_t *flux2_run(flux2 *f, const flux2_job *j, char *err, int nerr) {
     float *kept = NULL, *noise = NULL, *z = NULL, *m = NULL; uint8_t *rgb = NULL; int ok = 0;
     @autoreleasepool {
         int h = j->h / 16, w = j->w / 16, no = h * w, n = no, hw[FLUX2_REFS + 1][2] = { { h, w } };
-        if (j->w % 16 || j->h % 16 || h < 4 || w < 4 || no > 8192 || j->steps < 1 || j->steps > FLUX2_STEPS || j->n_ref < 0 || j->n_ref > FLUX2_REFS) FAIL("the size must be a multiple of 16, from 64 to 2 megapixels");
+        if (j->w % 16 || j->h % 16 || h < 4 || w < 4 || no > 8192 || j->steps < 0 || j->steps > FLUX2_STEPS || j->n_ref < 0 || j->n_ref > FLUX2_REFS) FAIL("the size must be a multiple of 16, from 64 to 2 megapixels");
         for (int i = 0; i < j->n_ref; i++) {
             const flux2_pic *p = &j->ref[i];
             if (p->w % 16 || p->h % 16 || p->w < 64 || p->h < 64 || (long)p->w * p->h > 8192L * 256) FAIL("a picture's sides must be multiples of 16, up to 2 megapixels");
@@ -452,11 +597,13 @@ uint8_t *flux2_run(flux2 *f, const flux2_job *j, char *err, int nerr) {
         }
         if (!f->w) { AT("load", 0, 1); if (dit_weights(f)) FAIL("the picture model could not be loaded: is its file complete?"); }
         seq s = seq_new(f, hw, j->n_ref + 1);
-        float t[FLUX2_STEPS + 1]; flux2_schedule(j->steps, no, t);
+        int steps = j->steps ? j->steps : f->v3 ? 16 : 4;
+        float t[FLUX2_STEPS + 1]; flux2_schedule(steps, no, t);
+        if (f->v3) for (int i = 0; i <= steps; i++) { double u = 1 - (double)i / steps; t[i] = 16 * u / (1 + 15 * u); }   // FLUX 3's, the same for all sizes
         float *v = malloc((size_t)no * CH * 4); if (!v) abort();
-        for (int i = 0; i < j->steps; i++) @autoreleasepool {
-            if (j->progress && j->progress(j->user, "step", i, j->steps)) { free(v); FAIL("stopped"); }
-            read_back(dit(f, &s, X, f->txt, t[i]), v);
+        for (int i = 0; i < steps; i++) @autoreleasepool {
+            if (j->progress && j->progress(j->user, "step", i, steps)) { free(v); FAIL("stopped"); }
+            read_back(dit(f, &s, X, f->txt, t[i], t[i + 1]), v);
             for (size_t k = 0; k < (size_t)no * CH; k++) {
                 x[k] += (t[i + 1] - t[i]) * v[k];
                 if (m && !m[k / CH]) x[k] = (1 - t[i + 1]) * kept[k] + t[i + 1] * noise[k];   // the kept part, as noisy as the rest
@@ -486,15 +633,18 @@ flux2 *flux2_load(const char *dit, const char *enc, const char *vae) {
     flux2 *f = calloc(1, sizeof *f); if (!f) abort();
     f->dev = MTLCreateSystemDefaultDevice(); f->q = [f->dev newCommandQueue];
     if (!f->q) { fprintf(stderr, "flux2: no Metal device\n"); return NULL; }
-    if (gguf_open(&f->dit, dit) || gguf_open(&f->enc, enc)) return NULL;
-    if (!(f->tok = tok_load(&f->enc))) return NULL;
-    int fd = open(vae, O_RDONLY); struct stat st; uint64_t n;
-    if (fd < 0 || fstat(fd, &st) || st.st_size < 8) { perror(vae); if (fd >= 0) close(fd); return NULL; }
-    f->vae_n = st.st_size; f->vae = mmap(NULL, f->vae_n, PROT_READ, MAP_PRIVATE, fd, 0); close(fd);
-    if (f->vae == MAP_FAILED) { perror(vae); return NULL; }
-    memcpy(&n, f->vae, 8);
-    if (n > f->vae_n - 8 || jparse_all((const char *)f->vae + 8, n, &f->vae_h) || f->vae_h.t != J_OBJ) { fprintf(stderr, "%s: not a safetensors file\n", vae); return NULL; }
-    f->vae_d = f->vae + 8 + n;
+    const char *dot = strrchr(dit, '.');
+    f->v3 = dot && !strcmp(dot, ".safetensors");
+    if (gguf_open(&f->enc, enc)) return NULL;
+    if (f->v3) {
+        const char *slash = strrchr(dit, '/'); int dir = slash ? (int)(slash - dit) + 1 : 0;
+        for (int i = 0; i < 2; i++) {
+            char p[4096]; snprintf(p, sizeof p, "%.*stext_encoder/model-%05d-of-00002.safetensors", dir, dit, i + 1);
+            if (st_open(&f->enc3[i], p)) return NULL;
+        }
+        if (st_open(&f->dit3, dit)) return NULL;
+    } else if (gguf_open(&f->dit, dit)) return NULL;
+    if (!(f->tok = tok_load(&f->enc)) || st_open(&f->vae, vae)) return NULL;
     return f;
 }
 
@@ -503,10 +653,10 @@ int flux2_debug_text(flux2 *f, const char *p, float *out) { @autoreleasepool { T
 int flux2_debug_dit(flux2 *f, const float *x, int h, int w, const float *txt, float t, float *out) {
     @autoreleasepool {
         if (dit_weights(f)) return -1;
-        int hw[1][2] = { { h, w } }; seq s = seq_new(f, hw, 1); float *a, *b;
+        int hw[1][2] = { { h, w } }; f->nt = FLUX2_TXT; seq s = seq_new(f, hw, 1); float *a, *b;
         TD X = data_new(f, SH(@(h * w), @(CH)), F32, (void **)&a), Y = data_new(f, SH(@(FLUX2_TXT), @(3 * TE)), F32, (void **)&b);
         memcpy(a, x, (size_t)h * w * CH * 4); memcpy(b, txt, (size_t)FLUX2_TXT * 3 * TE * 4);
-        read_back(dit(f, &s, X, Y, t), out); return 0;
+        read_back(dit(f, &s, X, Y, t, 0), out); return 0;
     }
 }
 int flux2_debug_vae(flux2 *f, const float *z, int h, int w, float *rgb) {
