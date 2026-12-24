@@ -178,7 +178,7 @@ struct ToolsPage: View {
                     }.disabled(busy || store.library.sizes[families[0].files[0].local] == nil)
                     Text("These load the model by themselves, so the engine must be off.").font(.caption).foregroundStyle(.secondary)
                 }
-            }.formStyle(.grouped).fixedSize(horizontal: false, vertical: true)
+            }.formStyle(.grouped)   // never .fixedSize: the window would grow taller than the screen
             HStack { Text(j.title.isEmpty ? "Output" : j.title).font(.headline); if j.running { ProgressView().controlSize(.small) }; Spacer(); Button("Stop") { j.stop() }.disabled(!j.running) }.padding(10)
             Console(text: j.output)
         }.navigationTitle("Tools")

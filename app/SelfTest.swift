@@ -145,6 +145,9 @@ private func runChecks() async -> Bool {
     if let t = table(host) { for r in 0..<t.numberOfRows { st2.page = .home; t.deselectAll(nil); try? await Task.sleep(for: .milliseconds(30)); t.selectRowIndexes([r], byExtendingSelection: false); try? await Task.sleep(for: .milliseconds(60)); if let p = st2.page { reached.insert(p) } } }
     let pages: Set<Page> = [.home, .pictures, .documents, .engine, .models, .activity, .cache, .claude, .settings, .search, .tools]
     check(pages.isSubset(of: reached), "sidebar rows that cannot be selected: \(pages.subtracting(reached))")
+    // a page that asks for more height than a small screen has pushes the window, sidebar and all, out of it
+    let root = NSHostingController(rootView: Root().environment(st2)), tall = NSWindow(contentViewController: root); tall.isReleasedWhenClosed = false   // never ordered in
+    for p in pages { st2.page = .home; try? await Task.sleep(for: .milliseconds(100)); tall.setContentSize(NSSize(width: 1400, height: 800)); st2.page = p; try? await Task.sleep(for: .milliseconds(300)); root.view.layoutSubtreeIfNeeded(); check(tall.contentMinSize.height < 600, "\(p) makes the window at least \(tall.contentMinSize.height) points tall") }
 
     // the version of the drawing file: a published one, told by name and size
     let vd = tmp.appending(path: "versions"), v4 = pictureVersions.first { $0.local.hasSuffix("Q4_K_M.gguf") }!
