@@ -146,6 +146,18 @@ private func runChecks() async -> Bool {
     let pages: Set<Page> = [.home, .pictures, .documents, .engine, .models, .activity, .cache, .claude, .settings, .search, .tools]
     check(pages.isSubset(of: reached), "sidebar rows that cannot be selected: \(pages.subtracting(reached))")
 
+    // the version of the drawing file: a published one, told by name and size
+    let vd = tmp.appending(path: "versions"), v4 = pictureVersions.first { $0.local.hasSuffix("Q4_K_M.gguf") }!
+    try? FileManager.default.createDirectory(at: vd, withIntermediateDirectories: true)
+    for f in pictureModel.files.dropFirst() + [v4] { FileManager.default.createFile(atPath: vd.appending(path: f.local).path, contents: nil); try? FileHandle(forWritingTo: vd.appending(path: f.local)).truncate(atOffset: UInt64(f.bytes)) }   // sparse: takes no space
+    FileManager.default.createFile(atPath: vd.appending(path: "flux-2-klein-4b-Q6_K.gguf").path, contents: Data("other".utf8))
+    let vl = Library(root: vd); await vl.refresh(); check(vl.drawing == [v4] && vl.ready(pictureModel) && vl.missing(pictureModel).isEmpty, "the versions of the picture model: \(vl.drawing.map(\.local))")
+
+    let big = vd.appending(path: "flux3/text_encoder"); try? FileManager.default.createDirectory(at: big, withIntermediateDirectories: true)
+    for (n, b) in flux3Words + [(flux3.local, flux3.bytes)] { FileManager.default.createFile(atPath: vd.appending(path: n).path, contents: nil); try? FileHandle(forWritingTo: vd.appending(path: n)).truncate(atOffset: UInt64(b)) }
+    await vl.refresh(); check(vl.drawing == [v4, flux3], "FLUX 3 is offered with its text encoder")
+    try? FileManager.default.removeItem(at: vd.appending(path: flux3Words[1].0)); await vl.refresh(); check(vl.drawing == [v4], "and not without it")
+
     // documents: each format holds the words
     let md = "# Title è\n\nSome **bold** words.\n\n- one\n- two\n\n| a | b |\n|---|---|\n| cell | 2 |\n\n```\ncode here\n```\n" + String(repeating: "\nA paragraph that fills the page with its words.\n", count: 80)
     for f in DocumentFormat.allCases {

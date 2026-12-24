@@ -50,6 +50,7 @@ nonisolated struct Drawing: Equatable, Sendable {
     var problem: String?
     static let idle = 180.0
     private var process: Process?
+    private(set) var launched: [String] = []
     private var input: FileHandle?
     private var lines = Lines()
     private var errors = ""
@@ -83,6 +84,7 @@ nonisolated struct Drawing: Equatable, Sendable {
         p.executableURL = URL(fileURLWithPath: program); p.arguments = arguments; p.environment = cleanEnvironment()
         p.standardInput = i; p.standardOutput = o; p.standardError = e
         _ = fcntl(i.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+        launched = arguments
         run += 1; let now = run; lines = Lines(); errors = ""; ready = false
         o.fileHandleForReading.readabilityHandler = { h in
             let d = h.availableData; if d.isEmpty { h.readabilityHandler = nil }

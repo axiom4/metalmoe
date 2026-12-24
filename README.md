@@ -356,7 +356,7 @@ Applications; the repository's folder can be changed in Tools.
   front. Earlier sessions, the terminal's too, can be searched, renamed (in the app only) and resumed.
 - **Find Anything** (⌘K): pages, sessions, pictures, documents, models, start and stop.
 - **Pictures**: created from a description by FLUX.2 [klein] (see Pictures below): style, shape, size, up to four at a
-  time, a seed to make the same one again, other pictures to take from. In the editor a picture is changed by
+  time, a seed to make the same one again, other pictures to take from, the version of the model when there are several. In the editor a picture is changed by
   description, whole or only where a brush has painted; the result is a new picture. When memory cannot hold both
   models the app asks to stop the engine first, and the picture model leaves after 3 minutes without work or when the
   engine starts.

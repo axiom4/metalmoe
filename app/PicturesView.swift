@@ -40,6 +40,7 @@ struct PicturesPage: View {
     }
     @ViewBuilder var choices: some View {
         @Bindable var painter = store.painter
+        DrawingModelPicker()
         Picker("Style", selection: $painter.draft.style) { ForEach(Drawing.Style.allCases, id: \.self) { Text($0.rawValue) } }.fixedSize()
         Picker("Shape", selection: $painter.draft.shape) { ForEach(Drawing.Shape.allCases, id: \.self) { Text($0.rawValue) } }.fixedSize()
         Picker("Size", selection: $painter.draft.size) { ForEach(Drawing.Size.allCases, id: \.self) { Text($0.rawValue) } }.fixedSize().help("\(painter.draft.side.w) × \(painter.draft.side.h) pixels")
@@ -159,6 +160,7 @@ struct PhotoEditor: View {
                             if !strokes.isEmpty { Button("Clear") { strokes = [] } }
                         }
                         if painting { HStack { Text("Brush"); Slider(value: $brush, in: 0.01...0.25).accessibilityLabel("Brush size"); Toggle("Erase", systemImage: "eraser", isOn: $erasing).toggleStyle(.button).labelStyle(.iconOnly).help("Take away what you painted") } }
+                        DrawingModelPicker()
                         References(images: $others, most: 3, note: "", first: 2).help("The picture you are editing is picture 1")
                         Button("Change", systemImage: "sparkles", action: change).buttonStyle(.borderedProminent).disabled(store.painter.working || original == nil || wish.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (painting && strokes.isEmpty))
                         PainterStatus()
@@ -277,4 +279,14 @@ struct CropBox: View {
         }
     }
     func drag(_ s: CGSize, _ f: @escaping (CGRect, Double, Double) -> CGRect) -> some Gesture { DragGesture(coordinateSpace: .global).onChanged { v in let c = from ?? crop; from = c; crop = f(c, v.translation.width / s.width, v.translation.height / s.height) }.onEnded { _ in from = nil } }
+}
+
+/// Which version of the drawing file to use: a menu when there is more than one in the models folder.
+struct DrawingModelPicker: View {
+    @Environment(Store.self) private var store
+    var body: some View {
+        Picker("Model", selection: Binding { store.drawing?.local ?? "" } set: { store.drawingFile = $0 }) {
+            ForEach(store.library.drawing) { f in Text(f == flux3 ? "FLUX 3 Image Klein" : "FLUX.2 klein " + f.local.dropFirst("flux-2-klein-4b-".count).dropLast(".gguf".count)).tag(f.local) }
+        }.fixedSize().disabled(store.painter.working).help("The picture models in the models folder. FLUX 3 is better and slower: about half a minute a picture.")
+    }
 }

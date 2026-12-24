@@ -31,14 +31,16 @@ nonisolated struct LocalModel: Identifiable, Equatable, Sendable { let file: Str
     }
 
     func has(_ f: ModelFile) -> Bool { sizes[f.local] != nil }
-    func missing(_ f: Family) -> [ModelFile] { f.files.filter { !has($0) } }
-    func ready(_ f: Family) -> Bool { f.id == pictureModel.id ? missing(f).isEmpty : f.files.allSatisfy { $0.role != .model || has($0) } }
+    var drawing: [ModelFile] { (pictureVersions + [flux3]).filter { sizes[$0.local] == $0.bytes } }
+    func missing(_ f: Family) -> [ModelFile] { f.files.filter { !has($0) && !(f.id == pictureModel.id && $0.role == .model && !drawing.isEmpty) } }
+    func ready(_ f: Family) -> Bool { f.id == pictureModel.id ? missing(f).isEmpty && !drawing.isEmpty : f.files.allSatisfy { $0.role != .model || has($0) } }
 
     func refresh() async {
         if let hub { do { try link(await Library.scan(hub).filter { !ignored.contains($0.1) }) } catch { self.error = error.localizedDescription } }
         let names = ((try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []).filter { !$0.hasPrefix(".") && !$0.hasSuffix(".part") }
         var s: [String: Int64] = [:]
         for n in names { if let b = fileSize(root.appending(path: n)) { s[n] = b } }
+        if flux3Words.allSatisfy({ fileSize(root.appending(path: $0.0)) == $0.1 }), let b = fileSize(root.appending(path: flux3.local)) { s[flux3.local] = b }
         sizes = s; free = freeDisk(root)
         let known = Set(catalogue.flatMap(\.files).map(\.local))
         var o: [LocalModel] = []

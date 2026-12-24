@@ -17,6 +17,8 @@ enum Page: Hashable { case home, pictures, documents, engine, models, activity, 
     var makeRoom: (() -> Void)?            // a drawing that waits for the engine to be stopped
     var prompts: [String] { didSet { keep(prompts, "prompts") } }
     var names: [String: String] { didSet { keep(names, "names") } }   // the user's names for sessions, by the session's id
+    var drawingFile: String { didSet { keep(drawingFile, "drawingFile") } }
+    var drawing: ModelFile? { let v = library.drawing; return v.first { $0.local == drawingFile } ?? v.first }
     var chosen: String { didSet { keep(chosen, "chosen") } }          // family id, or a file of the models folder
     var port: Int { didSet { keep(port, "port") } }
     var searxng: String { didSet { keep(searxng, "searxng") } }
@@ -29,6 +31,7 @@ enum Page: Hashable { case home, pictures, documents, engine, models, activity, 
         self.sample = sample; library = Library(hub: sample ? nil : Library.defaultHub); shelf = Shelf(root: sample ? FileManager.default.temporaryDirectory.appending(path: "MetalMoE-sample") : nil)
         let d = UserDefaults.standard
         chosen = d.string(forKey: "chosen") ?? "qwen"; port = d.object(forKey: "port") as? Int ?? 8090
+        drawingFile = d.string(forKey: "drawingFile") ?? ""
         prompts = d.stringArray(forKey: "prompts") ?? []; names = d.dictionary(forKey: "names") as? [String: String] ?? [:]
         searxng = d.string(forKey: "searxng") ?? ""; keepRunning = d.bool(forKey: "keepRunning")
         options = d.data(forKey: "options").flatMap { try? JSONDecoder().decode([String: Options].self, from: $0) } ?? [:]
@@ -54,18 +57,22 @@ enum Page: Hashable { case home, pictures, documents, engine, models, activity, 
     func draw(_ d: Drawing, name: String, then: @escaping (URL) -> Void = { _ in }) {
         guard library.ready(pictureModel) else { page = .models; return }
         guard FileManager.default.isExecutableFile(atPath: Paths.build("metalmoe_image")) else { painter.problem = "The picture engine is not built yet: open Tools and choose Build."; return }
-        guard !painter.working else { return }
+        guard !painter.working, let v = drawing else { return }
+        let arguments = ["--json", "--model", library.root.appending(path: v.local).path]
         let go = { [self] in
             var outs: [URL] = []
             do { for _ in 0..<max(1, d.count) { let u = try shelf.free(name, "png", .pictures, taken: outs); outs.append(u) } } catch { painter.problem = error.localizedDescription; return }
-            painter.draw(d, to: outs) { [self] u in shelf.refresh(); then(u) }
+            Task {
+                if painter.launched != arguments { await painter.unload() }   // another version was loaded
+                painter.draw(d, to: outs, arguments: arguments) { [self] u in shelf.refresh(); then(u) }
+            }
         }
         if painter.pid > 0 { go(); return }
         Task {   // looked at now: a model started a second ago counts
             let ps = await run(["ps", "-axo", "pid=,args="])
             guard ps.status == 0 else { painter.problem = "Cannot list the running programs, so another model could be in memory."; return }
             let all = ModelProcess.parse(ps.text)
-            if all.isEmpty || freeMemory() > pictureModel.memory + 4 { go() }   // a Mac with room for both
+            if all.isEmpty || freeMemory() > (v == flux3 ? 19 : pictureModel.memory) + 4 { go() }   // a Mac with room for both
             else if engine.active { makeRoom = { [self] in Task { if await engine.stopAndWait(20) { go() } else { painter.problem = "The engine does not stop." } } } }
             else { painter.problem = "\(all[0].name) (process \(all[0].pid)) has a model in memory. Two do not fit: stop it first." }
         }

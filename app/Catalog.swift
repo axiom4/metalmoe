@@ -60,4 +60,15 @@ nonisolated let pictureModel = Family(id: "flux", name: "FLUX.2 [klein] 4B", arc
     ModelFile(role: .words, repo: "unsloth/Qwen3-4B-GGUF", path: "Qwen3-4B-Q8_0.gguf", local: "Qwen3-4B-Q8_0.gguf", bytes: 4280405792, sha: "eed555233267a33c7e8ee31682762cc7751b3f6d224039086e0e846f05fffa5d"),
     ModelFile(role: .pixels, repo: "black-forest-labs/FLUX.2-klein-4B", path: "vae/diffusion_pytorch_model.safetensors", local: "flux2-vae.safetensors", bytes: 168120878, sha: "ca70d2202afe6415bdbcb8793ba8cd99fd159cfe6192381504d6c4d3036e0f04"),
 ])
+/// The drawing file can be one of these, chosen on the Pictures page: published versions, told by name and size.
+nonisolated let pictureVersions: [ModelFile] = [pictureModel.files[0],
+    ModelFile(role: .model, repo: pictureModel.files[0].repo, path: "flux-2-klein-4b-BF16.gguf", local: "flux-2-klein-4b-BF16.gguf", bytes: 7751115328, sha: "45e92cdad39270a6b4c6055daad75f5817c5ec81a93a7622082342b45e26a53c"),
+    ModelFile(role: .model, repo: pictureModel.files[0].repo, path: "flux-2-klein-4b-Q6_K.gguf", local: "flux-2-klein-4b-Q6_K.gguf", bytes: 3409125952, sha: "ef08c2867754b9c628d4440871739895a7dc7d57a66d4ed5b708246aca657c7f"),
+    ModelFile(role: .model, repo: pictureModel.files[0].repo, path: "flux-2-klein-4b-Q5_K_M.gguf", local: "flux-2-klein-4b-Q5_K_M.gguf", bytes: 3073368640, sha: "58c01c75fee2272eadb127f53e26dd05a5a8e7f812e37c36fa44603301f91e54"),
+    ModelFile(role: .model, repo: pictureModel.files[0].repo, path: "flux-2-klein-4b-Q4_K_M.gguf", local: "flux-2-klein-4b-Q4_K_M.gguf", bytes: 2604311104, sha: "0b25d143c8469b342bc5af3bce92b783bf6b0636d285f7b2f75e38af63af9a15"),
+]
+/// FLUX 3 Image Klein, as hf download --local-dir models/flux3 leaves it (the licence is accepted on Hugging Face, so the app
+/// does not download it). It also uses the Qwen3 file, for its tokenizer, and the autoencoder of FLUX.2, which is the same.
+nonisolated let flux3 = ModelFile(role: .model, repo: "black-forest-labs/flux-3-image-klein", path: "model.safetensors", local: "flux3/model.safetensors", bytes: 11097404512, sha: "")
+nonisolated let flux3Words: [(String, Int64)] = [("flux3/text_encoder/model-00001-of-00002.safetensors", 4967229296), ("flux3/text_encoder/model-00002-of-00002.safetensors", 3908490048)]
 nonisolated let catalogue = families + [pictureModel]
