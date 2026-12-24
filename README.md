@@ -23,7 +23,7 @@ The tests that compare against llama.cpp also need `brew install llama.cpp`.
 ```sh
 make                      # everything into build/
 make build/gpu_bench      # one target only (no llama.cpp needed)
-make check                # the tests that need no model, 5 s (one of them compares with the ggml of llama.cpp)
+make check                # the tests that need no model, a few seconds (one of them compares with the ggml of llama.cpp)
 ```
 
 Models go in `models/` (ignored by git):
@@ -373,6 +373,39 @@ draws the pages to pictures; `--e2e qwen DIR` loads the model and has a session 
 
 Not done: signing for other Macs (the app is signed ad hoc, for the Mac that builds it) and updates.
 
+## Pictures: FLUX.2 [klein]
+
+`build/metalmoe_image` creates and changes pictures with FLUX.2 [klein] 4B (Black Forest Labs, Apache-2.0), on the GPU
+through MPSGraph. Three files in `models/`, 8.7 GB:
+
+```sh
+cd models; H=https://huggingface.co
+curl -LO $H/unsloth/FLUX.2-klein-4B-GGUF/resolve/main/flux-2-klein-4b-Q8_0.gguf   # the transformer
+curl -LO $H/unsloth/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q8_0.gguf                 # reads the description
+curl -L $H/black-forest-labs/FLUX.2-klein-4B/resolve/main/vae/diffusion_pytorch_model.safetensors -o flux2-vae.safetensors
+```
+
+```sh
+./build/metalmoe_image -p "A lighthouse at sunset, photograph" --size 1024x1024 --seed 7 -o light.png
+./build/metalmoe_image -p "Make it night, with a starry sky" -i light.png -o night.png
+./build/metalmoe_image -p "The penguin of picture 1 on the rocks of picture 2" -i penguin.heic -i light.png -o both.png
+./build/metalmoe_image -p "A rainbow in the sky" -i light.png --mask sky.png -o rainbow.png   # only where the mask is white
+```
+
+Measured on the M5 Max: 1024x1024 in 6 s (8 s the first time, with the weights read from disk), 512x512 in 2 s, 1536x1024
+in 12 s, a change of a 1024x1024 picture in 15-18 s. The process takes 10 GB and maps the files besides, so it does not
+fit next to a language model in 36 GB.
+
+- Four steps, no guidance, as the model was distilled. The first 512 tokens of the description count. Up to 4 pictures
+  and 2 megapixels; a changed picture is drawn at 1 megapixel at most.
+- With a mask, what it keeps are the picture's own pixels at its full size. What is drawn does not know where the mask
+  ends: an object that does not fit is cut at its edge. Paint more room than the object needs.
+- The PNG holds the description and the seed, and is marked as made by a model (IPTC digital source type). The same
+  request and seed give the same file here; the noise is not PyTorch's, so another program's seeds give other pictures.
+- Against the published PyTorch code with the same weights (512 tokens of text, 192 of picture): text encoder relative
+  error 1.5e-4 on the words, transformer 1.3e-3 (weights in half precision here), autoencoder 2e-6 both ways.
+- `--json` keeps the weights loaded and takes requests on stdin (the protocol is at the top of the source).
+
 ## Source map
 
 ```mermaid
@@ -426,6 +459,7 @@ flowchart LR
 | [tools/metalmoe_server.c](tools/metalmoe_server.c) | Anthropic Messages API for Claude Code: chat template, tool calls, SSE, prompt cache |
 | [tools/agent/](tools/agent/) | metalmoe_agent: terminal UI, agent loop, tools, permissions, hooks, MCP, sessions |
 | [app/](app/) | the Mac app: engine, models, agent sessions, pictures, documents, settings |
+| [src/flux2.m](src/flux2.m), [tools/metalmoe_image.c](tools/metalmoe_image.c) | FLUX.2 [klein]: text encoder, transformer, autoencoder as MPSGraph graphs; the program around them (pictures, masks, `--json`) |
 | [tools/mac.m](tools/mac.m) | PDF pages as text and pictures (PDFKit), for the server and the agent; the clipboard's pictures and files |
 
 The kernels are concatenated into `build/kernels_src.h` at build time and compiled by Metal when the program starts.
@@ -956,6 +990,7 @@ model.
 | `snap_test model [mtp]` | snapshot restore without and with K/V rows and through a file: bit-identical logits; a truncated file is refused |
 | `metalmoe_server --selftest` | chat template rendering vs Jinja, images and PDF documents in the prompt, tool-call, thinking and stop-sequence stream parsing, domain filter, a client that leaves, no model |
 | `metalmoe_agent --selftest` | SSE parsing, permission rules and the commands they must find, sandbox, processes that hang, sessions, file tools, Bash directory, Glob, Grep, pictures (Read, attached to a prompt, from an MCP server, from a private clipboard), PDF pages, a blocking hook, no server |
+| `metalmoe_image --selftest` | step times vs the reference formula, sizes, soft edges of a mask, a PNG with its mark and seed, no model |
 | `make check-app` | the Mac app: engine log, sessions' events, downloads, settings files, photo edits and formats, documents in every format; no window, no model |
 | `gpu_bench model [n]` | decode speed and GPU time per token |
 | `split_bench model file` | decode attention split-K settings at long context |

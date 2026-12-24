@@ -19,7 +19,7 @@ ENGINE_TESTS := gpu_test gpu_bench prefill_test block_test decode_long sparse_cm
 # tests against llama.cpp
 REF_TESTS := tok_test logits_test ref_prefill_test vision_test ink2_logits_test glim_logits_test mi5_logits_test vit_test
 
-all: $(B)/gguf_dump $(B)/expert_stats $(B)/ppl $(B)/metalmoe_server $(B)/metalmoe_agent $(B)/gguf_test $(B)/attn_kernel_test $(B)/quant_test $(B)/ink2_gpu_test $(addprefix $(B)/,$(ENGINE_TESTS) $(REF_TESTS))
+all: $(B)/gguf_dump $(B)/metalmoe_image $(B)/expert_stats $(B)/ppl $(B)/metalmoe_server $(B)/metalmoe_agent $(B)/gguf_test $(B)/attn_kernel_test $(B)/quant_test $(B)/ink2_gpu_test $(addprefix $(B)/,$(ENGINE_TESTS) $(REF_TESTS))
 
 $(B)/kernels_src.h: $(KERNELS) | $(B)
 	for f in $(KERNELS); do echo "#line 1 \"$$f\""; cat $$f; done | xxd -i -n kernels_metal > $@
@@ -80,6 +80,10 @@ AGENT := $(wildcard tools/agent/*.c)
 $(B)/metalmoe_agent: $(AGENT) tools/agent/agent.h tools/metalmoe_server.c tools/mac.m tools/mac.h $(INK2_GPU) $(HEADERS)
 	cc $(CFLAGS) -DMETALMOE_EMBED -Wno-unused-function $(INK2_GPU) tools/metalmoe_server.c $(AGENT) $(MAC) $(METAL) -o $@ -lcurl -lresolv
 
+# pictures with FLUX.2 [klein] (metalmoe_image --selftest: no model)
+$(B)/metalmoe_image: tools/metalmoe_image.c src/flux2.m src/gguf.c src/quant.c src/tokenizer.c src/vision.c include/flux2.h $(HEADERS)
+	cc $(CFLAGS) src/flux2.m src/gguf.c src/quant.c src/tokenizer.c src/vision.c $< $(METAL) -framework MetalPerformanceShadersGraph -framework MetalPerformanceShaders -o $@
+
 # image input vs llama.cpp mtmd: embeddings and logits
 $(B)/vision_test: tests/vision_test.c $(ENGINE) $(HEADERS)
 	cc $(CFLAGS) $(ENGINE) $< $(REF) -lmtmd $(METAL) -o $@
@@ -97,9 +101,10 @@ clean:
 	rm -rf $(B)
 
 # the tests that need no model, in a few seconds; the agent's with a home of its own
-check: $(addprefix $(B)/,metalmoe_server metalmoe_agent gguf_test quant_test sample_test attn_kernel_test)
+check: $(addprefix $(B)/,metalmoe_server metalmoe_agent metalmoe_image gguf_test quant_test sample_test attn_kernel_test)
 	$(B)/metalmoe_server --selftest
 	mkdir -p $(B)/home && HOME=$(CURDIR)/$(B)/home $(B)/metalmoe_agent --selftest
+	$(B)/metalmoe_image --selftest
 	$(B)/gguf_test
 	$(B)/quant_test
 	$(B)/sample_test
