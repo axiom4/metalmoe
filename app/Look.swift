@@ -41,7 +41,7 @@ struct HomePage: View {
                         VStack(spacing: 0) {
                             ForEach(store.saved.prefix(5)) { s in
                                 Button { store.open(URL(fileURLWithPath: s.cwd), resume: s) } label: {
-                                    HStack { Image(systemName: "bubble.left").foregroundStyle(.secondary); Text(s.title.isEmpty ? "Untitled" : s.title).lineLimit(1); Spacer(); Text(URL(fileURLWithPath: s.cwd).lastPathComponent).foregroundStyle(.secondary); Text(s.updated, format: .relative(presentation: .named)).foregroundStyle(.secondary).frame(width: 110, alignment: .trailing) }.padding(.vertical, 9).contentShape(.rect)
+                                    HStack { Image(systemName: "bubble.left").foregroundStyle(.secondary); Text(store.title(s).isEmpty ? "Untitled" : store.title(s)).lineLimit(1); Spacer(); Text(URL(fileURLWithPath: s.cwd).lastPathComponent).foregroundStyle(.secondary); Text(s.updated, format: .relative(presentation: .named)).foregroundStyle(.secondary).frame(width: 110, alignment: .trailing) }.padding(.vertical, 9).contentShape(.rect)
                                 }.buttonStyle(.plain)
                                 if s.id != store.saved.prefix(5).last?.id { Divider() }
                             }

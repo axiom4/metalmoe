@@ -5,7 +5,7 @@ import SwiftUI
 enum Page: Hashable { case home, pictures, documents, engine, models, activity, claude, settings, cache, search, tools, session(UUID) }
 
 @Observable final class Store {
-    let engine = Engine(), library = Library(), job = Job(), shelf: Shelf
+    let engine = Engine(), library = Library(), job = Job(), shelf: Shelf, attention = Attention()
     var picture: URL?      // in the editor
     var edits: [URL: PhotoEdit] = [:]   // not saved yet
     var document: URL?
@@ -13,6 +13,9 @@ enum Page: Hashable { case home, pictures, documents, engine, models, activity, 
     var sessions: [AgentSession] = []
     var saved: [Saved] = []
     var message: String?
+    var palette = false
+    var prompts: [String] { didSet { keep(prompts, "prompts") } }
+    var names: [String: String] { didSet { keep(names, "names") } }   // the user's names for sessions, by the session's id
     var chosen: String { didSet { keep(chosen, "chosen") } }          // family id, or a file of the models folder
     var port: Int { didSet { keep(port, "port") } }
     var searxng: String { didSet { keep(searxng, "searxng") } }
@@ -25,6 +28,7 @@ enum Page: Hashable { case home, pictures, documents, engine, models, activity, 
         self.sample = sample; shelf = Shelf(root: sample ? FileManager.default.temporaryDirectory.appending(path: "MetalMoE-sample") : nil)
         let d = UserDefaults.standard
         chosen = d.string(forKey: "chosen") ?? "qwen"; port = d.object(forKey: "port") as? Int ?? 8090
+        prompts = d.stringArray(forKey: "prompts") ?? []; names = d.dictionary(forKey: "names") as? [String: String] ?? [:]
         searxng = d.string(forKey: "searxng") ?? ""; keepRunning = d.bool(forKey: "keepRunning")
         options = d.data(forKey: "options").flatMap { try? JSONDecoder().decode([String: Options].self, from: $0) } ?? [:]
     }
@@ -38,6 +42,8 @@ enum Page: Hashable { case home, pictures, documents, engine, models, activity, 
         return Launch(family: f, file: o.file, options: self[chosen], port: port, searxng: searxng)
     }
     func startEngine() { if let l = launch { Task { await engine.start(l) } } }
+    func title(_ s: AgentSession) -> String { s.session.flatMap { names[$0] } ?? s.title }
+    func title(_ s: Saved) -> String { names[s.id] ?? s.title }
     func refresh() async { await library.refresh(); saved = Saved.list() }
 
     func open(_ project: URL, resume: Saved? = nil) {
@@ -46,6 +52,7 @@ enum Page: Hashable { case home, pictures, documents, engine, models, activity, 
         guard FileManager.default.fileExists(atPath: project.path, isDirectory: &d), d.boolValue else { message = "The folder \(project.path) is not there any more."; return }
         let s = AgentSession(project, resume: resume)
         sessions.append(s); page = .session(s.id)
+        if !sample { attention.prepare(); attention.open = { [weak self] id in self?.page = .session(id) }; s.calls = { [weak self, weak s] t in if let self, let s { attention.call(title(s), t, s.id) } } }
         if engine.state == .running { s.start(port: engine.port, context: engine.context, mode: nil) }
     }
     func close(_ s: AgentSession) {
@@ -70,6 +77,11 @@ final class Delegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ a: NSApplication) -> Bool { false }   // the menu bar item stays
     func applicationShouldTerminate(_ a: NSApplication) -> NSApplication.TerminateReply {
         guard let s = store else { return .terminateNow }
+        if !s.edits.isEmpty {
+            let q = NSAlert(); q.messageText = "Quit without saving your changes to \(s.edits.count == 1 ? s.edits.keys.first!.lastPathComponent : "\(s.edits.count) pictures")?"; q.informativeText = "They are lost when the app quits."
+            q.addButton(withTitle: "Cancel"); q.addButton(withTitle: "Quit").hasDestructiveAction = true
+            if q.runModal() == .alertFirstButtonReturn { return .terminateCancel }
+        }
         s.sessions.forEach { $0.quit() }; s.job.stop()
         s.library.downloads.keys.forEach { s.library.pause($0) }
         let e = s.engine
@@ -101,6 +113,7 @@ struct MetalMoEApp: App {
         .commands {
             CommandGroup(replacing: .newItem) { Button("New Session…") { store.newSession() }.keyboardShortcut("n") }
             CommandGroup(after: .newItem) { Button("New Picture") { store.picture = nil; store.page = .pictures }.keyboardShortcut("n", modifiers: [.command, .shift]) }
+            CommandGroup(after: .toolbar) { Button("Find Anything…") { store.palette = true }.keyboardShortcut("k") }
             CommandMenu("Engine") { EngineButtons().environment(store) }
         }
         MenuBarExtra {
@@ -137,6 +150,7 @@ struct Root: View {
                 ToolbarItem(placement: .status) {
                     HStack(spacing: 6) { Circle().fill(store.engine.color).frame(width: 8, height: 8); Text(store.engine.title).lineLimit(1) }.padding(.horizontal, 8).accessibilityElement(children: .combine)
                 }
+                ToolbarItem(placement: .primaryAction) { Button("Find Anything", systemImage: "magnifyingglass") { store.palette = true }.help("Pages, sessions, pictures and actions (⌘K)") }
                 ToolbarItem(placement: .primaryAction) {
                     if store.engine.active {
                         Button("Stop Engine", systemImage: "stop.fill") { if store.engine.outside { asking = true } else { store.engine.stop() } }.help("Stop the engine and free its memory").disabled(store.engine.state == .stopping)
@@ -147,6 +161,7 @@ struct Root: View {
             }
         }
         .confirmationDialog("This server was not started by this window. Stop it?", isPresented: $asking) { Button("Stop Server", role: .destructive) { store.engine.stop() } } message: { Text("Whatever uses it, such as Claude Code in a terminal, loses its connection.") }
+        .sheet(isPresented: $store.palette) { Palette() }
         .alert("MetalMoE", isPresented: Binding { store.message ?? store.library.error ?? store.shelf.error != nil } set: { if !$0 { store.message = nil; store.library.error = nil; store.shelf.error = nil } }) {} message: { Text(store.message ?? store.library.error ?? store.shelf.error ?? "") }
         .onChange(of: store.engine.state) { _, new in   // sessions that were waiting for the engine
             if new == .running { for s in store.sessions where !s.running && s.problem == nil { s.start(port: store.engine.port, context: store.engine.context, mode: nil) } }
@@ -157,9 +172,12 @@ struct Root: View {
 struct Sidebar: View {
     @Environment(Store.self) private var store
     @State private var trashing: Saved?
+    @State private var naming: String?   // a session's id on disk
+    @State private var name = ""
+    @State private var query = ""
     var body: some View {
         @Bindable var store = store
-        let live = Set(store.sessions.compactMap(\.session))
+        let live = Set(store.sessions.compactMap(\.session)), earlier = store.saved.filter { !live.contains($0.id) && (query.isEmpty || (store.title($0) + " " + $0.cwd).localizedStandardContains(query)) }
         List(selection: $store.page) {
             Section {
                 item("Home", "house.fill", .blue, .home)
@@ -181,19 +199,24 @@ struct Sidebar: View {
             Section("Sessions") {
                 Button("New Session…", systemImage: "plus") { store.newSession() }.buttonStyle(.plain)
                 ForEach(store.sessions) { s in
-                    Label { row(s.title, s.project.lastPathComponent) } icon: { Image(systemName: s.ask != nil ? "questionmark.bubble.fill" : s.busy != nil ? "ellipsis.bubble.fill" : "bubble.left.fill") }
-                        .tag(Page.session(s.id)).contextMenu { Button("Close Session") { store.close(s) } }
+                    Label { row(store.title(s), s.project.lastPathComponent) } icon: { Image(systemName: s.ask != nil ? "questionmark.bubble.fill" : s.busy != nil ? "ellipsis.bubble.fill" : "bubble.left.fill") }
+                        .tag(Page.session(s.id)).contextMenu { Button("Rename…") { name = store.title(s); naming = s.session }.disabled(s.session == nil); Button("Close Session") { store.close(s) } }
                 }
             }
-            if store.saved.contains(where: { !live.contains($0.id) }) {
+            if !earlier.isEmpty || !query.isEmpty {
                 Section("Earlier") {
-                    ForEach(store.saved.filter { !live.contains($0.id) }.prefix(30)) { s in
-                        Button { store.open(URL(fileURLWithPath: s.cwd), resume: s) } label: { Label { row(s.title, URL(fileURLWithPath: s.cwd).lastPathComponent) } icon: { Image(systemName: "bubble.left") } }
-                            .buttonStyle(.plain).help(s.cwd).contextMenu { Button("Move to Trash…", role: .destructive) { trashing = s } }
+                    if earlier.isEmpty { Text("No session found").foregroundStyle(.secondary) }
+                    ForEach(earlier.prefix(query.isEmpty ? 30 : 200)) { s in
+                        Button { store.open(URL(fileURLWithPath: s.cwd), resume: s) } label: { Label { row(store.title(s), URL(fileURLWithPath: s.cwd).lastPathComponent) } icon: { Image(systemName: "bubble.left") } }
+                            .buttonStyle(.plain).help(s.cwd).contextMenu { Button("Rename…") { name = store.title(s); naming = s.id }; Button("Move to Trash…", role: .destructive) { trashing = s } }
                     }
                 }
             }
         }
+        .searchable(text: $query, placement: .sidebar, prompt: "Earlier sessions")
+        .alert("Rename Session", isPresented: Binding { naming != nil } set: { if !$0 { naming = nil } }) {
+            TextField("Name", text: $name); Button("Rename") { if let n = naming { let t = name.trimmingCharacters(in: .whitespaces); store.names[n] = t.isEmpty ? nil : t } }; Button("Cancel", role: .cancel) {}
+        } message: { Text("Leave it empty to go back to the first message.") }
         .confirmationDialog("Move this session to the Trash?", isPresented: Binding { trashing != nil } set: { if !$0 { trashing = nil } }, presenting: trashing) { s in
             Button("Move to Trash", role: .destructive) { do { try FileManager.default.trashItem(at: s.url, resultingItemURL: nil) } catch { store.message = error.localizedDescription }; store.saved = Saved.list() }
         } message: { Text($0.title) }

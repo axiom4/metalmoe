@@ -50,11 +50,13 @@ struct Saved: Identifiable, Equatable {
     private(set) var url = ""
     private(set) var context = 0
     var draft = ""
+    var calls: (String) -> Void = { _ in }   // the user is needed: a question, the end of a reply
+    private var sent = false
     var title: String { entries.first { $0.kind == "user" }.map { String($0.text.prefix(60)) } ?? savedTitle ?? "New session" }
     private var savedTitle: String?
     private var process: Process?
     private var input: FileHandle?
-    private var buffer = Data()
+    private var lines = Lines()
     private var errors = ""
     private var nextID = 0
     private var run = 0
@@ -78,7 +80,7 @@ struct Saved: Identifiable, Equatable {
         do { p.environment = try cleanEnvironment().merging(["METALMOE_KEY": serverKey(), "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "\(context)"]) { $1 } } catch { problem = error.localizedDescription; return }
         _ = fcntl(i.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         run += 1; let now = run
-        entries = []; buffer = Data(); errors = ""; problem = nil; busy = "Starting"; ask = nil; waiting = false; queued = []; todos = []
+        entries = []; lines = Lines(); errors = ""; problem = nil; busy = "Starting"; ask = nil; waiting = false; queued = []; todos = []
         o.fileHandleForReading.readabilityHandler = { h in
             let d = h.availableData
             if d.isEmpty { h.readabilityHandler = nil }
@@ -100,11 +102,7 @@ struct Saved: Identifiable, Equatable {
 
     // ---- events
     func receive(_ d: Data) {
-        buffer.append(d)
-        while let nl = buffer.firstIndex(of: 10) {
-            let l = Data(buffer[buffer.startIndex..<nl]); buffer = Data(buffer[(nl + 1)...])
-            if let j = parseJSON(l) { event(j) }
-        }
+        lines.add(d).forEach(event)
     }
     func event(_ j: JSON) {
         let i = j["i"] as? Int ?? -1, text = j["text"] as? String
@@ -128,8 +126,10 @@ struct Saved: Identifiable, Equatable {
             if let v = j["turn_s"] as? Double { turn = v }
             if let v = j["branch"] as? String { branch = v }
         case "todos": todos = (j["todos"] as? [JSON] ?? []).map { Todo(text: $0["content"] as? String ?? "", status: $0["status"] as? String ?? "") }
-        case "ask": ask = Ask(id: j["id"] as? Int ?? 0, title: j["title"] as? String ?? "", body: j["body"] as? String ?? "", options: j["options"] as? [String] ?? [])
-        case "input": waiting = true; busy = nil; ask = nil; if let text { draft = text }
+        case "ask": ask = Ask(id: j["id"] as? Int ?? 0, title: j["title"] as? String ?? "", body: j["body"] as? String ?? "", options: j["options"] as? [String] ?? []); calls(ask!.title)
+        case "input":
+            waiting = true; busy = nil; ask = nil; if let text { draft = text }
+            if sent { sent = false; calls(entries.last { $0.kind == "text" }.map { String($0.text.prefix(120)) } ?? "The reply has ended.") }
         case "queued": queued = j["texts"] as? [String] ?? []; if let b = j["back"] as? String { draft = b }
         case "mode": mode = j["mode"] as? String ?? mode
         case "session": session = j["session"] as? String
@@ -147,7 +147,7 @@ struct Saved: Identifiable, Equatable {
     }
     func submit() {
         let t = draft.trimmingCharacters(in: .whitespacesAndNewlines); guard !t.isEmpty, running else { return }
-        draft = ""; send(["op": "prompt", "text": t])
+        draft = ""; sent = true; send(["op": "prompt", "text": t])
     }
     func choose(_ option: Int) { if let a = ask { send(["op": "choose", "id": a.id, "option": option]); ask = nil } }
     func quit() { send(["op": "quit"]); let h = input; input = nil; writer.async { try? h?.close() } }

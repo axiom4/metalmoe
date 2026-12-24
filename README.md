@@ -351,7 +351,10 @@ Applications; the repository's folder can be changed in Tools.
   checked against the published SHA-256; other GGUF files by address, or linked from another folder; removal to the Trash.
 - **Sessions**: the coding agent of the section above in a window, several side by side (they share the engine, one reply
   at a time): replies, tool calls, diffs, questions, to-do list, queue, rewind, permission modes, attachments, `/` and `@`
-  completion. Earlier sessions, the terminal's too, can be resumed.
+  completion, prompts saved to be used again. **Changes** shows what differs from the project's last commit (read only).
+  A notification and a number on the Dock's icon say that a reply has ended or a question waits while another app is in
+  front. Earlier sessions, the terminal's too, can be searched, renamed (in the app only) and resumed.
+- **Find Anything** (⌘K): pages, sessions, pictures, documents, models, start and stop.
 - **Pictures**: a gallery with a photo editor: light and color, styles, automatic enhancement, crop, straighten, turn, flip,
   resize, background removed or blurred, undo, comparison with the original. The original is never changed: the result is
   saved as a copy or exported (PNG, JPEG, HEIC, TIFF), without the place where the photo was taken. New pictures, and
@@ -991,7 +994,7 @@ model.
 | `metalmoe_server --selftest` | chat template rendering vs Jinja, images and PDF documents in the prompt, tool-call, thinking and stop-sequence stream parsing, domain filter, a client that leaves, no model |
 | `metalmoe_agent --selftest` | SSE parsing, permission rules and the commands they must find, sandbox, processes that hang, sessions, file tools, Bash directory, Glob, Grep, pictures (Read, attached to a prompt, from an MCP server, from a private clipboard), PDF pages, a blocking hook, no server |
 | `metalmoe_image --selftest` | step times vs the reference formula, sizes, soft edges of a mask, a PNG with its mark and seed, no model |
-| `make check-app` | the Mac app: engine log, sessions' events, downloads, settings files, photo edits and formats, documents in every format; no window, no model |
+| `make check-app` | the Mac app: engine log, sessions' events, git changes, the palette, downloads, settings files, photo edits and formats, documents in every format; no window, no model |
 | `gpu_bench model [n]` | decode speed and GPU time per token |
 | `split_bench model file` | decode attention split-K settings at long context |
 | `tok_test model [files]` | tokenizer vs llama.cpp (llama.cpp) |

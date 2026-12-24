@@ -48,12 +48,12 @@ nonisolated func cleanEnvironment() -> [String: String] {
     return e
 }
 
-/// Runs a program to its end, off the main thread; both outputs together. Status -1: it could not start.
-@concurrent nonisolated func run(_ args: [String], in dir: URL? = nil, timeout: Double = 20) async -> (status: Int32, text: String) {
+/// Runs a program to its end, off the main thread; both outputs together, or without its errors. Status -1: it could not start.
+@concurrent nonisolated func run(_ args: [String], in dir: URL? = nil, timeout: Double = 20, errors: Bool = true) async -> (status: Int32, text: String) {
     let p = Process(), pipe = Pipe()
     p.executableURL = URL(fileURLWithPath: "/usr/bin/env"); p.arguments = args
     p.environment = cleanEnvironment(); p.currentDirectoryURL = dir
-    p.standardOutput = pipe; p.standardError = pipe; p.standardInput = FileHandle.nullDevice
+    p.standardOutput = pipe; p.standardError = errors ? pipe : FileHandle.nullDevice; p.standardInput = FileHandle.nullDevice
     do { try p.run() } catch { return (-1, error.localizedDescription) }
     let stop = DispatchWorkItem { p.terminate() }
     DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: stop)

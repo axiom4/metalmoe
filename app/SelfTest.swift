@@ -46,6 +46,7 @@ private func runChecks() async -> Bool {
     ev("{\"ev\":\"add\",\"i\":1,\"kind\":\"tool\",\"text\":\"Bash(ls)\"}\n{\"ev\":\"tool\",\"i\":1,\"name\":\"Bash\",\"input\":{\"command\":\"ls\"}}\n{\"ev\":\"ask\",\"id\":3,\"title\":\"Run?\",\"options\":[\"Yes\",\"No\"]}\n")
     check(s.entries.last?.tool == "Bash" && s.entries.last!.input.contains("\"ls\"") && s.ask?.id == 3, "a tool and a question")
     ev("{\"ev\":\"busy\",\"label\":\"Thinking\"}\n"); check(s.ask == nil && s.busy == "Thinking", "a question closed by what follows")
+    var calls: [String] = []; s.calls = { calls.append($0) }; ev("{\"ev\":\"ask\",\"id\":4,\"title\":\"Sure?\",\"options\":[]}\n{\"ev\":\"input\"}\n"); check(calls == ["Sure?"], "a question calls the user, an idle session does not")
     ev("{\"ev\":\"files\",\"files\":[\"src/a.c\",\"my file.c\"]}\n{\"ev\":\"input\",\"text\":\"again\"}\n"); check(s.waiting && s.draft == "again" && s.busy == nil, "a draft to edit")
     s.draft = "/com"; check(s.suggestions.map(\.name) == ["/compact"], "commands"); s.draft = "see @my"; s.accept(s.suggestions[0]); check(s.draft == "see @\"my file.c\" ", "files")
     let saved = Saved.head(Data("{\"id\": \"x1\", \"cwd\": \"/p\", \"title\": \"say \\\", \\\"messages\\\": \\\"\", \"updated\": 5, \"messages\": [{\"role\"".utf8), tmp)
@@ -97,6 +98,15 @@ private func runChecks() async -> Bool {
     for f in PhotoFormat.allCases { let u = tmp.appending(path: "p.\(f.rawValue)"); try? await Photo.export(pr, f, quality: 0.9, to: u); let b = try? Photo.load(u); check(b?.extent.size == pr.extent.size && (f != .jpeg || pixel(b!, 95, 5)[1] > 240), "saved as \(f.rawValue)") }
     check((try? Photo.load(src)) == nil, "not a picture")
     let shelf = Shelf(root: tmp.appending(path: "shelf")); check(shelf.add(picture: tmp.appending(path: "p.PNG"), name: "a/b") != nil && shelf.add(picture: tmp.appending(path: "p.PNG"), name: "a/b")?.lastPathComponent == "a-b 2.PNG" && shelf.pictures.count == 2, "names on the shelf"); check(shelf.add(picture: src) == nil && shelf.error != nil, "refused on the shelf")
+
+    // the palette, what changed in a project
+    let pi = ["Home", "Stop Engine", "Engine", "Città"].map { PaletteItem(id: $0, title: $0, detail: "page", symbol: "") {} }
+    check(PaletteItem.matching("eng", pi).map(\.id) == ["Engine", "Stop Engine"] && PaletteItem.matching("page citta", pi).map(\.id) == ["Città"] && PaletteItem.matching("", pi).count == 4 && PaletteItem.matching("zz", pi).isEmpty, "palette")
+    check(FileChange.split("diff --git a/x b/x\nindex 1..2\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n--- old\n+new\ndiff --git a/b b/b\nBinary files a/b and b/b differ\n") == ["@@ -1 +1 @@\n--- old\n+new", "Binary files a/b and b/b differ\n"], "git's output in parts")
+    let rp = tmp.appending(path: "repo/sub"); try? FileManager.default.createDirectory(at: rp, withIntermediateDirectories: true); try? "one\ntwo".write(to: rp.appending(path: "è a.txt"), atomically: true, encoding: .utf8); try? "x".write(to: rp.appending(path: "new.txt"), atomically: true, encoding: .utf8)
+    check(await run(["git", "init", "-q"], in: rp.deletingLastPathComponent()).status == 0, "git"); _ = await run(["git", "add", "sub/è a.txt"], in: rp.deletingLastPathComponent())
+    let ch = (try? await FileChange.list(rp)) ?? nil; check(ch?.map(\.path) == ["sub/è a.txt", "sub/new.txt"] && ch?[0].added == 2 && ch?[0].removed == 0 && ch?[0].new == false && ch?[1].diff == "+x", "changes before the first commit: \(String(describing: ch))")
+    let none = try? await FileChange.list(URL(fileURLWithPath: "/")); check(none == .some(nil), "not a repository")
 
     // documents: each format holds the words
     let md = "# Title è\n\nSome **bold** words.\n\n- one\n- two\n\n| a | b |\n|---|---|\n| cell | 2 |\n\n```\ncode here\n```\n" + String(repeating: "\nA paragraph that fills the page with its words.\n", count: 80)
@@ -161,7 +171,7 @@ func endToEnd(model: String, project: URL) -> Never {
 func render(to dir: URL) -> Never {
     let app = NSApplication.shared; app.setActivationPolicy(.prohibited)
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    let store = Store(sample: true), s = AgentSession(URL(fileURLWithPath: "/tmp/parser"))
+    let store = Store(sample: true), s = AgentSession(Paths.repo)
     let ev = [#"{"ev":"hello","session":"ab","ctx":131072,"mode":"default","commands":[]}"#, #"{"ev":"add","i":0,"kind":"user","text":"median() is wrong when n is even: fix it"}"#,
               #"{"ev":"add","i":1,"kind":"think","text":"Look at the file first."}"#, #"{"ev":"add","i":2,"kind":"text","text":"I'll read **stats.c** first.\n\n- `median()` sorts a copy\n- then takes the middle\n\n```c\nreturn v[n / 2];\n```"}"#,
               #"{"ev":"add","i":3,"kind":"tool","text":"Edit(stats.c)"}"#, #"{"ev":"add","i":4,"kind":"diff","text":"Updated stats.c (1 replacement)\n-   12 return v[n / 2];\n+   12 return n % 2 ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) / 2;"}"#,
@@ -180,10 +190,10 @@ func render(to dir: URL) -> Never {
         }
         store.document = store.shelf.documents.first?.url
         for i in 0..<14 { store.engine.read("900 prompt tokens (800 cached), prefill 0.3 s (cache 0.0 s, snapshots 0.0 s), 90 tokens at \(38 + (i * 7) % 15).0 tok/s, end_turn") }
-        for (name, page) in [("window", Page.home), ("home", .home), ("pictures", .pictures), ("editor", .pictures), ("documents", .documents), ("engine", .engine), ("models", .models), ("activity", .activity), ("claude", .claude), ("settings", .settings), ("cache", .cache), ("search", .search), ("tools", .tools), ("session", .session(s.id))] {
+        for (name, page) in [("window", Page.home), ("home", .home), ("pictures", .pictures), ("editor", .pictures), ("documents", .documents), ("engine", .engine), ("models", .models), ("activity", .activity), ("claude", .claude), ("settings", .settings), ("cache", .cache), ("search", .search), ("tools", .tools), ("palette", .home), ("session", .session(s.id))] {
             for dark in name == "session" || name == "home" ? [false, true] : [false] {
                 store.page = page; store.picture = name == "editor" ? store.shelf.pictures.first?.url : nil
-                let v = NSHostingView(rootView: Group { if name == "window" { Root() } else { Detail() } }.environment(store).environment(\.locale, .app).frame(width: 900, height: 760).background(Color(nsColor: .windowBackgroundColor)))
+                let v = NSHostingView(rootView: Group { if name == "window" { Root() } else if name == "palette" { Palette() } else { Detail() } }.environment(store).environment(\.locale, .app).frame(width: 900, height: 760).background(Color(nsColor: .windowBackgroundColor)))
                 v.appearance = NSAppearance(named: dark ? .darkAqua : .aqua); v.frame = NSRect(x: 0, y: 0, width: 900, height: 760)
                 let w = NSWindow(contentRect: v.frame, styleMask: .borderless, backing: .buffered, defer: true); w.isReleasedWhenClosed = false; w.contentView = v   // never ordered in
                 try? await Task.sleep(for: .milliseconds(400)); v.layoutSubtreeIfNeeded()

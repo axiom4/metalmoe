@@ -7,17 +7,24 @@ struct SessionPage: View {
     @Environment(Store.self) private var store
     @Bindable var session: AgentSession
     @FocusState private var typing: Bool
+    @AppStorage("changes") private var changes = false
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
                 transcript
-                if !session.todos.isEmpty { Divider(); todos.frame(width: 230) }
+                if changes || !session.todos.isEmpty {
+                    Divider()
+                    VStack(spacing: 0) {
+                        if !session.todos.isEmpty { todos.frame(maxHeight: changes ? 170 : .infinity) }
+                        if changes { if !session.todos.isEmpty { Divider() }; ChangesPanel(session: session) }
+                    }.frame(width: changes ? 320 : 230)
+                }
             }
             VStack(alignment: .leading, spacing: 8) { status; if let a = session.ask { question(a) }; composer }.padding(.horizontal, 16).padding(.bottom, 16).padding(.top, 10).frame(maxWidth: 892).frame(maxWidth: .infinity)
         }
-        .navigationTitle(session.title).navigationSubtitle(session.project.lastPathComponent + (session.branch.isEmpty ? "" : " · " + session.branch))
+        .navigationTitle(store.title(session)).navigationSubtitle(session.project.lastPathComponent + (session.branch.isEmpty ? "" : " · " + session.branch))
         .dropDestination(for: URL.self) { u, _ in session.attach(u.filter(\.isFileURL)); return true }
-        .toolbar { ToolbarItem(placement: .primaryAction) { SaveMenu(label: "Save Conversation", title: session.title) { Document.conversation(session) }.disabled(session.entries.isEmpty) } }
+        .toolbar { ToolbarItem(placement: .primaryAction) { Toggle("Changes", systemImage: "plus.forwardslash.minus", isOn: $changes).help("What changed in the project since the last commit") }; ToolbarItem(placement: .primaryAction) { SaveMenu(label: "Save Conversation", title: session.title) { Document.conversation(session) }.disabled(session.entries.isEmpty) } }
         .onAppear { typing = true }
     }
     static let ideas = [("Explain this project", "text.book.closed"), ("Find and fix a bug", "ladybug"), ("Write tests for the main code", "checkmark.seal"), ("Write a README", "doc.text")]
@@ -89,6 +96,7 @@ struct SessionPage: View {
             HStack(spacing: 10) {
                 Button("Attach", systemImage: "paperclip") { session.attach(pickFiles("Attach", many: true)) }.help("Attach files, pictures or PDFs")
                 Button("Paste Picture", systemImage: "photo.on.rectangle") { session.pastePicture() }.help("Attach the picture in the clipboard")
+                PromptMenu(session: session)
                 Button("Rewind", systemImage: "arrow.uturn.backward") { session.send(["op": "rewind"]) }.help("Go back to before an earlier message").disabled(!session.waiting || session.entries.isEmpty)
                 Picker("Permissions", selection: Binding { session.mode } set: { session.send(["op": "mode", "mode": $0]) }) { ForEach(modes, id: \.0) { Text($0.1).tag($0.0) } }.labelsHidden().fixedSize()
                 Spacer()
