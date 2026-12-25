@@ -37,6 +37,14 @@ private func runChecks() async -> Bool {
     check(ps.map(\.pid) == [12, 15] && ps[0].value("-p") == "8091" && ps[0].value("-c") == "4096", "programs with a model")
 
     // the agent's events
+    let tree = tmp.appending(path: "tree")
+    try? FileManager.default.createDirectory(at: tree.appending(path: "sub"), withIntermediateDirectories: true)
+    try? FileManager.default.createDirectory(at: tree.appending(path: ".git"), withIntermediateDirectories: true)
+    for n in ["a10.txt", "a2.txt", "run.command"] { try? "hi".write(to: tree.appending(path: n), atomically: true, encoding: .utf8) }
+    try? Data([0, 1]).write(to: tree.appending(path: "bin"))
+    check(folderContents(tree).map(\.url.lastPathComponent) == ["sub", "a2.txt", "a10.txt", "bin", "run.command"], "the files of a folder")
+    check(fileText(tree.appending(path: "a2.txt")) == "hi" && fileText(tree.appending(path: "bin")) == nil && fileText(tree.appending(path: "sub")) == nil, "what is shown as text")
+    check(safeToOpen(tree.appending(path: "a2.txt")) && !safeToOpen(tree.appending(path: "run.command")), "nothing that runs is opened")
     let s = AgentSession(tmp)
     func ev(_ t: String) { s.receive(Data(t.utf8)) }
     ev("{\"ev\":\"hello\",\"session\":\"ab\",\"ctx\":1000,\"mode\":\"plan\",\"commands\":[{\"name\":\"/compact\",\"desc\":\"x\"}]}\n{\"ev\":\"add\",\"i\":0,\"kind\":\"text\",\"te")

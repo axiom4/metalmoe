@@ -1,5 +1,6 @@
 // Around the sessions: the command palette, what changed in the project, calls for attention, saved prompts.
 import AppKit
+import QuickLook
 import SwiftUI
 import UserNotifications
 
@@ -157,6 +158,82 @@ struct ChangesPanel: View {
         }.contextMenu { Button("Mention in the Message") { session.draft += (session.draft.isEmpty || session.draft.last!.isWhitespace ? "" : " ") + "@\"\(f.path)\" " } }
     }
 }
+
+// ---- the files in the project's folder
+/// folders first, as the Finder names them; git's own folder is left out
+nonisolated func folderContents(_ dir: URL) -> [(url: URL, folder: Bool)] {
+    let all = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
+    return all.filter { $0.lastPathComponent != ".git" && $0.lastPathComponent != ".DS_Store" }
+        .map { (url: $0, folder: (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false) }
+        .sorted { $0.folder != $1.folder ? $0.folder : $0.url.lastPathComponent.localizedStandardCompare($1.url.lastPathComponent) == .orderedAscending }
+}
+/// the text of a file short enough to show; nil for the others
+nonisolated func fileText(_ u: URL) -> String? {
+    let f = u.resolvingSymlinksInPath()
+    guard (try? f.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true, (fileSize(f) ?? .max) < 300_000,
+          let d = try? Data(contentsOf: f), !d.contains(0) else { return nil }
+    return String(data: d, encoding: .utf8)
+}
+/// whether opening it with its application cannot run it: the files are the model's to write
+nonisolated func safeToOpen(_ u: URL) -> Bool {
+    let f = u.resolvingSymlinksInPath()
+    return !FileManager.default.isExecutableFile(atPath: f.path) && !["app", "command", "tool", "terminal", "workflow", "pkg", "mpkg", "dmg", "jar", "scpt", "applescript", "shortcut", "mobileconfig", "webloc", "inetloc", "fileloc"].contains(f.pathExtension.lowercased())
+}
+struct FilesPanel: View {
+    let session: AgentSession
+    @State private var viewed: URL?
+    @State private var preview: URL?
+    @State private var again = 0
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack { Text("Files").font(.headline); Spacer(); Button("Refresh", systemImage: "arrow.clockwise") { again += 1 }.labelStyle(.iconOnly).buttonStyle(.borderless).help("Look again") }.padding(12)
+            Divider()
+            ScrollView { FolderRows(dir: session.project, session: session, tick: "\(session.busy != nil) \(again)") { u in if fileText(u) != nil { viewed = u } else { preview = u } }.padding(12) }
+        }
+        .quickLookPreview($preview)
+        .sheet(item: $viewed) { FileSheet(url: $0, session: session) }
+    }
+}
+private struct FolderRows: View {
+    let dir: URL, session: AgentSession, tick: String, show: (URL) -> Void
+    @State private var items: [(url: URL, folder: Bool)] = []
+    @State private var open: Set<URL> = []
+    var body: some View {
+        LazyVStack(alignment: .leading, spacing: 6) {
+            ForEach(items, id: \.url) { i in
+                if i.folder {
+                    DisclosureGroup(isExpanded: Binding { open.contains(i.url) } set: { if $0 { open.insert(i.url) } else { open.remove(i.url) } }) {
+                        if open.contains(i.url) { FolderRows(dir: i.url, session: session, tick: tick, show: show).padding(.leading, 6) }
+                    } label: { Label(i.url.lastPathComponent, systemImage: "folder").lineLimit(1) }
+                } else {
+                    Button { show(i.url) } label: { Label(i.url.lastPathComponent, systemImage: "doc").lineLimit(1).truncationMode(.middle).frame(maxWidth: .infinity, alignment: .leading).contentShape(.rect) }
+                        .buttonStyle(.plain).help(i.url.lastPathComponent).contextMenu { FileActions(url: i.url, session: session) }
+                }
+            }
+        }.task(id: tick) { items = folderContents(dir) }   // again at the start and at the end of each turn
+    }
+}
+private struct FileActions: View {
+    let url: URL, session: AgentSession
+    var body: some View {
+        Button("Open in Default App") { NSWorkspace.shared.open(url) }.disabled(!safeToOpen(url))
+        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+        Button("Mention in the Message") { session.attach([url]) }
+    }
+}
+private struct FileSheet: View {
+    let url: URL, session: AgentSession
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack { Text(url.lastPathComponent).font(.headline); Spacer(); FileActions(url: url, session: session); Button("Close") { dismiss() }.keyboardShortcut(.cancelAction) }.padding(12)
+            Divider()
+            ScrollView([.vertical, .horizontal]) { Text(fileText(url) ?? "The file cannot be read any more.").font(.callout.monospaced()).textSelection(.enabled).fixedSize().padding(12) }
+                .defaultScrollAnchor(.topLeading)
+        }.frame(width: 760, height: 560)
+    }
+}
+extension URL: @retroactive Identifiable { public var id: String { absoluteString } }
 
 // ---- calls for attention: a notification and a number on the Dock's icon while another app is in front
 final class Attention: NSObject, UNUserNotificationCenterDelegate {

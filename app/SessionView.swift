@@ -8,23 +8,24 @@ struct SessionPage: View {
     @Bindable var session: AgentSession
     @FocusState private var typing: Bool
     @AppStorage("changes") private var changes = false
+    @AppStorage("files") private var files = false
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
                 transcript
-                if changes || !session.todos.isEmpty {
+                if changes || files || !session.todos.isEmpty {
                     Divider()
                     VStack(spacing: 0) {
-                        if !session.todos.isEmpty { todos.frame(maxHeight: changes ? 170 : .infinity) }
-                        if changes { if !session.todos.isEmpty { Divider() }; ChangesPanel(session: session) }
-                    }.frame(width: changes ? 320 : 230)
+                        if !session.todos.isEmpty { todos.frame(maxHeight: changes || files ? 170 : .infinity) }
+                        if changes || files { if !session.todos.isEmpty { Divider() }; if files { FilesPanel(session: session) } else { ChangesPanel(session: session) } }
+                    }.frame(width: changes || files ? 320 : 230)
                 }
             }
             VStack(alignment: .leading, spacing: 8) { status; if let a = session.ask { question(a) }; composer }.padding(.horizontal, 16).padding(.bottom, 16).padding(.top, 10).frame(maxWidth: 892).frame(maxWidth: .infinity)
         }
         .navigationTitle(store.title(session)).navigationSubtitle(session.project.lastPathComponent + (session.branch.isEmpty ? "" : " · " + session.branch))
         .dropDestination(for: URL.self) { u, _ in session.attach(u.filter(\.isFileURL)); return true }
-        .toolbar { ToolbarItem(placement: .primaryAction) { Toggle("Changes", systemImage: "plus.forwardslash.minus", isOn: $changes).help("What changed in the project since the last commit") }; ToolbarItem(placement: .primaryAction) { SaveMenu(label: "Save Conversation", title: session.title) { Document.conversation(session) }.disabled(session.entries.isEmpty) } }
+        .toolbar { ToolbarItem(placement: .primaryAction) { Toggle("Files", systemImage: "folder", isOn: Binding { files } set: { files = $0; if $0 { changes = false } }).help("The files in the project's folder") }; ToolbarItem(placement: .primaryAction) { Toggle("Changes", systemImage: "plus.forwardslash.minus", isOn: Binding { changes } set: { changes = $0; if $0 { files = false } }).help("What changed in the project since the last commit") }; ToolbarItem(placement: .primaryAction) { SaveMenu(label: "Save Conversation", title: session.title) { Document.conversation(session) }.disabled(session.entries.isEmpty) } }
         .onAppear { typing = true }
     }
     static let ideas = [("Explain this project", "text.book.closed"), ("Find and fix a bug", "ladybug"), ("Write tests for the main code", "checkmark.seal"), ("Write a README", "doc.text")]
