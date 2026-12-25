@@ -24,8 +24,8 @@
 //   bye      session: the last line of a normal exit
 //
 // Operations, {"op": name, ...}
-//   prompt     text: a prompt or a /command. While the agent is busy it waits: the prompts go together when the turn ends, a command
-//              alone. A picture or a PDF goes with it if the text has its absolute path (quoted when it has blanks), any file as @path
+//   prompt     text: a prompt or a /command. While the agent is busy it waits: the prompts go with the results of the model's next
+//              tool calls, or together when the turn ends if it makes none; a command waits for the end of the turn and goes alone. A picture or a PDF goes with it if the text has its absolute path (quoted when it has blanks), any file as @path
 //   unqueue    takes the last waiting prompt back
 //   interrupt  stops the reply or the tool, closes the question
 //   choose     id, option (from 0; -1: none): the answer to ask; with another id it is ignored

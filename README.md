@@ -342,6 +342,7 @@ metalmoe_agent -c                             # continue the last session here; 
 item, for what the command line does. It runs the programs of `build/` in this repository, so it can be moved to
 Applications; the repository's folder can be changed in Tools.
 
+- **Sessions**: saved after each round of tool calls, so closing the window loses at most the last one, in.
 - **Engine**: choose a model, start and stop it, with every option of the server (context, thinking, temperature, drafter,
   image encoder, prompt cache, expert cache, workers, edit, environment variables), kept for each model. The page shows
   the equivalent command line and warns when memory is short. It refuses to start beside another program with a model in

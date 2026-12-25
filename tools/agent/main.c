@@ -247,6 +247,7 @@ static void todo_nag(jv *results) {
     jappend(results, text_block(o.p)); free(o.p);
 }
 
+static void steer(void);
 // the conversation is compacted above this many tokens: never under half the window, also when it is smaller than the reserve
 static int compact_at(void) { int left = C.ctx - C.max_out - 13000; return left > C.ctx / 2 ? left : C.ctx / 2; }
 int conv_run(conv *cv) {
@@ -312,6 +313,7 @@ int conv_run(conv *cv) {
             if (!cv->depth) todo_nag(&results);
             jv m = jobj(); jset(&m, "role", jstrv("user")); jset(&m, "content", results); jappend(&cv->msgs, m);
             if (stopped) return g_interrupt ? -2 : 0;
+            if (cv == &MAIN) steer();
             continue;
         }
         jfree(&results);
@@ -577,6 +579,25 @@ static void attach_files(const char *text) {
         }
         free(p.p);
     }
+}
+// --json: what the user writes while the model works goes with the results of its calls, so it can correct the course
+// without waiting for the turn's end. A /command still waits. The terminal keeps its queue
+static void steer(void) {
+    if (!C.json) return;
+    json_pump();
+    char *t = g_interrupt ? NULL : json_take_queued();
+    if (!t) return;
+    tui_add(E_USER, 0, t);
+    jv hin = jobj(); jset(&hin, "prompt", jstrv(t));
+    hook_out h = hooks_run("UserPromptSubmit", NULL, &hin); jfree(&hin);
+    if (h.block || h.stop) tui_add(E_WARN, 0, h.reason ? h.reason : "Prompt blocked by a UserPromptSubmit hook.");
+    else {
+        add_user(&MAIN, text_block(t));
+        char *r = xasprintf("<system-reminder>\nThe user sent the message above while you were working: follow it in what you do next.\n%s</system-reminder>", h.context ? h.context : "");
+        add_user(&MAIN, text_block(r)); free(r);
+        attach_files(t);
+    }
+    hook_out_free(&h); free(t);
 }
 // shown: the transcript's text for the prompt ("": none); returns conv_run's result, -1 when a hook blocks the prompt
 static int run_prompt(const char *text, const char *shown) {

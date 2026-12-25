@@ -65,7 +65,7 @@ struct SessionPage: View {
             HStack { Text("The engine has restarted with other settings: close this session and open it again to use them.").foregroundStyle(.secondary); Spacer() }
         }
         ForEach(Array(session.queued.enumerated()), id: \.offset) { i, q in
-            HStack { Image(systemName: "clock"); Text(q).lineLimit(1); Spacer(); if i == session.queued.count - 1 { Button("Take Back") { session.send(["op": "unqueue"]) }.buttonStyle(.link) } }.foregroundStyle(.secondary)
+            HStack { Image(systemName: "clock"); Text(q).lineLimit(1); Spacer(); if i == 0, session.busy != nil { Button("Send Now") { session.send(["op": "interrupt"]) }.buttonStyle(.link).help("Stop what it is doing and send this") }; if i == session.queued.count - 1 { Button("Take Back") { session.send(["op": "unqueue"]) }.buttonStyle(.link) } }.foregroundStyle(.secondary)
         }
     }
     func connect() { session.start(port: store.engine.port, context: store.engine.context, mode: session.mode) }
@@ -89,7 +89,7 @@ struct SessionPage: View {
                 }.padding(8).background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
             }
             VStack(alignment: .leading, spacing: 12) {
-            TextField("Message", text: $session.draft, prompt: Text("Message, /command or @file"), axis: .vertical).textFieldStyle(.plain).font(.title3).lineLimit(1...10).focused($typing).disabled(!session.running)
+            TextField("Message", text: $session.draft, prompt: Text(session.busy == nil ? "Message, /command or @file" : "Correct it: read after the current step"), axis: .vertical).textFieldStyle(.plain).font(.title3).lineLimit(1...10).focused($typing).disabled(!session.running)
                 .onSubmit { session.submit(); typing = true }
                 .onKeyPress(.tab) { guard let c = session.suggestions.first else { return .ignored }; session.accept(c); return .handled }
                 .onKeyPress(.escape) { escape(); return .handled }
