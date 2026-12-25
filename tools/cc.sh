@@ -32,7 +32,7 @@ shift
 [ -f "$root/$vis" ] && srv+=(-v "$vis")   # the image encoder, optional: without it Claude Code's pictures are left out
 unset METALMOE_ABLATE
 [[ $mode == *-ablated ]] && export METALMOE_ABLATE=$abl
-port=8090 ctx=131072
+port=8090 ctx=${METALMOE_CTX:-131072}   # a number, or auto: the server picks it from the free memory
 pidf="$HOME/.cache/metalmoe-server.pid"   # "<pid> <mode>" of the server this script started
 up() { curl -s -o /dev/null -A generic-client "http://127.0.0.1:$port/"; }
 
@@ -51,8 +51,6 @@ if pgrep -f build/metalmoe_server > /dev/null; then
   if [ -z "$pid" ] || [ "$m" != "$mode" ] || ! kill -0 "$pid" 2>/dev/null || ! up; then
     echo "another server runs (other model, mode or port): stop it first ($0 stop)" >&2; exit 1
   fi
-  c=$(ps -o args= -p "$pid" | sed -n 's/.* -c \([0-9][0-9]*\).*/\1/p')   # the Mac app may have started it with a smaller context
-  ctx=${c:-$ctx}
 else
   mkdir -p "$HOME/.cache"
   log="$HOME/.cache/metalmoe-$mode.log"
@@ -62,6 +60,10 @@ else
   for _ in $(seq 600); do up && break; kill -0 $! 2>/dev/null || { tail -5 "$log"; exit 1; }; sleep 1; done
   up || { echo "server not up after 10 min" >&2; exit 1; }
 fi
+# the server's own context: it may have been started with another, or with auto (the key stays out of ps)
+c=$(printf 'x-api-key: %s' "$METALMOE_KEY" | curl -s -m 10 -A generic-client -H @- "http://127.0.0.1:$port/" | sed -n 's/.*"n_ctx":\([0-9]*\).*/\1/p')
+ctx=${c:-$ctx}
+[ "$ctx" != auto ] || { echo "the server did not say its context (an old build? make build/metalmoe_server)" >&2; exit 1; }
 
 ANTHROPIC_BASE_URL=http://127.0.0.1:$port ANTHROPIC_AUTH_TOKEN="$METALMOE_KEY" ANTHROPIC_MODEL=$name \
 ANTHROPIC_DEFAULT_HAIKU_MODEL=$name CLAUDE_CODE_MAX_CONTEXT_TOKENS=$ctx CLAUDE_CODE_MAX_OUTPUT_TOKENS=16000 \

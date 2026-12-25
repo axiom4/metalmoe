@@ -61,6 +61,12 @@ static size_t reclaimable(void) {
         host_page_size(mach_host_self(), &page) != KERN_SUCCESS) return 0;
     return (size_t)(v.free_count + v.external_page_count + v.purgeable_count) * page;
 }
+// a server that just ended gives its memory back within some 0.3 s: read again while it grows
+size_t metalmoe_free_memory(void) {
+    size_t sys = reclaimable(), now;
+    while (usleep(300000), (now = reclaimable()) > sys + 500000000) sys = now;
+    return sys;
+}
 // METALMOE_EXPERT_CACHE_GB=auto: what is free once every other buffer exists, the smaller of the GPU working set left
 // and the reclaimable memory, minus a reserve for the page cache the misses are read through, the prompt snapshots and
 // other apps
@@ -68,9 +74,7 @@ static size_t ecache_auto_bytes(gpu *g, size_t pending) {
     const size_t reserve = 6000000000ull;
     size_t gpu_left = g->dev.recommendedMaxWorkingSetSize > g->dev.currentAllocatedSize
                     ? g->dev.recommendedMaxWorkingSetSize - g->dev.currentAllocatedSize : 0;
-    size_t sys = reclaimable(), now;
-    // a server that just ended gives its memory back within some 0.3 s: read again while it grows
-    while (usleep(300000), (now = reclaimable()) > sys + 500000000) sys = now;
+    size_t sys = metalmoe_free_memory();
     if (!sys) sys = gpu_left;
     sys = sys > pending ? sys - pending : 0;
     size_t avail = gpu_left < sys ? gpu_left : sys, bytes = avail > reserve ? avail - reserve : 0;

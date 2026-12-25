@@ -47,7 +47,7 @@ struct OptionsForm: View {
     var body: some View {
         let f = launch.family
         Section("Behavior") {
-            Picker("Context", selection: $options.context) { ForEach([16384, 32768, 65536, 131072], id: \.self) { Text("\($0 / 1024)K tokens").tag($0) } }
+            Picker("Context", selection: $options.context) { Text("Auto").tag(0); ForEach([16384, 32768, 65536, 131072, 262144], id: \.self) { Text("\($0 / 1024)K tokens").tag($0) } }
             Picker("Thinking", selection: $options.effort) { Text("Off").tag("off"); Text("Low").tag("low"); Text("High").tag("high"); Text("Very high").tag("xhigh") }
             Toggle("Set the temperature", isOn: Binding { options.temperature != nil } set: { options.temperature = $0 ? (f.id == "mistral" ? 1 : 0.6) : nil })
             if let t = options.temperature { LabeledContent("Temperature") { Slider(value: Binding { t } set: { options.temperature = ($0 * 20).rounded() / 20 }, in: 0...1.5).frame(maxWidth: 220); Text(t, format: .number.precision(.fractionLength(2))).monospacedDigit() } }

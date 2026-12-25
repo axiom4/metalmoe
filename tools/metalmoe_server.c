@@ -1,5 +1,5 @@
 // Anthropic Messages API on the Metal engine, for Claude Code: ANTHROPIC_BASE_URL=http://127.0.0.1:PORT.
-// usage: metalmoe_server model-00001.gguf [mtp.gguf | mtp.safetensors] [-p port] [-c n_ctx] [-t temp] [-e off|low|high|xhigh] [-w searxng_url]
+// usage: metalmoe_server model-00001.gguf [mtp.gguf | mtp.safetensors] [-p port] [-c n_ctx|auto] [-t temp] [-e off|low|high|xhigh] [-w searxng_url]
 //                    [-s snapshot_dir] [-k api_key (default $METALMOE_KEY)] [-n workers] [-v mmproj.gguf]
 //        metalmoe_server --selftest   (template rendering and tool-call parsing, no model)
 // POST /v1/messages (stream or not) and /v1/messages/count_tokens. One request at a time: others wait in the listen
@@ -2030,7 +2030,7 @@ static void handle(int fd) {
     fprintf(stderr, "%s %s\n", method, path);
     if (foreign) { reply_error(fd, 403, "permission_error", "requests from web pages are refused"); goto out; }
     if (!authed) { reply_error(fd, 401, "authentication_error", "invalid x-api-key"); goto out; }
-    if (strcmp(method, "POST")) { sb ok = {0}; sb_puts(&ok, "{}"); reply(fd, 200, "application/json", &ok); free(ok.p); goto out; }
+    if (strcmp(method, "POST")) { sb ok = {0}; char j[32]; snprintf(j, sizeof j, "{\"n_ctx\":%d}", g_ctx); sb_puts(&ok, j); reply(fd, 200, "application/json", &ok); free(ok.p); goto out; }
     int msg = !strcmp(path, "/v1/messages"), cnt = !strcmp(path, "/v1/messages/count_tokens");
     if (!msg && !cnt) { reply_error(fd, 404, "not_found_error", "unknown path"); goto out; }
     if (msg && gone(fd)) { fprintf(stderr, "client gone before its turn\n"); goto out; }
@@ -2079,6 +2079,13 @@ static tokenizer *small_tok(const char *const *v, int n) {
                   { .key = { 25, "tokenizer.ggml.token_type" }, .type = GT_ARR, .v.a = { GT_I32, n, (uint8_t *)type } } };
     gguf g = { .n_kv = 3, .kv = kv };
     return tok_load(&g);
+}
+
+// -c auto: the positions that fit in `avail` bytes beside a model taking `base` GB, `per` GB for every 131072 of them.
+// shortcut: 131K (the default, even when less is free)..256K (more is untested) in steps of 16K; the GB are the Mac app's
+static int ctx_auto(size_t avail, double base, double per) {
+    double n = (avail / 1e9 - base) / per * 131072;
+    return n < 131072 ? 131072 : n > 262144 ? 262144 : (int)n / 16384 * 16384;
 }
 
 static int selftest(void) {
@@ -2482,6 +2489,9 @@ static int selftest(void) {
     jfree(&tl); free(ci.p);
     printf("json numbers: %s\n", ok ? "ok" : "WRONG");
     bad |= !ok;
+    ok = ctx_auto(0, 18, 3.5) == 131072 && ctx_auto(64000000000ull, 18, 3.5) == 262144 && ctx_auto(21500000000ull, 18, 3.5) == 131072 && ctx_auto(22000000000ull, 18, 3.5) == 147456;
+    printf("context auto: %s\n", ok ? "ok" : "WRONG");
+    bad |= !ok;
     printf(bad ? "FAILED\n" : "OK\n");
     return bad;
 }
@@ -2496,9 +2506,19 @@ static int is_inkling(const char *path) {
     return r;
 }
 
+static int ctx_for(const char *path, int copies) {
+    int ink = is_inkling(path), glim = glim_is_model(path), mi5 = mi5_is_model(path);
+    double base = mi5 ? 15.3 : glim ? 15.7 : ink ? 16.6 : 18, per = mi5 ? 1.6 : glim ? 7 : ink ? 2.3 : 3.5;
+    size_t avail = metalmoe_free_memory();
+    int n = ctx_auto(avail, base, per * copies);
+    fprintf(stderr, "context auto: %.1f GB free, model about %.1f GB: n_ctx %d\n", avail / 1e9, base, n);
+    return n;
+}
+
 // the model, its GPU state, the image encoder and the disk snapshots' key; 0 ok
 static int engine_init(const char *path, const char *mtp) {
     // the front only renders and tokenizes (count_tokens): the model is mapped, the GPU is not set up
+    if (!g_ctx) g_ctx = ctx_for(path, 1);   // -c auto through metalmoe_engine_load
     g_ink = is_inkling(path); g_glim = glim_is_model(path); g_mi5 = mi5_is_model(path);
     if (g_glim && (mtp || g_nw)) { fprintf(stderr, "Muse Glimmer: no drafter file (n-gram drafts are built in) and no workers (-n) yet\n"); return 1; }
     if (g_mi5 && g_nw) { fprintf(stderr, "Mistral 5: no workers (-n) yet\n"); return 1; }
@@ -2537,10 +2557,10 @@ void metalmoe_engine_request(int fd, const char *body, size_t n) {
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--selftest")) return selftest();
     const char *path = NULL, *mtp = NULL;
-    int port = 8090, worker = 0;
+    int port = 8090, worker = 0, auto_at = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-p") && i + 1 < argc) port = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "-c") && i + 1 < argc) g_ctx = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "-c") && i + 1 < argc) { g_ctx = atoi(argv[++i]); auto_at = strcmp(argv[i], "auto") ? 0 : i; }
         else if (!strcmp(argv[i], "-t") && i + 1 < argc) g_temp = atof(argv[++i]);
         else if (!strcmp(argv[i], "-e") && i + 1 < argc) g_effort = argv[++i];
         else if (!strcmp(argv[i], "-w") && i + 1 < argc) g_searx = argv[++i];
@@ -2554,13 +2574,18 @@ int main(int argc, char **argv) {
     }
     if (!g_key || !*g_key) { const char *e = getenv("METALMOE_KEY"); g_key = e && *e ? e : NULL; }   // not in argv: ps shows it
     if (!path || g_nw < 0 || g_nw > MAX_WORKERS || (strcmp(g_effort, "off") && strcmp(g_effort, "low") && strcmp(g_effort, "high") && strcmp(g_effort, "xhigh"))) {
-        fprintf(stderr, "usage: metalmoe_server model-00001.gguf [mtp.gguf | mtp.safetensors] [-p port] [-c n_ctx] [-t temp] [-e off|low|high|xhigh] [-w searxng_url]\n"
+        fprintf(stderr, "usage: metalmoe_server model-00001.gguf [mtp.gguf | mtp.safetensors] [-p port] [-c n_ctx|auto] [-t temp] [-e off|low|high|xhigh] [-w searxng_url]\n"
                         "                    [-s snapshot_dir] [-k api_key (default $METALMOE_KEY)] [-n workers (<= 8)] [-v mmproj.gguf]\n"
                         "       metalmoe_server --selftest\n");
         return 1;
     }
     if (g_nw == 1) g_nw = 0;
     g_argc = argc; g_argv = argv;
+    static char ctx_arg[16];
+    if (auto_at) {   // decided once, here: the workers get the number
+        g_ctx = ctx_for(path, g_nw ? g_nw : 1);
+        snprintf(ctx_arg, sizeof ctx_arg, "%d", g_ctx); argv[auto_at] = ctx_arg;
+    }
     for (int i = 0; i < g_nw; i++) {
         g_w[i].port = port + 1 + i;
         if (spawn_worker(i)) return 1;

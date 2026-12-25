@@ -123,7 +123,7 @@ Recommended settings, on a 36 GB machine:
 | option | default | |
 |---|---|---|
 | `-p port` | 8090 | |
-| `-c n_ctx` | 65536 | context; give Claude Code the same value in `CLAUDE_CODE_MAX_CONTEXT_TOKENS` so it compacts in time (K/V and indexer: about 27 KB per position) |
+| `-c n_ctx\|auto` | 65536 | context; `auto` picks 131K-256K from the free memory at start (`METALMOE_CTX=auto` for `tools/cc.sh`); give Claude Code the same value in `CLAUDE_CODE_MAX_CONTEXT_TOKENS` so it compacts in time (K/V and indexer: about 27 KB per position) |
 | `-t temp` | 0.6 | sampling temperature when the request gives none (0: greedy); with top-k 20 and top-p 0.95 (Qwen's settings for thinking, the request's `top_k` / `top_p` replace them) and min-p 0.05. Mistral 5: 1, with min-p 0.005 and no top-k or top-p cut, as its model card recommends |
 | `-e effort` | high | `off`, `low`, `high` or `xhigh`: the model reasons first, streamed as thinking blocks, when the request asks for thinking, or says nothing and offers tools with a model name other than a haiku (Claude Code's agent turns, not its titles and summaries); `off` never |
 | `-w url` | none | SearXNG instance for the web search server tool (Claude Code's WebSearch); without it the tool is not offered |

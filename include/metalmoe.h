@@ -8,6 +8,7 @@
 typedef struct metalmoe metalmoe;
 
 // path: first shard (…-00001-of-0000N.gguf) or a single-file model. n_ctx: max positions.
+size_t metalmoe_free_memory(void);   // bytes macOS can hand out: free, file and purgeable pages
 metalmoe *metalmoe_load(const char *path, int n_ctx);
 const tokenizer *metalmoe_tok(const metalmoe *m);
 int metalmoe_n_vocab(const metalmoe *m);

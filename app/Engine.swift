@@ -5,7 +5,7 @@ import SwiftUI
 
 /// What the user sets for a family; the defaults are those of tools/cc.sh.
 struct Options: Codable, Equatable {
-    var context = 131072
+    var context = 131072             // 0: auto, the server picks it from the free memory
     var effort = "high"              // off, low, high, xhigh
     var temperature: Double? = nil   // nil: the model's own
     var drafter = true, encoder = true, snapshots = true, edit = false
@@ -29,7 +29,7 @@ extension Launch {
         if options.drafter, let d = family.file(.drafter)?.local, exists(d) { a.append("models/" + d) }
         if options.snapshots { a += ["-s", Paths.cache.appending(path: family.cacheFolder).path] }
         if options.encoder, let v = family.file(.encoder)?.local, exists(v) { a += ["-v", "models/" + v] }
-        a += ["-p", "\(port)", "-c", "\(options.context)", "-e", options.effort]
+        a += ["-p", "\(port)", "-c", options.context == 0 ? "auto" : "\(options.context)", "-e", options.effort]
         if let t = options.temperature { a += ["-t", String(format: "%.2f", locale: nil, t)] }
         if !searxng.isEmpty { a += ["-w", searxng] }
         if hasWorkers, options.workers > 1 { a += ["-n", "\(options.workers)"] }
@@ -47,7 +47,7 @@ extension Launch {
         return e
     }
     /// GB, a rough figure from the README's measurements
-    var memory: Double { family.memory + family.perContext * Double(options.context) / 131072 * Double(max(1, hasWorkers ? options.workers : 1)) }
+    var memory: Double { family.memory + family.perContext * Double(options.context == 0 ? 131072 : options.context) / 131072 * Double(max(1, hasWorkers ? options.workers : 1)) }
 }
 
 /// One line of the log: the end of a request.
@@ -130,7 +130,7 @@ nonisolated struct ModelProcess: Identifiable, Equatable, Sendable {
     func read(_ l: String) {
         log.append(l); if log.count > 2000 { log.removeFirst(500) }
         if let r = Request(l, id: (requests.last?.id ?? 0) + 1) { requests.append(r); if requests.count > 200 { requests.removeFirst(50) } }
-        if state == .starting, l.hasPrefix("listening on") { state = .running }
+        if state == .starting, l.hasPrefix("listening on") { if let m = l.firstMatch(of: /n_ctx (\d+)/), let n = Int(m.1) { context = n }; state = .running }
     }
     func scan() async {
         let before = pid, ps = await run(["ps", "-axo", "pid=,args="])
@@ -141,7 +141,7 @@ nonisolated struct ModelProcess: Identifiable, Equatable, Sendable {
         if process != nil { return }                          // ours: its end is told by the process itself
         if outside, !all.contains(where: { $0.pid == pid }) { ended(nil) }
         if !active, let s = all.first(where: { $0.name == "metalmoe_server" }) { attach(s) }
-        if outside, state == .starting, await answers(port) { state = .running }
+        if outside, state == .starting, await answers(port) { if let n = await serverContext(port) { context = n }; state = .running }
     }
     private func attach(_ s: ModelProcess) {
         let f = (try? String(contentsOf: Paths.pidFile, encoding: .utf8))?.split(whereSeparator: \.isWhitespace) ?? []
@@ -215,6 +215,14 @@ nonisolated struct ModelProcess: Identifiable, Equatable, Sendable {
     defer { close(s) }
     var a = sockaddr_in(); a.sin_family = sa_family_t(AF_INET); a.sin_port = in_port_t(truncatingIfNeeded: port).bigEndian; a.sin_addr.s_addr = inet_addr("127.0.0.1")
     return withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } } == 0
+}
+/// the context the server runs with; nil from a server that does not say
+@concurrent nonisolated func serverContext(_ port: Int) async -> Int? {
+    var r = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/")!, timeoutInterval: 10)
+    guard let key = try? String(contentsOf: Paths.key, encoding: .utf8) else { return nil }
+    r.setValue(key.trimmingCharacters(in: .whitespacesAndNewlines), forHTTPHeaderField: "x-api-key")
+    guard let (d, _) = try? await URLSession.shared.data(for: r), let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return nil }
+    return j["n_ctx"] as? Int
 }
 /// free, file and purgeable pages, as the engine counts them for its expert cache
 nonisolated func freeMemory() -> Double {
